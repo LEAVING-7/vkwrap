@@ -69,6 +69,11 @@
 - **不使用 `std::expected` / `absl::Status`**：可失败操作直接返回 `VkResult`，
   资源工厂直接返回 RAII 对象（失败时为空句柄，`Handle() == VK_NULL_HANDLE`），
   查询函数直接返回句柄 / 值。
+- **自定义断言 `VKW_ASSERT(condition)`**（`vkw/Assert.hpp`）：用于保护明显不应
+  失败的编程前提与内部不变量（未初始化句柄、非法参数、不可能到达的状态等）。
+  Debug / Release 均生效，失败时打印条件、文件与行号到 stderr 并 `std::abort()`；
+  真正可能由运行环境导致的失败（Vulkan/VMA 返回错误、文件读取失败等）仍走
+  `ReportError` + `VkResult` / 空句柄返回。
 - 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后调用
   **`vkSubmitDebugUtilsMessageEXT`** 提交给 Vulkan（传入调试工具 / 验证层 / RenderDoc）；
   `Context` 注册的 debug messenger 回调会把它打印到 stderr。
@@ -93,6 +98,7 @@
 
 ```
 include/vkw/
+  Assert.hpp        VKW_ASSERT 自定义断言宏
   Common.hpp        VkResultName
   DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
                     ReportError / ReportWarning / SubmitDebugMessage

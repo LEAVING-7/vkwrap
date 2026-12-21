@@ -6,6 +6,7 @@
 #include <limits>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
@@ -62,14 +63,10 @@ Swapchain::~Swapchain() { Shutdown(); }
 auto Swapchain::Init(VkPhysicalDevice physical_device, VkDevice device, const QueueInfo &queue,
                      VkSurfaceKHR surface, VkExtent2D window_extent, bool vsync,
                      std::uint32_t preferred_frames_in_flight) -> VkResult {
-  if (device == VK_NULL_HANDLE || surface == VK_NULL_HANDLE || queue.queue == VK_NULL_HANDLE) {
-    ReportError("Swapchain::Init: invalid device, surface or queue");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (preferred_frames_in_flight == 0) {
-    ReportError("Swapchain::Init: preferred_frames_in_flight is zero");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(surface != VK_NULL_HANDLE);
+  VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
+  VKW_ASSERT(preferred_frames_in_flight > 0);
   Shutdown();
   physical_device_ = physical_device;
   device_ = device;
@@ -84,10 +81,7 @@ auto Swapchain::Init(VkPhysicalDevice physical_device, VkDevice device, const Qu
 }
 
 auto Swapchain::Recreate(VkExtent2D window_extent, bool vsync) -> VkResult {
-  if (device_ == VK_NULL_HANDLE) {
-    ReportError("Swapchain not initialized");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device_ != VK_NULL_HANDLE);
   vkQueueWaitIdle(queue_.queue);
   DestroyResources();
   const VkResult result = InitResources(window_extent, vsync);
@@ -278,9 +272,8 @@ void Swapchain::Shutdown() {
 }
 
 auto Swapchain::AcquireNextImage() -> VkResult {
-  if (swapchain_ == VK_NULL_HANDLE || slots_.empty()) {
-    return VK_ERROR_OUT_OF_DATE_KHR;
-  }
+  VKW_ASSERT(swapchain_ != VK_NULL_HANDLE);
+  VKW_ASSERT(!slots_.empty());
   const VkSemaphore acquire_semaphore = slots_[frame_resource_index_].acquire_semaphore;
   const VkResult result =
       vkAcquireNextImageKHR(device_, swapchain_, std::numeric_limits<std::uint64_t>::max(),
@@ -292,9 +285,8 @@ auto Swapchain::AcquireNextImage() -> VkResult {
 }
 
 auto Swapchain::Present() -> VkResult {
-  if (swapchain_ == VK_NULL_HANDLE || images_.empty()) {
-    return VK_ERROR_OUT_OF_DATE_KHR;
-  }
+  VKW_ASSERT(swapchain_ != VK_NULL_HANDLE);
+  VKW_ASSERT(!images_.empty());
   const VkSemaphore wait_semaphore = images_[current_image_index_].present_semaphore;
   const VkPresentInfoKHR present_info{
       .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

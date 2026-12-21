@@ -6,6 +6,7 @@
 #include <format>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/DebugUtils.hpp"
 
@@ -60,10 +61,7 @@ auto LoadSpirv(const std::filesystem::path &path) -> std::vector<std::uint32_t> 
 
 auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
                           std::span<const VkPushConstantRange> push_constant_ranges) -> VkResult {
-  if (device == VK_NULL_HANDLE) {
-    ReportError("PipelineLayout::Init: null device");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
   Reset();
   const VkPipelineLayoutCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -107,14 +105,9 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
                             std::span<const ShaderStage> stages, const GraphicsPipelineDesc &desc,
                             VkPipelineCache cache) -> VkResult {
   Reset();
-  if (device == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
-    ReportError("GraphicsPipeline::Init: null device or layout");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (stages.empty()) {
-    ReportError("GraphicsPipeline::Init: no shader stages");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(layout != VK_NULL_HANDLE);
+  VKW_ASSERT(!stages.empty());
 
   // Maintenance5 (Vulkan 1.4 core): VkShaderModuleCreateInfo can be chained
   // directly into VkPipelineShaderStageCreateInfo::pNext, so no intermediate
@@ -124,14 +117,8 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
   stage_infos.reserve(stages.size());
   module_infos.reserve(stages.size());
   for (const ShaderStage &stage : stages) {
-    if (stage.entry_point == nullptr) {
-      ReportError("GraphicsPipeline::Init: null entry point");
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    if (stage.spirv.empty()) {
-      ReportError("shader SPIR-V is empty");
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    VKW_ASSERT(stage.entry_point != nullptr);
+    VKW_ASSERT(!stage.spirv.empty());
     module_infos.push_back(VkShaderModuleCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = stage.spirv.size() * sizeof(std::uint32_t),
@@ -296,18 +283,10 @@ auto ComputePipeline::Init(VkDevice device, VkPipelineLayout layout,
                            const VkSpecializationInfo *specialization, VkPipelineCache cache,
                            VkPipelineCreateFlags flags) -> VkResult {
   Reset();
-  if (device == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
-    ReportError("ComputePipeline::Init: null device or layout");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (entry_point == nullptr) {
-    ReportError("ComputePipeline::Init: null entry point");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (spirv.empty()) {
-    ReportError("shader SPIR-V is empty");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(layout != VK_NULL_HANDLE);
+  VKW_ASSERT(entry_point != nullptr);
+  VKW_ASSERT(!spirv.empty());
   // Maintenance5 (Vulkan 1.4 core): inline VkShaderModuleCreateInfo through
   // pNext instead of creating a VkShaderModule.
   const VkShaderModuleCreateInfo module_info{

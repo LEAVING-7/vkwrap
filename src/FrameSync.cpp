@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
@@ -11,14 +12,8 @@ namespace vkw {
 FrameSync::~FrameSync() { Shutdown(); }
 
 auto FrameSync::Init(VkDevice device, std::uint32_t frames_in_flight) -> VkResult {
-  if (device == VK_NULL_HANDLE) {
-    ReportError("FrameSync::Init: null device");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (frames_in_flight == 0) {
-    ReportError("FrameSync::Init: frames_in_flight is zero");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(frames_in_flight > 0);
   Shutdown();
   const VkSemaphoreTypeCreateInfo type_info{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -52,10 +47,7 @@ void FrameSync::Shutdown() {
 }
 
 auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult {
-  if (timeline_ == VK_NULL_HANDLE) {
-    ReportError("FrameSync not initialized");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(timeline_ != VK_NULL_HANDLE);
   const VkSemaphoreWaitInfo wait_info{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
       .flags = 0,
@@ -71,10 +63,7 @@ auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult 
 }
 
 auto FrameSync::BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns) -> std::uint64_t {
-  if (slot >= slot_values_.size()) {
-    ReportError("FrameSync slot {} out of range", slot);
-    return 0;
-  }
+  VKW_ASSERT(slot < slot_values_.size());
   if (const std::uint64_t previous = slot_values_[slot]; previous != 0) {
     if (const VkResult result = Wait(previous, timeout_ns); result != VK_SUCCESS) {
       return 0;
@@ -85,14 +74,8 @@ auto FrameSync::BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns) -> std:
 
 auto FrameSync::Submit(std::uint32_t slot, std::uint64_t value, const QueueInfo &queue,
                        const VkSubmitInfo2 &submit_info, VkFence fence) -> VkResult {
-  if (slot >= slot_values_.size()) {
-    ReportError("FrameSync slot {} out of range", slot);
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (queue.queue == VK_NULL_HANDLE) {
-    ReportError("FrameSync::Submit: null queue");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(slot < slot_values_.size());
+  VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
   std::vector<VkSemaphoreSubmitInfo> signals;
   signals.reserve(submit_info.signalSemaphoreInfoCount + 1);
   for (std::uint32_t i = 0; i < submit_info.signalSemaphoreInfoCount; ++i) {

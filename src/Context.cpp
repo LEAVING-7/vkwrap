@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
@@ -391,11 +392,7 @@ auto Context::Init(const ContextCreateInfo &create_info) -> VkResult {
   }
   QueuePlan plan;
   std::string plan_error;
-  if (!BuildQueuePlan(queue_families_, requests, plan, plan_error)) {
-    ReportError("device queue plan failed: {}", plan_error);
-    Shutdown();
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(BuildQueuePlan(queue_families_, requests, plan, plan_error));
   std::vector<QueueSelection> selections;
   selections.reserve(queue_families_.size());
   for (std::uint32_t family_index = 0; family_index < plan.family_queue_counts.size();
@@ -438,10 +435,7 @@ auto Context::InitInstance(const ContextCreateInfo &create_info) -> VkResult {
 auto Context::SetupDeviceExtensions(const ContextCreateInfo &create_info) -> VkResult {
   enabled_extensions_.clear();
   for (const char *name : create_info.device_extensions) {
-    if (name == nullptr) {
-      ReportError("ContextCreateInfo::device_extensions contains null");
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    VKW_ASSERT(name != nullptr);
     const bool duplicate =
         std::any_of(enabled_extensions_.begin(), enabled_extensions_.end(),
                     [name](const std::string &existing) -> bool { return existing == name; });
@@ -459,38 +453,17 @@ auto Context::SetupDeviceExtensions(const ContextCreateInfo &create_info) -> VkR
 }
 
 auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult {
-  if (instance_ == VK_NULL_HANDLE || physical_device_ == VK_NULL_HANDLE) {
-    ReportError("Context::InitDevice: call InitInstance() first");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (device_ != VK_NULL_HANDLE) {
-    ReportError("Context::InitDevice: logical device already created");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (selections.empty()) {
-    ReportError("Context::InitDevice: no queue selections");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(instance_ != VK_NULL_HANDLE && physical_device_ != VK_NULL_HANDLE);
+  VKW_ASSERT(device_ == VK_NULL_HANDLE);
+  VKW_ASSERT(!selections.empty());
 
   std::vector<std::uint32_t> family_counts(queue_families_.size(), 0);
-  for (std::size_t i = 0; i < selections.size(); ++i) {
-    const QueueSelection &selection = selections[i];
-    if (selection.family_index >= queue_families_.size()) {
-      ReportError("Context::InitDevice: selection {} family_index {} out of range", i,
-                  selection.family_index);
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    if (selection.queue_count == 0) {
-      ReportError("Context::InitDevice: selection {} queue_count is zero", i);
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
+  for (const QueueSelection &selection : selections) {
+    VKW_ASSERT(selection.family_index < queue_families_.size());
+    VKW_ASSERT(selection.queue_count > 0);
     const QueueFamilyInfo &family = queue_families_[selection.family_index];
     const std::uint32_t already = family_counts[selection.family_index];
-    if (selection.queue_count > family.queue_count - already) {
-      ReportError("Context::InitDevice: family {} requested {} queues, only {} available",
-                  selection.family_index, already + selection.queue_count, family.queue_count);
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    VKW_ASSERT(selection.queue_count <= family.queue_count - already);
     family_counts[selection.family_index] = already + selection.queue_count;
   }
 
@@ -598,10 +571,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
   std::vector<const char *> instance_extensions;
   instance_extensions.reserve(create_info.instance_extensions.size() + 2);
   for (const char *name : create_info.instance_extensions) {
-    if (name == nullptr) {
-      ReportError("ContextCreateInfo::instance_extensions contains null");
-      return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    VKW_ASSERT(name != nullptr);
     if (!HasExtension(available_extensions, name)) {
       ReportError("instance extension {} is not available", name);
       return VK_ERROR_EXTENSION_NOT_PRESENT;

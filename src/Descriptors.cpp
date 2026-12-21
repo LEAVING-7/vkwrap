@@ -3,6 +3,7 @@
 #include <format>
 #include <utility>
 
+#include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/DebugUtils.hpp"
 
@@ -13,14 +14,8 @@ auto DescriptorSetLayout::Init(VkDevice device,
                                VkDescriptorSetLayoutCreateFlags flags,
                                std::span<const VkDescriptorBindingFlags> binding_flags)
     -> VkResult {
-  if (device == VK_NULL_HANDLE) {
-    ReportError("DescriptorSetLayout::Init: null device");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (!binding_flags.empty() && binding_flags.size() != bindings.size()) {
-    ReportError("DescriptorSetLayout::Init: binding_flags size must match bindings size");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(binding_flags.empty() || binding_flags.size() == bindings.size());
   Reset();
   const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,

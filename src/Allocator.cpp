@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
@@ -14,10 +15,7 @@ namespace vkw {
 Allocator::~Allocator() { Shutdown(); }
 
 auto Allocator::Init(const Context &context) -> VkResult {
-  if (allocator_ != nullptr) {
-    ReportError("Allocator already initialized");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(allocator_ == nullptr);
   VmaAllocatorCreateInfo info{};
   info.flags = static_cast<VmaAllocatorCreateFlags>(VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
                | static_cast<VmaAllocatorCreateFlags>(VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT)
@@ -154,14 +152,9 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
 }
 
 auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
-  if (allocator_ == nullptr) {
-    ReportError("Allocator not initialized");
-    return Buffer{};
-  }
-  if (desc.size == 0) {
-    ReportError("CreateBuffer with zero size");
-    return Buffer{};
-  }
+  VKW_ASSERT(allocator_ != nullptr);
+  VKW_ASSERT(desc.size > 0);
+  VKW_ASSERT(desc.sharing_mode != VK_SHARING_MODE_CONCURRENT || !desc.queue_families.empty());
   const bool wants_address =
       (desc.usage & static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT))
       != 0;
@@ -206,10 +199,7 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
 }
 
 auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
-  if (allocator_ == nullptr) {
-    ReportError("Allocator not initialized");
-    return Image{};
-  }
+  VKW_ASSERT(allocator_ != nullptr);
   VkImageCreateInfo create_info = info;
   if (ShouldEnableHostImageCopy(info)) {
     create_info.usage |= static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT);
@@ -228,10 +218,7 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
 }
 
 auto Allocator::CreateImageView(const VkImageViewCreateInfo &info) -> ImageView {
-  if (device_ == VK_NULL_HANDLE) {
-    ReportError("Allocator not initialized");
-    return ImageView{};
-  }
+  VKW_ASSERT(device_ != VK_NULL_HANDLE);
   VkImageView view = VK_NULL_HANDLE;
   if (const VkResult result = vkCreateImageView(device_, &info, nullptr, &view);
       result != VK_SUCCESS) {
@@ -242,10 +229,7 @@ auto Allocator::CreateImageView(const VkImageViewCreateInfo &info) -> ImageView 
 }
 
 auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
-  if (device_ == VK_NULL_HANDLE) {
-    ReportError("Allocator not initialized");
-    return Sampler{};
-  }
+  VKW_ASSERT(device_ != VK_NULL_HANDLE);
   VkSampler sampler = VK_NULL_HANDLE;
   if (const VkResult result = vkCreateSampler(device_, &info, nullptr, &sampler);
       result != VK_SUCCESS) {
@@ -257,10 +241,7 @@ auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
 
 auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFlags2 usage,
                   std::span<const std::byte> data) -> Buffer {
-  if (data.empty()) {
-    ReportError("UploadBuffer with empty data");
-    return Buffer{};
-  }
+  VKW_ASSERT(!data.empty());
   Buffer staging = allocator.CreateBuffer(BufferDesc{
       .size = data.size(),
       .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
@@ -272,10 +253,7 @@ auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFla
   if (staging.Handle() == VK_NULL_HANDLE) {
     return Buffer{};
   }
-  if (!staging.Write(data.data(), data.size())) {
-    ReportError("UploadBuffer: staging write failed");
-    return Buffer{};
-  }
+  VKW_ASSERT(staging.Write(data.data(), data.size()));
   Buffer buffer = allocator.CreateBuffer(BufferDesc{
       .size = data.size(),
       .usage = usage | static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_DST_BIT),
@@ -296,14 +274,8 @@ auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFla
 auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
                      std::span<const std::byte> data, VkImageLayout final_layout,
                      bool allow_host_copy) -> VkResult {
-  if (image == VK_NULL_HANDLE) {
-    ReportError("UploadImageData: null image");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (data.empty()) {
-    ReportError("UploadImageData with empty data");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(image != VK_NULL_HANDLE);
+  VKW_ASSERT(!data.empty());
   const VkDevice device = context.Device();
 
   // Fast path: host image copy (core Vulkan 1.4 / vkCopyMemoryToImage) goes
@@ -368,10 +340,7 @@ auto UploadImageData(const Context &context, Allocator &allocator, VkImage image
   if (staging.Handle() == VK_NULL_HANDLE) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
-  if (!staging.Write(data.data(), data.size())) {
-    ReportError("UploadImageData: staging write failed");
-    return VK_ERROR_UNKNOWN;
-  }
+  VKW_ASSERT(staging.Write(data.data(), data.size()));
   return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
     CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,

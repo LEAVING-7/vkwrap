@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
@@ -10,10 +11,7 @@ CommandPool::~CommandPool() { Shutdown(); }
 
 auto CommandPool::Init(VkDevice device, std::uint32_t queue_family_index,
                        VkCommandPoolCreateFlags flags) -> VkResult {
-  if (device == VK_NULL_HANDLE) {
-    ReportError("CommandPool::Init: null device");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(device != VK_NULL_HANDLE);
   Shutdown();
   const VkCommandPoolCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -40,14 +38,8 @@ void CommandPool::Shutdown() {
 
 auto CommandPool::AllocateMany(VkCommandBufferLevel level, std::uint32_t count)
     -> std::vector<VkCommandBuffer> {
-  if (pool_ == VK_NULL_HANDLE) {
-    ReportError("CommandPool not initialized");
-    return {};
-  }
-  if (count == 0) {
-    ReportError("CommandPool::AllocateMany: count is zero");
-    return {};
-  }
+  VKW_ASSERT(pool_ != VK_NULL_HANDLE);
+  VKW_ASSERT(count > 0);
   std::vector<VkCommandBuffer> buffers(count, VK_NULL_HANDLE);
   const VkCommandBufferAllocateInfo info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -69,10 +61,7 @@ auto CommandPool::Allocate(VkCommandBufferLevel level) -> VkCommandBuffer {
 }
 
 auto CommandPool::Reset(VkCommandPoolResetFlags flags) -> VkResult {
-  if (pool_ == VK_NULL_HANDLE) {
-    ReportError("CommandPool not initialized");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(pool_ != VK_NULL_HANDLE);
   const VkResult result = vkResetCommandPool(device_, pool_, flags);
   if (result != VK_SUCCESS) {
     ReportError("vkResetCommandPool failed ({})", VkResultName(result));
@@ -82,6 +71,7 @@ auto CommandPool::Reset(VkCommandPoolResetFlags flags) -> VkResult {
 
 auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandBuffer)> &record,
                      const QueueInfo *queue) -> VkResult {
+  VKW_ASSERT(context.Device() != VK_NULL_HANDLE);
   const QueueInfo selected_queue = queue != nullptr ? *queue : context.GraphicsQueue();
   if (selected_queue.queue == VK_NULL_HANDLE) {
     ReportError("ImmediateSubmit: no queue available");
