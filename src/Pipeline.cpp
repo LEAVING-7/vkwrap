@@ -1,11 +1,13 @@
 #include "vkw/Pipeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <vector>
 
 #include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
+#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
@@ -52,22 +54,40 @@ void PipelineLayout::Reset() {
   layout_ = VK_NULL_HANDLE;
 }
 
-auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
-                            std::span<const ShaderStage> stages, const GraphicsPipelineDesc &desc,
-                            VkPipelineCache cache) -> VkResult {
-  Reset();
+GraphicsPipelineBuilder::GraphicsPipelineBuilder(VkPipelineLayout layout,
+                                                 std::span<const ShaderStage> stages)
+    : layout_(layout), stages_(stages.begin(), stages.end()) {}
+
+GraphicsPipelineBuilder::GraphicsPipelineBuilder(VkPipelineLayout layout,
+                                                 std::span<const std::uint32_t> vert_spirv,
+                                                 std::span<const std::uint32_t> frag_spirv)
+    : layout_(layout) {
+  stages_.push_back(ShaderStage{.stage = VK_SHADER_STAGE_VERTEX_BIT, .spirv = vert_spirv});
+  stages_.push_back(ShaderStage{.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .spirv = frag_spirv});
+}
+
+auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &out,
+                                    VkPipelineCache cache) const -> VkResult {
+  const VkDevice device = context.Device();
   VKW_ASSERT(device != VK_NULL_HANDLE);
-  VKW_ASSERT(layout != VK_NULL_HANDLE);
-  VKW_ASSERT(!stages.empty());
+  VKW_ASSERT(layout_ != VK_NULL_HANDLE);
+  VKW_ASSERT(!stages_.empty());
+  out.Reset();
+
+  const bool dynamic_vertex_input = dynamic_vertex_input_;
+  if (dynamic_vertex_input && !context.VertexInputDynamicStateSupported()) {
+    ReportError("dynamic vertex input requires VK_EXT_vertex_input_dynamic_state");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
 
   // Maintenance5 (Vulkan 1.4 core): VkShaderModuleCreateInfo can be chained
   // directly into VkPipelineShaderStageCreateInfo::pNext, so no intermediate
   // VkShaderModule object needs to be created or destroyed.
   std::vector<VkPipelineShaderStageCreateInfo> stage_infos;
   std::vector<VkShaderModuleCreateInfo> module_infos;
-  stage_infos.reserve(stages.size());
-  module_infos.reserve(stages.size());
-  for (const ShaderStage &stage : stages) {
+  stage_infos.reserve(stages_.size());
+  module_infos.reserve(stages_.size());
+  for (const ShaderStage &stage : stages_) {
     VKW_ASSERT(stage.entry_point != nullptr);
     VKW_ASSERT(!stage.spirv.empty());
     module_infos.push_back(VkShaderModuleCreateInfo{
@@ -90,30 +110,71 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
 
   const VkPipelineVertexInputStateCreateInfo vertex_input{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount =
+          dynamic_vertex_input ? 0 : static_cast<std::uint32_t>(vertex_bindings_.size()),
+      .pVertexBindingDescriptions = dynamic_vertex_input ? nullptr : vertex_bindings_.data(),
+      .vertexAttributeDescriptionCount =
+          dynamic_vertex_input ? 0 : static_cast<std::uint32_t>(vertex_attributes_.size()),
+      .pVertexAttributeDescriptions = dynamic_vertex_input ? nullptr : vertex_attributes_.data(),
   };
   const VkPipelineInputAssemblyStateCreateInfo input_assembly{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-      .topology = desc.topology,
-      .primitiveRestartEnable = desc.primitive_restart ? VK_TRUE : VK_FALSE,
+      .topology = topology_,
+      .primitiveRestartEnable = primitive_restart_ ? VK_TRUE : VK_FALSE,
+  };
+
+  const auto has_extra_dynamic_state = [this](VkDynamicState state) -> bool {
+    return std::find(extra_dynamic_states_.begin(), extra_dynamic_states_.end(), state)
+           != extra_dynamic_states_.end();
+  };
+  for (const VkDynamicState state : extra_dynamic_states_) {
+    VKW_ASSERT(state != VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+  }
+  const bool viewport_with_count = has_extra_dynamic_state(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT);
+  const bool scissor_with_count = has_extra_dynamic_state(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT);
+  VKW_ASSERT(!(viewport_with_count && has_extra_dynamic_state(VK_DYNAMIC_STATE_VIEWPORT)));
+  VKW_ASSERT(!(scissor_with_count && has_extra_dynamic_state(VK_DYNAMIC_STATE_SCISSOR)));
+
+  std::vector<VkDynamicState> dynamic_states;
+  dynamic_states.reserve(extra_dynamic_states_.size() + 2);
+  const auto add_dynamic_state = [&dynamic_states](VkDynamicState state) {
+    if (std::find(dynamic_states.begin(), dynamic_states.end(), state) == dynamic_states.end()) {
+      dynamic_states.push_back(state);
+    }
+  };
+  add_dynamic_state(viewport_with_count ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT
+                                        : VK_DYNAMIC_STATE_VIEWPORT);
+  add_dynamic_state(scissor_with_count ? VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT
+                                       : VK_DYNAMIC_STATE_SCISSOR);
+  if (dynamic_vertex_input) {
+    add_dynamic_state(VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+  }
+  for (const VkDynamicState state : extra_dynamic_states_) {
+    add_dynamic_state(state);
+  }
+  const VkPipelineDynamicStateCreateInfo dynamic_state{
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size()),
+      .pDynamicStates = dynamic_states.data(),
   };
   const VkPipelineViewportStateCreateInfo viewport_state{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-      .viewportCount = 1,
-      .scissorCount = 1,
+      .viewportCount = viewport_with_count ? 0U : 1U,
+      .scissorCount = scissor_with_count ? 0U : 1U,
   };
   const VkPipelineRasterizationStateCreateInfo rasterization{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
       .depthClampEnable = VK_FALSE,
       .rasterizerDiscardEnable = VK_FALSE,
-      .polygonMode = desc.polygon_mode,
-      .cullMode = desc.cull_mode,
-      .frontFace = desc.front_face,
+      .polygonMode = polygon_mode_,
+      .cullMode = cull_mode_,
+      .frontFace = front_face_,
       .depthBiasEnable = VK_FALSE,
       .lineWidth = 1.0F,
   };
   const VkPipelineMultisampleStateCreateInfo multisample{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = desc.samples,
+      .rasterizationSamples = samples_,
       .sampleShadingEnable = VK_FALSE,
       .minSampleShading = 0.0F,
       .pSampleMask = nullptr,
@@ -122,22 +183,22 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
   };
   const VkPipelineDepthStencilStateCreateInfo depth_stencil{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable = desc.depth_test ? VK_TRUE : VK_FALSE,
-      .depthWriteEnable = desc.depth_write ? VK_TRUE : VK_FALSE,
-      .depthCompareOp = desc.depth_op,
-      .depthBoundsTestEnable = desc.depth_bounds_test ? VK_TRUE : VK_FALSE,
-      .stencilTestEnable = desc.stencil_test ? VK_TRUE : VK_FALSE,
-      .front = desc.front,
-      .back = desc.back,
-      .minDepthBounds = desc.min_depth_bounds,
-      .maxDepthBounds = desc.max_depth_bounds,
+      .depthTestEnable = depth_test_ ? VK_TRUE : VK_FALSE,
+      .depthWriteEnable = depth_write_ ? VK_TRUE : VK_FALSE,
+      .depthCompareOp = depth_op_,
+      .depthBoundsTestEnable = depth_bounds_test_ ? VK_TRUE : VK_FALSE,
+      .stencilTestEnable = stencil_test_ ? VK_TRUE : VK_FALSE,
+      .front = front_,
+      .back = back_,
+      .minDepthBounds = min_depth_bounds_,
+      .maxDepthBounds = max_depth_bounds_,
   };
 
-  std::vector<VkPipelineColorBlendAttachmentState> blend_storage;
-  std::span<const VkPipelineColorBlendAttachmentState> blend_attachments = desc.blend_attachments;
-  if (blend_attachments.empty()) {
+  std::vector<VkPipelineColorBlendAttachmentState> default_blend_attachments;
+  const std::vector<VkPipelineColorBlendAttachmentState> *blend_attachments = &blend_attachments_;
+  if (blend_attachments_.empty()) {
     VkPipelineColorBlendAttachmentState attachment{};
-    attachment.blendEnable = desc.alpha_blend ? VK_TRUE : VK_FALSE;
+    attachment.blendEnable = alpha_blend_ ? VK_TRUE : VK_FALSE;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     attachment.colorBlendOp = VK_BLEND_OP_ADD;
@@ -148,40 +209,30 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
                                 | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT)
                                 | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT)
                                 | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
-    blend_storage.assign(desc.color_formats.size(), attachment);
-    blend_attachments = blend_storage;
+    default_blend_attachments.assign(color_formats_.size(), attachment);
+    blend_attachments = &default_blend_attachments;
   }
   const VkPipelineColorBlendStateCreateInfo color_blend{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-      .logicOpEnable = desc.logic_op_enable ? VK_TRUE : VK_FALSE,
-      .logicOp = desc.logic_op,
-      .attachmentCount = static_cast<std::uint32_t>(blend_attachments.size()),
-      .pAttachments = blend_attachments.empty() ? nullptr : blend_attachments.data(),
-      .blendConstants = {desc.blend_constants[0], desc.blend_constants[1], desc.blend_constants[2],
-                         desc.blend_constants[3]},
+      .logicOpEnable = logic_op_enable_ ? VK_TRUE : VK_FALSE,
+      .logicOp = logic_op_,
+      .attachmentCount = static_cast<std::uint32_t>(blend_attachments->size()),
+      .pAttachments = blend_attachments->empty() ? nullptr : blend_attachments->data(),
+      .blendConstants = {blend_constants_[0], blend_constants_[1], blend_constants_[2],
+                         blend_constants_[3]},
   };
 
-  constexpr std::array<VkDynamicState, 3> kDynamicStates = {
-      VK_DYNAMIC_STATE_VIEWPORT,
-      VK_DYNAMIC_STATE_SCISSOR,
-      VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
-  };
-  const VkPipelineDynamicStateCreateInfo dynamic_state{
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-      .dynamicStateCount = static_cast<std::uint32_t>(kDynamicStates.size()),
-      .pDynamicStates = kDynamicStates.data(),
-  };
   const VkPipelineRenderingCreateInfo rendering_info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-      .colorAttachmentCount = static_cast<std::uint32_t>(desc.color_formats.size()),
-      .pColorAttachmentFormats = desc.color_formats.data(),
-      .depthAttachmentFormat = desc.depth_format,
-      .stencilAttachmentFormat = desc.stencil_format,
+      .colorAttachmentCount = static_cast<std::uint32_t>(color_formats_.size()),
+      .pColorAttachmentFormats = color_formats_.data(),
+      .depthAttachmentFormat = depth_format_,
+      .stencilAttachmentFormat = stencil_format_,
   };
   const VkGraphicsPipelineCreateInfo pipeline_info{
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &rendering_info,
-      .flags = desc.flags,
+      .flags = flags_,
       .stageCount = static_cast<std::uint32_t>(stage_infos.size()),
       .pStages = stage_infos.data(),
       .pVertexInputState = &vertex_input,
@@ -193,31 +244,21 @@ auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
       .pDepthStencilState = &depth_stencil,
       .pColorBlendState = &color_blend,
       .pDynamicState = &dynamic_state,
-      .layout = layout,
+      .layout = layout_,
       .renderPass = VK_NULL_HANDLE,
       .subpass = 0,
   };
   const VkResult result =
-      vkCreateGraphicsPipelines(device, cache, 1, &pipeline_info, nullptr, &pipeline_);
+      vkCreateGraphicsPipelines(device, cache, 1, &pipeline_info, nullptr, &out.pipeline_);
   if (result != VK_SUCCESS) {
-    pipeline_ = VK_NULL_HANDLE;
+    out.pipeline_ = VK_NULL_HANDLE;
     ReportError("vkCreateGraphicsPipelines failed ({})", VkResultName(result));
     return result;
   }
-  device_ = device;
-  layout_ = layout;
+  out.device_ = device;
+  out.layout_ = layout_;
+  out.dynamic_vertex_input_ = dynamic_vertex_input;
   return VK_SUCCESS;
-}
-
-auto GraphicsPipeline::Init(VkDevice device, VkPipelineLayout layout,
-                            std::span<const std::uint32_t> vert_spirv,
-                            std::span<const std::uint32_t> frag_spirv,
-                            const GraphicsPipelineDesc &desc, VkPipelineCache cache) -> VkResult {
-  const std::array<ShaderStage, 2> stages = {
-      ShaderStage{.stage = VK_SHADER_STAGE_VERTEX_BIT, .spirv = vert_spirv},
-      ShaderStage{.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .spirv = frag_spirv},
-  };
-  return Init(device, layout, stages, desc, cache);
 }
 
 void GraphicsPipeline::Reset() {
@@ -227,6 +268,7 @@ void GraphicsPipeline::Reset() {
   device_ = VK_NULL_HANDLE;
   pipeline_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
+  dynamic_vertex_input_ = false;
 }
 
 auto ComputePipeline::Init(VkDevice device, VkPipelineLayout layout,

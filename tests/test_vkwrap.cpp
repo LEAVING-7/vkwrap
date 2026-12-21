@@ -222,7 +222,7 @@ auto TestComputeBda() -> void {
 }
 
 auto TestOffscreenGraphics() -> void {
-  PrintLine("test: offscreen dynamic rendering + push descriptors + vertex input dynamic state");
+  PrintLine("test: offscreen dynamic rendering + push descriptors + static vertex input");
   vkw::Context context;
   REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
   PrintLine("host image copy: {}", context.HostImageCopySupported() ? "ON" : "OFF");
@@ -368,8 +368,10 @@ auto TestOffscreenGraphics() -> void {
 
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
   vkw::GraphicsPipeline pipeline;
-  REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), vert_spirv, frag_spirv,
-                           vkw::GraphicsPipelineDesc{.color_formats = color_formats}));
+  REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
+                  .ColorFormats(color_formats)
+                  .Build(context, pipeline)));
+  REQUIRE_TRUE(!pipeline.UsesDynamicVertexInput());
   vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.textured_pipeline");
 
   vkw::CommandPool pool;
@@ -391,7 +393,6 @@ auto TestOffscreenGraphics() -> void {
     vkw::ScopedCmdLabel label(cmd, "textured quad");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
-    vkw::CmdSetVertexInput(cmd, {}, {});
 
     const VkDescriptorImageInfo image_info{
         .sampler = sampler.Handle(),
@@ -453,6 +454,230 @@ auto TestOffscreenGraphics() -> void {
   expect_pixel(kExtent - 1, 0, {0, 255, 0, 255});
   expect_pixel(0, kExtent - 1, {0, 0, 255, 255});
   expect_pixel(kExtent - 1, kExtent - 1, {255, 255, 255, 255});
+}
+
+struct VertexColor {
+  float x;
+  float y;
+  float r;
+  float g;
+  float b;
+};
+
+static_assert(sizeof(VertexColor) == 20);
+
+auto TestVertexInputModes() -> void {
+  PrintLine("test: static and dynamic vertex input pipelines");
+  vkw::Context context;
+  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  PrintLine("vertex input dynamic state: {}",
+            context.VertexInputDynamicStateSupported() ? "ON" : "OFF");
+
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(context));
+
+  constexpr std::uint32_t kExtent = 16;
+  constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  const VkImageCreateInfo color_image_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = kColorFormat,
+      .extent = {.width = kExtent, .height = kExtent, .depth = 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  vkw::Image color_image = allocator.CreateImage(color_image_info);
+  REQUIRE_TRUE(color_image.Handle() != VK_NULL_HANDLE);
+
+  const VkImageViewCreateInfo view_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = color_image.Handle(),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = kColorFormat,
+      .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .baseMipLevel = 0,
+                           .levelCount = 1,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+  };
+  vkw::ImageView color_view = allocator.CreateImageView(view_info);
+  REQUIRE_TRUE(color_view.Handle() != VK_NULL_HANDLE);
+
+  const std::array<VertexColor, 3> vertices = {{
+      {-1.0F, -1.0F, 1.0F, 0.0F, 0.0F},
+      {3.0F, -1.0F, 1.0F, 0.0F, 0.0F},
+      {-1.0F, 3.0F, 1.0F, 0.0F, 0.0F},
+  }};
+  vkw::Buffer vertex_buffer = vkw::UploadBuffer(
+      context, allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT, std::as_bytes(std::span(vertices)));
+  REQUIRE_TRUE(vertex_buffer.Handle() != VK_NULL_HANDLE);
+
+  vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = kExtent * kExtent * 4,
+      .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO,
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+  });
+  REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
+
+  const std::vector<std::uint32_t> vert_spirv =
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.vert.spv");
+  REQUIRE_TRUE(!vert_spirv.empty());
+  const std::vector<std::uint32_t> frag_spirv =
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.frag.spv");
+  REQUIRE_TRUE(!frag_spirv.empty());
+
+  vkw::PipelineLayout layout;
+  REQUIRE_OK(layout.Init(context.Device()));
+  const std::array<VkFormat, 1> color_formats = {kColorFormat};
+
+  const VkVertexInputBindingDescription binding{
+      .binding = 0,
+      .stride = sizeof(VertexColor),
+      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+  };
+  const std::array<VkVertexInputAttributeDescription, 2> attributes = {{
+      {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0},
+      {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 8},
+  }};
+
+  vkw::GraphicsPipeline static_pipeline;
+  REQUIRE_OK(
+      (vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
+           .ColorFormats(color_formats)
+           .VertexInput(std::span<const VkVertexInputBindingDescription>(&binding, 1), attributes)
+           .DynamicState(VK_DYNAMIC_STATE_CULL_MODE)
+           .Build(context, static_pipeline)));
+  REQUIRE_TRUE(!static_pipeline.UsesDynamicVertexInput());
+
+  vkw::GraphicsPipeline dynamic_pipeline;
+  if (context.VertexInputDynamicStateSupported()) {
+    REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
+                    .ColorFormats(color_formats)
+                    .DynamicVertexInput()
+                    .DynamicState(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)
+                    .DynamicState(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
+                    .Build(context, dynamic_pipeline)));
+    REQUIRE_TRUE(dynamic_pipeline.UsesDynamicVertexInput());
+  }
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+
+  const auto run = [&](VkPipeline pipeline, bool dynamic) -> bool {
+    const VkCommandBuffer cmd = pool.Allocate();
+    if (cmd == VK_NULL_HANDLE) {
+      return false;
+    }
+    const VkCommandBufferBeginInfo begin_info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+      return false;
+    }
+    vkw::CmdInitImageGeneral(cmd, color_image.Handle());
+
+    const std::array<VkRenderingAttachmentInfo, 1> attachments = {
+        vkw::MakeColorAttachment(color_view.Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 1.0F)),
+    };
+    vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (dynamic) {
+      const VkViewport viewport{
+          .x = 0.0F,
+          .y = 0.0F,
+          .width = static_cast<float>(kExtent),
+          .height = static_cast<float>(kExtent),
+          .minDepth = 0.0F,
+          .maxDepth = 1.0F,
+      };
+      const VkRect2D scissor{.offset = {0, 0}, .extent = {kExtent, kExtent}};
+      vkw::CmdSetViewportWithCount(cmd, std::span<const VkViewport>(&viewport, 1));
+      vkw::CmdSetScissorWithCount(cmd, std::span<const VkRect2D>(&scissor, 1));
+
+      const VkVertexInputBindingDescription2EXT binding2{
+          .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+          .binding = 0,
+          .stride = sizeof(VertexColor),
+          .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+          .divisor = 1,
+      };
+      const std::array<VkVertexInputAttributeDescription2EXT, 2> attributes2 = {{
+          {.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+           .location = 0,
+           .binding = 0,
+           .format = VK_FORMAT_R32G32_SFLOAT,
+           .offset = 0},
+          {.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+           .location = 1,
+           .binding = 0,
+           .format = VK_FORMAT_R32G32B32_SFLOAT,
+           .offset = 8},
+      }};
+      vkw::CmdSetVertexInput(cmd,
+                             std::span<const VkVertexInputBindingDescription2EXT>(&binding2, 1),
+                             std::span<const VkVertexInputAttributeDescription2EXT>(
+                                 attributes2.data(), attributes2.size()));
+    } else {
+      vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
+      vkw::CmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+    }
+    vkw::CmdBindVertexBuffer(cmd, 0, vertex_buffer.Handle());
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkw::CmdEndRendering(cmd);
+
+    vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1, 0, 1);
+    const VkBufferImageCopy copy_region{
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .mipLevel = 0,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+        .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
+    };
+    vkCmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1,
+                           &copy_region);
+    vkw::CmdBufferBarrier(cmd, readback.Handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                          VK_ACCESS_2_HOST_READ_BIT);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+      return false;
+    }
+    if (SubmitAndWait(context, cmd) != VK_SUCCESS) {
+      return false;
+    }
+    if (!readback.Invalidate()) {
+      return false;
+    }
+    const auto *pixels = static_cast<const std::uint8_t *>(readback.Mapped());
+    if (pixels == nullptr) {
+      return false;
+    }
+    const std::size_t center = ((kExtent / 2) * kExtent + (kExtent / 2)) * 4;
+    if (pixels[center] != 255 || pixels[center + 1] != 0 || pixels[center + 2] != 0
+        || pixels[center + 3] != 255) {
+      PrintError("vertex input pixel mismatch: got ({}, {}, {}, {})", pixels[center],
+                 pixels[center + 1], pixels[center + 2], pixels[center + 3]);
+      return false;
+    }
+    return true;
+  };
+
+  REQUIRE_TRUE(run(static_pipeline.Handle(), false));
+  if (dynamic_pipeline.Handle() != VK_NULL_HANDLE) {
+    REQUIRE_TRUE(run(dynamic_pipeline.Handle(), true));
+  } else {
+    PrintLine("dynamic vertex input not supported; skipped dynamic pipeline test");
+  }
 }
 
 auto TestFrameSync() -> void {
@@ -561,6 +786,7 @@ auto main() -> int {
   PrintLine("vkwrap tests (shaders: {})", VKW_TEST_SHADER_DIR);
   TestComputeBda();
   TestOffscreenGraphics();
+  TestVertexInputModes();
   TestFrameSync();
   TestContextQueueSelection();
   if (g_failures != 0) {

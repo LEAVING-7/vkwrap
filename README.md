@@ -11,21 +11,29 @@
 
 ### 固定 Vulkan 1.4
 
-`Context` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用以下特性：
+`Context` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用 Vulkan 1.4 必需的核心特性：
 
 - 动态渲染（`dynamicRendering`，无 `VkRenderPass` / `VkFramebuffer`）
 - `synchronization2`（`vkCmdPipelineBarrier2` / `vkQueueSubmit2`）
 - 时间线信号量（`timelineSemaphore`）— `FrameSync` 用单条单调递增时间线做帧节流
 - 缓冲区设备地址（`bufferDeviceAddress`）+ `scalarBlockLayout`
-- 描述符索引（`descriptorIndexing` 及 bindless 相关位）
 - `maintenance4` / `maintenance5` / `maintenance6`：
   - 64 位 `VkBufferUsageFlags2`（经 `VkBufferUsageFlags2CreateInfo`）
   - `vkCmdBindIndexBuffer2`
   - 管线创建时将 `VkShaderModuleCreateInfo` 直接链入
     `VkPipelineShaderStageCreateInfo::pNext`，不再创建 `VkShaderModule` 中间对象
 - `pushDescriptor`（Vulkan 1.4 核心化的 push descriptors，无需 descriptor pool）
-- `VK_EXT_vertex_input_dynamic_state`：整个顶点输入状态在绘制时通过
-  `vkCmdSetVertexInputEXT` 动态绑定，`GraphicsPipeline` 无需按顶点格式分叉
+
+可选能力在设备支持时查询并自动启用，不作为设备选择硬条件：
+
+- 描述符索引（`descriptorIndexing` 及 bindless 相关位）：`DescriptorSetLayout` 仍支持
+  `binding_flags` 透传；legacy 设备缺少对应位时需由使用方自行避免使用这些特性
+- `shaderDrawParameters`
+- `VK_EXT_vertex_input_dynamic_state`：设备支持时自动启用并可通过
+  `Context::VertexInputDynamicStateSupported()` 查询；`GraphicsPipelineBuilder`
+  默认使用静态 `pVertexInputState`（不需要该扩展），只有显式调用
+  `DynamicVertexInput()` 时才要求它，并在绘制前通过 `CmdSetVertexInput` /
+  `vkCmdSetVertexInputEXT` 动态绑定完整顶点输入状态
 - `VK_EXT_host_image_copy`（Vulkan 1.4 核心特性 `hostImageCopy`，可选加速）：
   - `Allocator::CreateImage` 在设备支持且图像符合条件时自动追加
     `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`（`Image::Usage()` 返回最终生效的 usage）；
@@ -38,6 +46,32 @@
     GPU 使用的图像请传 `allow_host_copy = false` 强制走同步的 staging 路径
 - 任意额外扩展可通过 `ContextCreateInfo::device_extensions` 与
   `extra_features`（pNext 特性链）按需开启
+
+### 图形管线构建（GraphicsPipelineBuilder）
+
+`GraphicsPipeline` 只作为 RAII 句柄，唯一创建入口是 `GraphicsPipelineBuilder`：
+
+- viewport / scissor 始终动态（`CmdSetViewportScissor` 或
+  `CmdSetViewportWithCount` / `CmdSetScissorWithCount`）；其余状态由 builder 方法
+  静态烘焙（blend attachment、blend constants、stencil、depth bounds、logic op 等）。
+- 顶点输入二选一：
+  - 默认：空静态 `pVertexInputState`；
+  - `VertexInput(bindings, attributes)`：静态 `pVertexInputState`，`CmdBindVertexBuffer`
+    绑定缓冲即可，不依赖任何扩展；
+  - `DynamicVertexInput()`：启用 `VK_DYNAMIC_STATE_VERTEX_INPUT_EXT`，绘制前调用
+    `CmdSetVertexInput`（基于 `VkVertexInputBindingDescription2EXT`，含 `divisor`）。
+- `DynamicState(VkDynamicState)` 是额外动态状态的通用入口：
+  - Vulkan 1.3+ 已并入核心的 extended dynamic state 1 和 EDS2 core 子集
+    （`VK_DYNAMIC_STATE_CULL_MODE`、`DEPTH_TEST_ENABLE`、`PRIMITIVE_TOPOLOGY`、
+    `RASTERIZER_DISCARD_ENABLE`、`DEPTH_BIAS_ENABLE`、`PRIMITIVE_RESTART_ENABLE`、
+    `VIEWPORT_WITH_COUNT` / `SCISSOR_WITH_COUNT` 等）无需扩展/feature，配套
+    `CmdSetCullMode` / `CmdSetDepthTestEnable` / `CmdSetViewportWithCount` 等封装；
+  - EDS2 可选状态（`LOGIC_OP` / `PATCH_CONTROL_POINTS`）与 EDS3 状态不内建封装：
+    通过 `device_extensions` + `extra_features` 显式开启扩展/feature 后，在 builder 中
+    用 `DynamicState(token)` 加入 token，并直接调用对应的 `vkCmdSet*EXT`。
+- 动态顶点输入但设备不支持时，`Build()` 返回 `VK_ERROR_FEATURE_NOT_PRESENT` 并
+  通过 `ReportError` 报告；失败时输出管线为空句柄。
+- `ComputePipeline` 仍使用简单 `Init(...)`，不需要 builder。
 
 ### 队列选择与跨队列协作
 
@@ -108,13 +142,14 @@ include/vkw/
   Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
                     viewport/scissor、动态顶点输入、push constants / push descriptors
   Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
-  Pipeline.hpp      PipelineLayout、GraphicsPipeline、ComputePipeline
+  Pipeline.hpp      PipelineLayout、GraphicsPipeline、GraphicsPipelineBuilder、
+                    ComputePipeline
   Swapchain.hpp     Swapchain（images / frames-in-flight 解耦）
   FrameSync.hpp     FrameSync（时间线信号量帧同步）
 src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
 tests/              vkw_tests：计算（BDA+push constants）、离屏图形
-                    （动态渲染 + push descriptors + 动态顶点输入 + 纹理采样）、FrameSync、
-                    Context 两阶段队列选择
+                    （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
+                    FrameSync、Context 两阶段队列选择
 examples/           vkw_queue_coop：transfer + compute 队列协同（两阶段选队列、
                     跨队列信号量同步、可自动回退同队列）
                     vkw_triangle：Win32 窗口 + swapchain + 三角形，支持 --frames N
@@ -177,6 +212,20 @@ layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(PushData))
 vkw::ComputePipeline pipeline;
 pipeline.Init(context.Device(), layout.Handle(), spirv);
 
+// 图形管线唯一入口：GraphicsPipelineBuilder（默认静态空顶点输入；可选静态或动态）
+std::vector<std::uint32_t> vert_spirv = /* read "shader.vert.spv" */;
+std::vector<std::uint32_t> frag_spirv = /* read "shader.frag.spv" */;
+const std::array<VkFormat, 1> color_formats = {VK_FORMAT_R8G8B8A8_UNORM};
+vkw::GraphicsPipeline graphics;
+if ((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
+         .ColorFormats(color_formats)
+         // .VertexInput(bindings, attributes)   // 静态 pVertexInputState
+         // .DynamicVertexInput()                // 动态顶点输入（需设备支持）
+         .Build(context, graphics))
+    != VK_SUCCESS) {
+  return 1;
+}
+
 // 录制与提交
 vkw::CommandPool pool;
 pool.Init(context.Device(), context.GraphicsQueue().family_index);
@@ -189,10 +238,10 @@ const VkCommandBuffer cmd = pool.Allocate();
 
 | 模块 | 主要内容 |
 | --- | --- |
-| `Context` | 校验 Vulkan 1.4、扩展与必需特性；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；验证层设置、`extra_features` 扩展特性链；队列命名。 |
+| `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state 等）支持时自动启用；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；验证层设置、`extra_features` 扩展特性链；队列命名。 |
 | `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
-| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering` / `CmdEndRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindIndexBuffer`（`vkCmdBindIndexBuffer2`）；`CmdPushConstants`；`CmdPushDescriptors`。 |
-| `Pipeline` | `PipelineLayout`；`GraphicsPipeline`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor/vertex input 动态，其余状态由 `GraphicsPipelineDesc` 静态烘焙，支持自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
+| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering` / `CmdEndRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；EDS1/EDS2 核心动态状态设置（`CmdSetCullMode` / `CmdSetFrontFace` / `CmdSetPrimitiveTopology` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount` / `CmdSetDepthTestEnable` 等）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`；`CmdBindIndexBuffer`（`vkCmdBindIndexBuffer2`）；`CmdPushConstants`；`CmdPushDescriptors`。 |
+| `Pipeline` | `PipelineLayout`；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
 | `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |

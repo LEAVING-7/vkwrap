@@ -141,10 +141,11 @@ auto main(int argc, char **argv) -> int {
   }
   const std::array<VkFormat, 1> color_formats = {swapchain.Format()};
   vkw::GraphicsPipeline pipeline;
-  if (pipeline.Init(context.Device(), pipeline_layout.Handle(),
-                    std::span<const std::uint32_t>(triangle_vert_spv),
-                    std::span<const std::uint32_t>(triangle_frag_spv),
-                    vkw::GraphicsPipelineDesc{.color_formats = color_formats})
+  if ((vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
+                                    std::span<const std::uint32_t>(triangle_vert_spv),
+                                    std::span<const std::uint32_t>(triangle_frag_spv))
+           .ColorFormats(color_formats)
+           .Build(context, pipeline))
       != VK_SUCCESS) {
     return 1;
   }
@@ -257,7 +258,6 @@ auto main(int argc, char **argv) -> int {
     vkw::CmdBeginRendering(cmd, swapchain.Extent(), attachments);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, swapchain.Extent());
-    vkw::CmdSetVertexInput(cmd, {}, {});
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkw::CmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());

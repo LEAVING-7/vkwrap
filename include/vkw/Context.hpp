@@ -44,8 +44,9 @@ struct ContextCreateInfo {
   // Platform surface extensions needed to create a window surface
   // (e.g. VK_KHR_surface + VK_KHR_win32_surface).
   std::span<const char *const> instance_extensions;
-  // Required device extensions. VK_EXT_vertex_input_dynamic_state is always
-  // required by the wrapper and appended automatically.
+  // Required device extensions. VK_EXT_vertex_input_dynamic_state is optional:
+  // the wrapper enables it automatically when the selected device supports it
+  // (query VertexInputDynamicStateSupported()).
   std::span<const char *const> device_extensions;
   // Requested queues used by the one-shot Init(). Empty selects one graphics +
   // compute queue. Ignored by the explicit InitInstance()/InitDevice() flow.
@@ -64,10 +65,12 @@ struct ContextCreateInfo {
 };
 
 // Owns the Vulkan 1.4 instance, physical device, logical device and queues.
-// The wrapper is fixed on Vulkan 1.4 and requires its modern core feature set:
-// dynamic rendering, synchronization2, timeline semaphores, descriptor
-// indexing, buffer device address, scalar block layout, maintenance 4/5/6 and
-// push descriptors, plus VK_EXT_vertex_input_dynamic_state.
+// The wrapper is fixed on Vulkan 1.4 and requires its mandatory core feature
+// set: dynamic rendering, synchronization2, timeline semaphores, buffer device
+// address, scalar block layout, maintenance 4/5/6 and push descriptors.
+// Optional capabilities (descriptor indexing, shader draw parameters,
+// VK_EXT_host_image_copy and VK_EXT_vertex_input_dynamic_state) are queried
+// and enabled when supported.
 class Context final {
  public:
   Context() = default;
@@ -172,6 +175,13 @@ class Context final {
     return host_image_copy_;
   }
 
+  // True when the device supports and enabled VK_EXT_vertex_input_dynamic_state
+  // (required only by GraphicsPipelineBuilder::DynamicVertexInput()).
+  [[nodiscard]]
+  auto VertexInputDynamicStateSupported() const -> bool {
+    return vertex_input_dynamic_state_;
+  }
+
  private:
   struct SelectionRange {
     std::size_t offset = 0;
@@ -190,6 +200,8 @@ class Context final {
   std::uint32_t device_api_version_ = 0;
   bool validation_enabled_ = false;
   bool host_image_copy_ = false;
+  bool vertex_input_dynamic_state_available_ = false;
+  bool vertex_input_dynamic_state_ = false;
   VkPhysicalDeviceProperties properties_{};
   void *extra_features_ = nullptr;
   std::vector<std::string> enabled_extensions_;

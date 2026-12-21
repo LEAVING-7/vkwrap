@@ -7,7 +7,9 @@ file(TO_CMAKE_PATH "${vkw_tests_shader_dir}" vkw_tests_shader_dir_cmake)
 vkwrap_compile_spirv(vkw_tests "${vkw_tests_shader_dir}"
     shaders/compute_bda.comp
     shaders/fullscreen.vert
-    shaders/textured.frag)
+    shaders/textured.frag
+    shaders/vertex_color.vert
+    shaders/vertex_color.frag)
 target_compile_definitions(vkw_tests PRIVATE
     VKW_TEST_SHADER_DIR="${vkw_tests_shader_dir_cmake}")
 

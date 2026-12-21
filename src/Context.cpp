@@ -145,39 +145,36 @@ struct FeatureChain {
   VkPhysicalDeviceVulkan13Features v13{};
   VkPhysicalDeviceVulkan14Features v14{};
   VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input_dynamic_state{};
-  VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{};
 };
 
-void InitFeatureChain(FeatureChain &chain, bool enable_eds3, void *extra_features) {
+void InitFeatureChain(FeatureChain &chain, bool enable_vertex_input, void *extra_features) {
   chain = {};
   chain.base.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   chain.v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
   chain.v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   chain.v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
   chain.v14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
-  chain.vertex_input_dynamic_state.sType =
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
-  chain.eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
   chain.base.pNext = &chain.v11;
   chain.v11.pNext = &chain.v12;
   chain.v12.pNext = &chain.v13;
   chain.v13.pNext = &chain.v14;
-  chain.v14.pNext = &chain.vertex_input_dynamic_state;
-  if (enable_eds3) {
-    chain.vertex_input_dynamic_state.pNext = &chain.eds3;
-    chain.eds3.pNext = extra_features;
-  } else {
+  if (enable_vertex_input) {
+    chain.vertex_input_dynamic_state.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
     chain.vertex_input_dynamic_state.pNext = extra_features;
+    chain.v14.pNext = &chain.vertex_input_dynamic_state;
+  } else {
+    chain.v14.pNext = extra_features;
   }
 }
 
-// Returns the name of the first missing required feature, or nullptr.
+// Returns the name of the first missing mandatory Vulkan 1.4 core feature, or
+// nullptr. Optional capabilities (descriptor indexing, shader draw parameters,
+// VK_EXT_vertex_input_dynamic_state, ...) are enabled when supported instead of
+// being required for device selection.
 auto FindMissingRequiredFeature(const FeatureChain &chain) -> const char * {
   if (chain.base.features.shaderSampledImageArrayDynamicIndexing == VK_FALSE) {
     return "shaderSampledImageArrayDynamicIndexing";
-  }
-  if (chain.v11.shaderDrawParameters == VK_FALSE) {
-    return "shaderDrawParameters";
   }
   if (chain.v12.timelineSemaphore == VK_FALSE) {
     return "timelineSemaphore";
@@ -187,21 +184,6 @@ auto FindMissingRequiredFeature(const FeatureChain &chain) -> const char * {
   }
   if (chain.v12.scalarBlockLayout == VK_FALSE) {
     return "scalarBlockLayout";
-  }
-  if (chain.v12.descriptorIndexing == VK_FALSE) {
-    return "descriptorIndexing";
-  }
-  if (chain.v12.shaderSampledImageArrayNonUniformIndexing == VK_FALSE) {
-    return "shaderSampledImageArrayNonUniformIndexing";
-  }
-  if (chain.v12.descriptorBindingSampledImageUpdateAfterBind == VK_FALSE) {
-    return "descriptorBindingSampledImageUpdateAfterBind";
-  }
-  if (chain.v12.descriptorBindingPartiallyBound == VK_FALSE) {
-    return "descriptorBindingPartiallyBound";
-  }
-  if (chain.v12.descriptorBindingUpdateUnusedWhilePending == VK_FALSE) {
-    return "descriptorBindingUpdateUnusedWhilePending";
   }
   if (chain.v13.dynamicRendering == VK_FALSE) {
     return "dynamicRendering";
@@ -220,9 +202,6 @@ auto FindMissingRequiredFeature(const FeatureChain &chain) -> const char * {
   }
   if (chain.v14.pushDescriptor == VK_FALSE) {
     return "pushDescriptor";
-  }
-  if (chain.vertex_input_dynamic_state.vertexInputDynamicState == VK_FALSE) {
-    return "vertexInputDynamicState";
   }
   return nullptr;
 }
@@ -443,12 +422,6 @@ auto Context::SetupDeviceExtensions(const ContextCreateInfo &create_info) -> VkR
       enabled_extensions_.emplace_back(name);
     }
   }
-  const bool has_vertex_input = std::any_of(
-      enabled_extensions_.begin(), enabled_extensions_.end(),
-      [](const std::string &ext) -> bool { return ext == kVertexInputDynamicStateExtension; });
-  if (!has_vertex_input) {
-    enabled_extensions_.emplace_back(kVertexInputDynamicStateExtension);
-  }
   return VK_SUCCESS;
 }
 
@@ -467,17 +440,17 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
     family_counts[selection.family_index] = already + selection.queue_count;
   }
 
-  const bool enable_eds3 = std::any_of(
-      enabled_extensions_.begin(), enabled_extensions_.end(), [](const std::string &ext) -> bool {
-        return ext == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
-      });
+  const bool enable_vertex_input = vertex_input_dynamic_state_available_;
   FeatureChain features;
-  InitFeatureChain(features, enable_eds3, extra_features_);
+  InitFeatureChain(features, enable_vertex_input, extra_features_);
   vkGetPhysicalDeviceFeatures2(physical_device_, &features.base);
   if (const char *missing_feature = FindMissingRequiredFeature(features);
       missing_feature != nullptr) {
     ReportError("device lacks required feature {}", missing_feature);
     return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+  if (enable_vertex_input && !HasDeviceExtension(kVertexInputDynamicStateExtension)) {
+    enabled_extensions_.emplace_back(kVertexInputDynamicStateExtension);
   }
 
   std::vector<VkDeviceQueueCreateInfo> queue_infos;
@@ -520,6 +493,7 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
   volkLoadDevice(device_);
   SetObjectName(device_, device_, "vkwrap.device");
   host_image_copy_ = features.v14.hostImageCopy == VK_TRUE;
+  vertex_input_dynamic_state_ = enable_vertex_input;
 
   std::vector<std::uint32_t> family_next_queue(queue_families_.size(), 0);
   queues_.clear();
@@ -682,15 +656,11 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
   devices.resize(device_count);
   (void)vkEnumeratePhysicalDevices(instance_, &device_count, devices.data());
 
-  const bool enable_eds3 = std::any_of(
-      enabled_extensions_.begin(), enabled_extensions_.end(), [](const std::string &ext) -> bool {
-        return ext == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
-      });
-
   VkPhysicalDevice chosen = VK_NULL_HANDLE;
   int best_score = -1;
   VkPhysicalDeviceProperties chosen_properties{};
   std::vector<QueueFamilyInfo> chosen_families;
+  bool chosen_vertex_input_dynamic_state = false;
   std::string last_reason = "no suitable physical device";
 
   for (const VkPhysicalDevice device : devices) {
@@ -729,8 +699,10 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       }
     }
 
+    const bool has_vertex_input_extension =
+        HasExtension(extensions, kVertexInputDynamicStateExtension);
     FeatureChain features;
-    InitFeatureChain(features, enable_eds3, extra_features_);
+    InitFeatureChain(features, has_vertex_input_extension, extra_features_);
     vkGetPhysicalDeviceFeatures2(device, &features.base);
     if (const char *missing_feature = FindMissingRequiredFeature(features);
         missing_feature != nullptr) {
@@ -745,6 +717,9 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       best_score = score;
       chosen_properties = properties;
       chosen_families = families;
+      chosen_vertex_input_dynamic_state =
+          has_vertex_input_extension
+          && features.vertex_input_dynamic_state.vertexInputDynamicState == VK_TRUE;
     }
   }
 
@@ -756,6 +731,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
   properties_ = chosen_properties;
   device_api_version_ = properties_.apiVersion;
   queue_families_ = std::move(chosen_families);
+  vertex_input_dynamic_state_available_ = chosen_vertex_input_dynamic_state;
   return VK_SUCCESS;
 }
 
@@ -784,6 +760,8 @@ void Context::Shutdown() {
   device_api_version_ = 0;
   validation_enabled_ = false;
   host_image_copy_ = false;
+  vertex_input_dynamic_state_available_ = false;
+  vertex_input_dynamic_state_ = false;
   properties_ = {};
 }
 
