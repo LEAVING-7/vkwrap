@@ -2,9 +2,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <format>
-#include <fstream>
-#include <utility>
 #include <vector>
 
 #include "vkw/Common.hpp"
@@ -18,25 +17,37 @@ constexpr std::uint32_t kSpirvMagic = 0x07230203U;
 }  // namespace
 
 auto LoadSpirv(const std::filesystem::path &path) -> std::vector<std::uint32_t> {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
+  std::FILE *file = std::fopen(path.string().c_str(), "rb");
+  if (file == nullptr) {
     ReportError("cannot open shader {}", path.string());
     return {};
   }
-  file.seekg(0, std::ios::end);
-  const std::streamsize raw_size = file.tellg();
+  if (std::fseek(file, 0, SEEK_END) != 0) {
+    std::fclose(file);
+    ReportError("cannot seek shader {}", path.string());
+    return {};
+  }
+  const long raw_size = std::ftell(file);
   if (raw_size <= 0) {
+    std::fclose(file);
     ReportError("invalid SPIR-V size {} in {}", raw_size, path.string());
     return {};
   }
   const auto size = static_cast<std::size_t>(raw_size);
   if (size < sizeof(std::uint32_t) || size % sizeof(std::uint32_t) != 0) {
+    std::fclose(file);
     ReportError("invalid SPIR-V size {} in {}", size, path.string());
     return {};
   }
-  file.seekg(0, std::ios::beg);
+  if (std::fseek(file, 0, SEEK_SET) != 0) {
+    std::fclose(file);
+    ReportError("cannot seek shader {}", path.string());
+    return {};
+  }
   std::vector<std::uint32_t> words(size / sizeof(std::uint32_t));
-  if (!file.read(reinterpret_cast<char *>(words.data()), static_cast<std::streamsize>(size))) {
+  const std::size_t read_size = std::fread(words.data(), 1, size, file);
+  std::fclose(file);
+  if (read_size != size) {
     ReportError("failed to read shader {}", path.string());
     return {};
   }

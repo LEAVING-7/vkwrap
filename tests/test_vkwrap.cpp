@@ -4,10 +4,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
-#include <print>
 #include <source_location>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "vkw/Allocator.hpp"
@@ -22,13 +23,26 @@ namespace {
 
 int g_failures = 0;
 
+template <typename... Args>
+void PrintLine(std::format_string<Args...> fmt, Args &&...args) {
+  const std::string line = std::format(fmt, std::forward<Args>(args)...);
+  std::fwrite(line.data(), 1, line.size(), stdout);
+  std::fputc('\n', stdout);
+}
+
+template <typename... Args>
+void PrintError(std::format_string<Args...> fmt, Args &&...args) {
+  const std::string line = std::format(fmt, std::forward<Args>(args)...);
+  std::fwrite(line.data(), 1, line.size(), stderr);
+  std::fputc('\n', stderr);
+}
+
 auto CheckBool(bool condition, const char *expression,
                const std::source_location &location = std::source_location::current()) -> bool {
   if (condition) {
     return true;
   }
-  std::println(stderr, "{}:{}: check failed: {}", location.file_name(), location.line(),
-               expression);
+  PrintError("{}:{}: check failed: {}", location.file_name(), location.line(), expression);
   ++g_failures;
   return false;
 }
@@ -38,8 +52,8 @@ auto CheckVk(VkResult result, const char *expression,
   if (result == VK_SUCCESS) {
     return true;
   }
-  std::println(stderr, "{}:{}: {} returned {}", location.file_name(), location.line(), expression,
-               vkw::VkResultName(result));
+  PrintError("{}:{}: {} returned {}", location.file_name(), location.line(), expression,
+             vkw::VkResultName(result));
   ++g_failures;
   return false;
 }
@@ -64,7 +78,7 @@ auto SubmitAndWait(vkw::Context &context, VkCommandBuffer cmd) -> VkResult {
   VkFence fence = VK_NULL_HANDLE;
   VkResult result = vkCreateFence(device, &fence_info, nullptr, &fence);
   if (result != VK_SUCCESS) {
-    std::println(stderr, "vkCreateFence failed ({})", vkw::VkResultName(result));
+    PrintError("vkCreateFence failed ({})", vkw::VkResultName(result));
     return result;
   }
   const VkCommandBufferSubmitInfo cmd_info{
@@ -82,7 +96,7 @@ auto SubmitAndWait(vkw::Context &context, VkCommandBuffer cmd) -> VkResult {
   }
   vkDestroyFence(device, fence, nullptr);
   if (result != VK_SUCCESS) {
-    std::println(stderr, "queue submit/wait failed ({})", vkw::VkResultName(result));
+    PrintError("queue submit/wait failed ({})", vkw::VkResultName(result));
   }
   return result;
 }
@@ -108,7 +122,7 @@ struct TintPush {
 static_assert(sizeof(TintPush) == 16);
 
 auto TestComputeBda() -> void {
-  std::println("test: compute + BDA + push constants");
+  PrintLine("test: compute + BDA + push constants");
   vkw::Context context;
   REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
 
@@ -172,17 +186,17 @@ auto TestComputeBda() -> void {
     const float expected = input[i] * 2.0F + 1.0F;
     if (out[i] != expected) {
       CheckBool(false, "compute output value mismatch");
-      std::println(stderr, "index {}: got {}, expected {}", i, out[i], expected);
+      PrintError("index {}: got {}, expected {}", i, out[i], expected);
       return;
     }
   }
 }
 
 auto TestOffscreenGraphics() -> void {
-  std::println("test: offscreen dynamic rendering + push descriptors + vertex input dynamic state");
+  PrintLine("test: offscreen dynamic rendering + push descriptors + vertex input dynamic state");
   vkw::Context context;
   REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
-  std::println("host image copy: {}", context.HostImageCopySupported() ? "ON" : "OFF");
+  PrintLine("host image copy: {}", context.HostImageCopySupported() ? "ON" : "OFF");
 
   vkw::Allocator allocator;
   REQUIRE_OK(allocator.Init(context));
@@ -401,9 +415,9 @@ auto TestOffscreenGraphics() -> void {
     const std::array<std::uint8_t, 4> actual = pixel_at(x, y);
     if (actual != expected) {
       CheckBool(false, "offscreen pixel mismatch");
-      std::println(stderr, "pixel ({}, {}): got ({}, {}, {}, {}), expected ({}, {}, {}, {})", x, y,
-                   actual[0], actual[1], actual[2], actual[3], expected[0], expected[1],
-                   expected[2], expected[3]);
+      PrintError("pixel ({}, {}): got ({}, {}, {}, {}), expected ({}, {}, {}, {})", x, y, actual[0],
+                 actual[1], actual[2], actual[3], expected[0], expected[1], expected[2],
+                 expected[3]);
     }
   };
   expect_pixel(0, 0, {255, 0, 0, 255});
@@ -413,7 +427,7 @@ auto TestOffscreenGraphics() -> void {
 }
 
 auto TestFrameSync() -> void {
-  std::println("test: timeline semaphore frame sync");
+  PrintLine("test: timeline semaphore frame sync");
   vkw::Context context;
   REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
   const vkw::QueueInfo queue = context.GraphicsQueue();
@@ -476,14 +490,14 @@ auto TestFrameSync() -> void {
 }  // namespace
 
 auto main() -> int {
-  std::println("vkwrap tests (shaders: {})", VKW_TEST_SHADER_DIR);
+  PrintLine("vkwrap tests (shaders: {})", VKW_TEST_SHADER_DIR);
   TestComputeBda();
   TestOffscreenGraphics();
   TestFrameSync();
   if (g_failures != 0) {
-    std::println(stderr, "{} check(s) failed", g_failures);
+    PrintError("{} check(s) failed", g_failures);
     return 1;
   }
-  std::println("all vkwrap tests passed");
+  PrintLine("all vkwrap tests passed");
   return 0;
 }

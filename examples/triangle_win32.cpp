@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <print>
 #include <span>
 #include <vector>
 
@@ -74,7 +73,7 @@ auto main(int argc, char **argv) -> int {
   window_class.hInstance = hinstance;
   window_class.lpszClassName = L"VkwTriangleWindow";
   if (RegisterClassExW(&window_class) == 0) {
-    std::println(stderr, "RegisterClassExW failed");
+    std::fprintf(stderr, "RegisterClassExW failed\n");
     return 1;
   }
 
@@ -85,7 +84,7 @@ auto main(int argc, char **argv) -> int {
                       CW_USEDEFAULT, CW_USEDEFAULT, window_rect.right - window_rect.left,
                       window_rect.bottom - window_rect.top, nullptr, nullptr, hinstance, nullptr);
   if (hwnd == nullptr) {
-    std::println(stderr, "CreateWindowExW failed");
+    std::fprintf(stderr, "CreateWindowExW failed\n");
     UnregisterClassW(window_class.lpszClassName, hinstance);
     return 1;
   }
@@ -312,7 +311,7 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (ok) {
-    std::println("presented {} frames", frames_presented);
+    std::printf("presented %llu frames\n", static_cast<unsigned long long>(frames_presented));
   }
   vkDeviceWaitIdle(device);
   swapchain.Shutdown();

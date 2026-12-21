@@ -121,7 +121,9 @@ cmake --build build/win-clang-release
 
 工具链策略与 opengl-engine 一致：`clang++`（MSVC ABI）、C++23、
 第一方代码禁用异常与 RTTI（`-fno-exceptions -fno-rtti`）、
-`-Wall -Wextra -Wpedantic`。需要 CMake ≥ 3.31、Ninja、Vulkan SDK 1.4。
+`-Wall -Wextra -Wpedantic`。不使用 C++ iostream / 流库（输出使用 C stdio，
+SPIR-V 读取使用 `std::fopen` / `std::fread`）。
+需要 CMake ≥ 3.31、Ninja、Vulkan SDK 1.4。
 
 ## 最小用法示例
 

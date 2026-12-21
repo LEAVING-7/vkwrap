@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
-#include <print>
 #include <string>
 #include <utility>
 #include <vector>
@@ -252,11 +251,11 @@ VKAPI_ATTR auto VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT 
   if ((static_cast<std::uint32_t>(severity)
        & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT))
       != 0) {
-    std::println(stderr, "VK[{}] {}", id, message);
+    std::fprintf(stderr, "VK[%s] %s\n", id, message);
   } else if ((static_cast<std::uint32_t>(severity)
               & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT))
              != 0) {
-    std::println(stderr, "VK[{}] {}", id, message);
+    std::fprintf(stderr, "VK[%s] %s\n", id, message);
   }
   return VK_FALSE;
 }
@@ -521,7 +520,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
             vkCreateDebugUtilsMessengerEXT(instance_, &messenger_info, nullptr, &debug_messenger_);
         result != VK_SUCCESS) {
       debug_messenger_ = VK_NULL_HANDLE;
-      std::println(stderr, "[vkw][warn] vkCreateDebugUtilsMessengerEXT failed ({})",
+      std::fprintf(stderr, "[vkw][warn] vkCreateDebugUtilsMessengerEXT failed (%s)\n",
                    VkResultName(result));
     }
   }

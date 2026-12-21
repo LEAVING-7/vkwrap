@@ -1,7 +1,6 @@
 #include "vkw/DebugUtils.hpp"
 
 #include <cstdio>
-#include <print>
 
 namespace vkw {
 namespace {
@@ -39,7 +38,8 @@ void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
       (static_cast<std::uint32_t>(severity)
        & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT))
       != 0;
-  std::println(stderr, "[vkw][{}] {}", is_error ? "error" : "warn", message);
+  std::fprintf(stderr, "[vkw][%s] %.*s\n", is_error ? "error" : "warn",
+               static_cast<int>(message.size()), message.data());
 }
 
 }  // namespace vkw
