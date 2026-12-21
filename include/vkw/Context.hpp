@@ -22,6 +22,22 @@ struct QueueRequest {
   std::uint32_t count = 1;
 };
 
+// Queue family properties reported by the selected physical device.
+struct QueueFamilyInfo {
+  std::uint32_t family_index = 0;
+  VkQueueFlags flags = 0;
+  std::uint32_t queue_count = 0;
+  std::uint32_t timestamp_valid_bits = 0;
+  VkExtent3D min_image_transfer_granularity{};
+};
+
+// Explicit queue selection passed to Context::InitDevice(). Multiple
+// selections may target the same family; their queue counts are aggregated.
+struct QueueSelection {
+  std::uint32_t family_index = 0;
+  std::uint32_t queue_count = 1;
+};
+
 struct ContextCreateInfo {
   const char *app_name = "vkwrap";
   std::uint32_t app_version = 1;
@@ -31,11 +47,14 @@ struct ContextCreateInfo {
   // Required device extensions. VK_EXT_vertex_input_dynamic_state is always
   // required by the wrapper and appended automatically.
   std::span<const char *const> device_extensions;
-  // Requested queues. Empty selects one graphics + compute queue.
+  // Requested queues used by the one-shot Init(). Empty selects one graphics +
+  // compute queue. Ignored by the explicit InitInstance()/InitDevice() flow.
   std::span<const QueueRequest> queues;
   // Optional pNext chain of feature structs (e.g. extension features such as
   // VkPhysicalDeviceMeshShaderFeaturesEXT). The chain is appended after the
   // core 1.1-1.4 feature structs, queried, and enabled when supported.
+  // In the two-phase flow the pointed-to chain must stay alive from
+  // InitInstance() until InitDevice() returns.
   void *extra_features = nullptr;
 #ifndef NDEBUG
   bool enable_validation = true;
@@ -56,7 +75,34 @@ class Context final {
   auto operator=(const Context &) -> Context & = delete;
   ~Context();
 
+  // One-shot initialization: instance + physical device + automatic queue
+  // selection from ContextCreateInfo::queues + logical device. Any failure
+  // leaves the Context shut down.
   auto Init(const ContextCreateInfo &create_info) -> VkResult;
+
+  // Two-phase explicit initialization:
+  //   1. InitInstance(): create the VkInstance (and debug messenger) and select
+  //      the physical device; no logical device or queues are created yet.
+  //   2. QueueFamilies(): inspect the physical device's queue families.
+  //   3. InitDevice(selections): create the logical device with the user's
+  //      chosen queues. On failure the instance/physical-device state stays
+  //      intact so the caller can retry with different selections or call
+  //      Shutdown().
+  auto InitInstance(const ContextCreateInfo &create_info) -> VkResult;
+
+  [[nodiscard]]
+  auto QueueFamilies() const -> std::span<const QueueFamilyInfo> {
+    return queue_families_;
+  }
+
+  auto InitDevice(std::span<const QueueSelection> selections) -> VkResult;
+
+  // Resolved queue for `selection_index` passed to InitDevice() (or to Init()'s
+  // automatic selection, ordered by family index). Returns an empty QueueInfo
+  // when the index is out of range.
+  [[nodiscard]]
+  auto Queue(std::size_t selection_index, std::uint32_t queue_index = 0) const -> QueueInfo;
+
   void Shutdown();
 
   [[nodiscard]]
@@ -127,10 +173,14 @@ class Context final {
   }
 
  private:
-  auto InitInternal(const ContextCreateInfo &create_info) -> VkResult;
+  struct SelectionRange {
+    std::size_t offset = 0;
+    std::size_t queue_count = 0;
+  };
+
+  auto SetupDeviceExtensions(const ContextCreateInfo &create_info) -> VkResult;
   auto CreateInstance(const ContextCreateInfo &create_info) -> VkResult;
-  auto SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkResult;
-  auto CreateDevice(const ContextCreateInfo &create_info) -> VkResult;
+  auto SelectPhysicalDevice(std::span<const QueueRequest> queue_requests) -> VkResult;
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
@@ -141,8 +191,10 @@ class Context final {
   bool validation_enabled_ = false;
   bool host_image_copy_ = false;
   VkPhysicalDeviceProperties properties_{};
+  void *extra_features_ = nullptr;
   std::vector<std::string> enabled_extensions_;
-  std::vector<VkQueueFlags> queue_family_flags_;
+  std::vector<QueueFamilyInfo> queue_families_;
+  std::vector<SelectionRange> selection_ranges_;
   std::vector<QueueInfo> queues_;
 };
 

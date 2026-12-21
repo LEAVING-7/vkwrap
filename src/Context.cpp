@@ -57,12 +57,23 @@ auto HasLayer(const char *name) -> bool {
   });
 }
 
-auto EnumerateQueueFamilies(VkPhysicalDevice device) -> std::vector<VkQueueFamilyProperties> {
+auto EnumerateQueueFamilies(VkPhysicalDevice device) -> std::vector<QueueFamilyInfo> {
   std::uint32_t count = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
-  std::vector<VkQueueFamilyProperties> families(count);
+  std::vector<VkQueueFamilyProperties> properties(count);
   if (count > 0) {
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, properties.data());
+  }
+  std::vector<QueueFamilyInfo> families;
+  families.reserve(properties.size());
+  for (std::uint32_t i = 0; i < properties.size(); ++i) {
+    families.push_back(QueueFamilyInfo{
+        .family_index = i,
+        .flags = properties[i].queueFlags,
+        .queue_count = properties[i].queueCount,
+        .timestamp_valid_bits = properties[i].timestampValidBits,
+        .min_image_transfer_granularity = properties[i].minImageTransferGranularity,
+    });
   }
   return families;
 }
@@ -80,14 +91,12 @@ auto NormalizeQueueRequests(std::span<const QueueRequest> requests) -> std::vect
 
 struct QueuePlan {
   std::vector<std::uint32_t> family_queue_counts;
-  std::vector<QueueInfo> queues;
 };
 
-auto BuildQueuePlan(const std::vector<VkQueueFamilyProperties> &families,
+auto BuildQueuePlan(std::span<const QueueFamilyInfo> families,
                     std::span<const QueueRequest> requests, QueuePlan &plan, std::string &error)
     -> bool {
   plan.family_queue_counts.assign(families.size(), 0);
-  plan.queues.clear();
   for (std::size_t request_index = 0; request_index < requests.size(); ++request_index) {
     const QueueRequest &request = requests[request_index];
     if (request.flags == 0 || request.count == 0) {
@@ -98,16 +107,16 @@ auto BuildQueuePlan(const std::vector<VkQueueFamilyProperties> &families,
     std::uint32_t best_family = UINT32_MAX;
     int best_score = -1;
     for (std::uint32_t family_index = 0; family_index < families.size(); ++family_index) {
-      const VkQueueFamilyProperties &family = families[family_index];
-      if ((family.queueFlags & request.flags) != request.flags) {
+      const QueueFamilyInfo &family = families[family_index];
+      if ((family.flags & request.flags) != request.flags) {
         continue;
       }
       const std::uint32_t already = plan.family_queue_counts[family_index];
-      if (already + request.count > family.queueCount) {
+      if (already + request.count > family.queue_count) {
         continue;
       }
       int score = 0;
-      if ((family.queueFlags & ~request.flags) == 0) {
+      if ((family.flags & ~request.flags) == 0) {
         score += 100;  // Dedicated family.
       }
       if (already > 0) {
@@ -122,10 +131,6 @@ auto BuildQueuePlan(const std::vector<VkQueueFamilyProperties> &families,
       error = std::format("no queue family satisfies request {} (flags={}, count={})",
                           request_index, request.flags, request.count);
       return false;
-    }
-    const std::uint32_t base_index = plan.family_queue_counts[best_family];
-    for (std::uint32_t i = 0; i < request.count; ++i) {
-      plan.queues.push_back(QueueInfo{.family_index = best_family, .queue_index = base_index + i});
     }
     plan.family_queue_counts[best_family] += request.count;
   }
@@ -367,14 +372,70 @@ Context::~Context() { Shutdown(); }
 
 auto Context::Init(const ContextCreateInfo &create_info) -> VkResult {
   Shutdown();
-  const VkResult result = InitInternal(create_info);
+  VkResult result = SetupDeviceExtensions(create_info);
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  extra_features_ = create_info.extra_features;
+  result = CreateInstance(create_info);
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  const std::vector<QueueRequest> requests = NormalizeQueueRequests(create_info.queues);
+  result = SelectPhysicalDevice(requests);
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  QueuePlan plan;
+  std::string plan_error;
+  if (!BuildQueuePlan(queue_families_, requests, plan, plan_error)) {
+    ReportError("device queue plan failed: {}", plan_error);
+    Shutdown();
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  std::vector<QueueSelection> selections;
+  selections.reserve(queue_families_.size());
+  for (std::uint32_t family_index = 0; family_index < plan.family_queue_counts.size();
+       ++family_index) {
+    if (plan.family_queue_counts[family_index] > 0) {
+      selections.push_back(QueueSelection{
+          .family_index = family_index,
+          .queue_count = plan.family_queue_counts[family_index],
+      });
+    }
+  }
+  result = InitDevice(selections);
   if (result != VK_SUCCESS) {
     Shutdown();
   }
   return result;
 }
 
-auto Context::InitInternal(const ContextCreateInfo &create_info) -> VkResult {
+auto Context::InitInstance(const ContextCreateInfo &create_info) -> VkResult {
+  Shutdown();
+  VkResult result = SetupDeviceExtensions(create_info);
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  extra_features_ = create_info.extra_features;
+  result = CreateInstance(create_info);
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  result = SelectPhysicalDevice({});
+  if (result != VK_SUCCESS) {
+    Shutdown();
+    return result;
+  }
+  return VK_SUCCESS;
+}
+
+auto Context::SetupDeviceExtensions(const ContextCreateInfo &create_info) -> VkResult {
   enabled_extensions_.clear();
   for (const char *name : create_info.device_extensions) {
     if (name == nullptr) {
@@ -394,14 +455,127 @@ auto Context::InitInternal(const ContextCreateInfo &create_info) -> VkResult {
   if (!has_vertex_input) {
     enabled_extensions_.emplace_back(kVertexInputDynamicStateExtension);
   }
+  return VK_SUCCESS;
+}
 
-  if (const VkResult result = CreateInstance(create_info); result != VK_SUCCESS) {
+auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult {
+  if (instance_ == VK_NULL_HANDLE || physical_device_ == VK_NULL_HANDLE) {
+    ReportError("Context::InitDevice: call InitInstance() first");
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (device_ != VK_NULL_HANDLE) {
+    ReportError("Context::InitDevice: logical device already created");
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (selections.empty()) {
+    ReportError("Context::InitDevice: no queue selections");
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+
+  std::vector<std::uint32_t> family_counts(queue_families_.size(), 0);
+  for (std::size_t i = 0; i < selections.size(); ++i) {
+    const QueueSelection &selection = selections[i];
+    if (selection.family_index >= queue_families_.size()) {
+      ReportError("Context::InitDevice: selection {} family_index {} out of range", i,
+                  selection.family_index);
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (selection.queue_count == 0) {
+      ReportError("Context::InitDevice: selection {} queue_count is zero", i);
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const QueueFamilyInfo &family = queue_families_[selection.family_index];
+    const std::uint32_t already = family_counts[selection.family_index];
+    if (selection.queue_count > family.queue_count - already) {
+      ReportError("Context::InitDevice: family {} requested {} queues, only {} available",
+                  selection.family_index, already + selection.queue_count, family.queue_count);
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    family_counts[selection.family_index] = already + selection.queue_count;
+  }
+
+  const bool enable_eds3 = std::any_of(
+      enabled_extensions_.begin(), enabled_extensions_.end(), [](const std::string &ext) -> bool {
+        return ext == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+      });
+  FeatureChain features;
+  InitFeatureChain(features, enable_eds3, extra_features_);
+  vkGetPhysicalDeviceFeatures2(physical_device_, &features.base);
+  if (const char *missing_feature = FindMissingRequiredFeature(features);
+      missing_feature != nullptr) {
+    ReportError("device lacks required feature {}", missing_feature);
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  std::vector<VkDeviceQueueCreateInfo> queue_infos;
+  std::vector<std::vector<float>> queue_priorities;
+  queue_infos.reserve(queue_families_.size());
+  queue_priorities.reserve(queue_families_.size());
+  for (std::uint32_t family_index = 0; family_index < family_counts.size(); ++family_index) {
+    const std::uint32_t count = family_counts[family_index];
+    if (count == 0) {
+      continue;
+    }
+    queue_priorities.emplace_back(count, 1.0F);
+    queue_infos.push_back(VkDeviceQueueCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family_index,
+        .queueCount = count,
+        .pQueuePriorities = queue_priorities.back().data(),
+    });
+  }
+
+  std::vector<const char *> extension_names;
+  extension_names.reserve(enabled_extensions_.size());
+  for (const std::string &extension : enabled_extensions_) {
+    extension_names.push_back(extension.c_str());
+  }
+  const VkDeviceCreateInfo device_info{
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &features.base,
+      .queueCreateInfoCount = static_cast<std::uint32_t>(queue_infos.size()),
+      .pQueueCreateInfos = queue_infos.data(),
+      .enabledExtensionCount = static_cast<std::uint32_t>(extension_names.size()),
+      .ppEnabledExtensionNames = extension_names.data(),
+  };
+  if (const VkResult result = vkCreateDevice(physical_device_, &device_info, nullptr, &device_);
+      result != VK_SUCCESS) {
+    device_ = VK_NULL_HANDLE;
+    ReportError("vkCreateDevice failed ({})", VkResultName(result));
     return result;
   }
-  if (const VkResult result = SelectPhysicalDevice(create_info); result != VK_SUCCESS) {
-    return result;
+  volkLoadDevice(device_);
+  SetObjectName(device_, device_, "vkwrap.device");
+  host_image_copy_ = features.v14.hostImageCopy == VK_TRUE;
+
+  std::vector<std::uint32_t> family_next_queue(queue_families_.size(), 0);
+  queues_.clear();
+  selection_ranges_.clear();
+  for (const QueueSelection &selection : selections) {
+    const SelectionRange range{.offset = queues_.size(), .queue_count = selection.queue_count};
+    for (std::uint32_t i = 0; i < selection.queue_count; ++i) {
+      const std::uint32_t queue_index = family_next_queue[selection.family_index]++;
+      QueueInfo info{.family_index = selection.family_index, .queue_index = queue_index};
+      vkGetDeviceQueue(device_, info.family_index, info.queue_index, &info.queue);
+      queues_.push_back(info);
+    }
+    selection_ranges_.push_back(range);
   }
-  return CreateDevice(create_info);
+  for (std::size_t i = 0; i < queues_.size(); ++i) {
+    SetObjectName(device_, queues_[i].queue, std::format("vkwrap.queue[{}]", i));
+  }
+  return VK_SUCCESS;
+}
+
+auto Context::Queue(std::size_t selection_index, std::uint32_t queue_index) const -> QueueInfo {
+  if (selection_index >= selection_ranges_.size()) {
+    return QueueInfo{};
+  }
+  const SelectionRange &range = selection_ranges_[selection_index];
+  if (queue_index >= range.queue_count) {
+    return QueueInfo{};
+  }
+  return queues_[range.offset + queue_index];
 }
 
 auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
@@ -527,7 +701,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
   return VK_SUCCESS;
 }
 
-auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkResult {
+auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests) -> VkResult {
   std::vector<VkPhysicalDevice> devices;
   std::uint32_t device_count = 0;
   (void)vkEnumeratePhysicalDevices(instance_, &device_count, nullptr);
@@ -538,7 +712,6 @@ auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkRe
   devices.resize(device_count);
   (void)vkEnumeratePhysicalDevices(instance_, &device_count, devices.data());
 
-  const std::vector<QueueRequest> requests = NormalizeQueueRequests(create_info.queues);
   const bool enable_eds3 = std::any_of(
       enabled_extensions_.begin(), enabled_extensions_.end(), [](const std::string &ext) -> bool {
         return ext == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
@@ -547,6 +720,7 @@ auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkRe
   VkPhysicalDevice chosen = VK_NULL_HANDLE;
   int best_score = -1;
   VkPhysicalDeviceProperties chosen_properties{};
+  std::vector<QueueFamilyInfo> chosen_families;
   std::string last_reason = "no suitable physical device";
 
   for (const VkPhysicalDevice device : devices) {
@@ -575,16 +749,18 @@ auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkRe
       continue;
     }
 
-    const std::vector<VkQueueFamilyProperties> families = EnumerateQueueFamilies(device);
-    QueuePlan queue_plan;
-    std::string plan_error;
-    if (!BuildQueuePlan(families, requests, queue_plan, plan_error)) {
-      last_reason = std::format("{}: {}", properties.deviceName, plan_error);
-      continue;
+    const std::vector<QueueFamilyInfo> families = EnumerateQueueFamilies(device);
+    if (!queue_requests.empty()) {
+      QueuePlan queue_plan;
+      std::string plan_error;
+      if (!BuildQueuePlan(families, queue_requests, queue_plan, plan_error)) {
+        last_reason = std::format("{}: {}", properties.deviceName, plan_error);
+        continue;
+      }
     }
 
     FeatureChain features;
-    InitFeatureChain(features, enable_eds3, create_info.extra_features);
+    InitFeatureChain(features, enable_eds3, extra_features_);
     vkGetPhysicalDeviceFeatures2(device, &features.base);
     if (const char *missing_feature = FindMissingRequiredFeature(features);
         missing_feature != nullptr) {
@@ -598,6 +774,7 @@ auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkRe
       chosen = device;
       best_score = score;
       chosen_properties = properties;
+      chosen_families = families;
     }
   }
 
@@ -608,93 +785,16 @@ auto Context::SelectPhysicalDevice(const ContextCreateInfo &create_info) -> VkRe
   physical_device_ = chosen;
   properties_ = chosen_properties;
   device_api_version_ = properties_.apiVersion;
-  return VK_SUCCESS;
-}
-
-auto Context::CreateDevice(const ContextCreateInfo &create_info) -> VkResult {
-  const std::vector<QueueRequest> requests = NormalizeQueueRequests(create_info.queues);
-  const bool enable_eds3 = std::any_of(
-      enabled_extensions_.begin(), enabled_extensions_.end(), [](const std::string &ext) -> bool {
-        return ext == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
-      });
-
-  const std::vector<VkQueueFamilyProperties> families = EnumerateQueueFamilies(physical_device_);
-  QueuePlan queue_plan;
-  std::string plan_error;
-  if (!BuildQueuePlan(families, requests, queue_plan, plan_error)) {
-    ReportError("device queue plan failed: {}", plan_error);
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-
-  FeatureChain features;
-  InitFeatureChain(features, enable_eds3, create_info.extra_features);
-  vkGetPhysicalDeviceFeatures2(physical_device_, &features.base);
-  if (const char *missing_feature = FindMissingRequiredFeature(features);
-      missing_feature != nullptr) {
-    ReportError("device lacks required feature {}", missing_feature);
-    return VK_ERROR_FEATURE_NOT_PRESENT;
-  }
-  host_image_copy_ = features.v14.hostImageCopy == VK_TRUE;
-
-  std::vector<VkDeviceQueueCreateInfo> queue_infos;
-  std::vector<std::vector<float>> queue_priorities;
-  queue_infos.reserve(families.size());
-  queue_priorities.reserve(families.size());
-  for (std::uint32_t family_index = 0; family_index < queue_plan.family_queue_counts.size();
-       ++family_index) {
-    const std::uint32_t count = queue_plan.family_queue_counts[family_index];
-    if (count == 0) {
-      continue;
-    }
-    queue_priorities.emplace_back(count, 1.0F);
-    queue_infos.push_back(VkDeviceQueueCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = family_index,
-        .queueCount = count,
-        .pQueuePriorities = queue_priorities.back().data(),
-    });
-  }
-
-  std::vector<const char *> extension_names;
-  extension_names.reserve(enabled_extensions_.size());
-  for (const std::string &extension : enabled_extensions_) {
-    extension_names.push_back(extension.c_str());
-  }
-
-  const VkDeviceCreateInfo device_info{
-      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &features.base,
-      .queueCreateInfoCount = static_cast<std::uint32_t>(queue_infos.size()),
-      .pQueueCreateInfos = queue_infos.data(),
-      .enabledExtensionCount = static_cast<std::uint32_t>(extension_names.size()),
-      .ppEnabledExtensionNames = extension_names.data(),
-  };
-  if (const VkResult result = vkCreateDevice(physical_device_, &device_info, nullptr, &device_);
-      result != VK_SUCCESS) {
-    device_ = VK_NULL_HANDLE;
-    ReportError("vkCreateDevice failed ({})", VkResultName(result));
-    return result;
-  }
-  volkLoadDevice(device_);
-  SetObjectName(device_, device_, "vkwrap.device");
-
-  queue_family_flags_.clear();
-  queue_family_flags_.reserve(families.size());
-  for (const VkQueueFamilyProperties &family : families) {
-    queue_family_flags_.push_back(family.queueFlags);
-  }
-  queues_ = std::move(queue_plan.queues);
-  for (std::size_t i = 0; i < queues_.size(); ++i) {
-    vkGetDeviceQueue(device_, queues_[i].family_index, queues_[i].queue_index, &queues_[i].queue);
-    SetObjectName(device_, queues_[i].queue, std::format("vkwrap.queue[{}]", i));
-  }
+  queue_families_ = std::move(chosen_families);
   return VK_SUCCESS;
 }
 
 void Context::Shutdown() {
   queues_.clear();
-  queue_family_flags_.clear();
+  selection_ranges_.clear();
+  queue_families_.clear();
   enabled_extensions_.clear();
+  extra_features_ = nullptr;
   if (device_ != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(device_);
     vkDestroyDevice(device_, nullptr);
@@ -719,8 +819,8 @@ void Context::Shutdown() {
 
 auto Context::QueueFor(VkQueueFlags flags) const -> QueueInfo {
   for (const QueueInfo &queue : queues_) {
-    if (queue.family_index < queue_family_flags_.size()
-        && (queue_family_flags_[queue.family_index] & flags) == flags) {
+    if (queue.family_index < queue_families_.size()
+        && (queue_families_[queue.family_index].flags & flags) == flags) {
       return queue;
     }
   }

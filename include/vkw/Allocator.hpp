@@ -310,6 +310,10 @@ struct BufferDesc {
   VmaMemoryUsage memory_usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   VmaAllocationCreateFlags flags = 0;
   VkDeviceSize alignment = 0;
+  // Sharing across queue families. For VK_SHARING_MODE_CONCURRENT,
+  // `queue_families` lists every family index that accesses the buffer.
+  VkSharingMode sharing_mode = VK_SHARING_MODE_EXCLUSIVE;
+  std::span<const std::uint32_t> queue_families;
 };
 
 // Owns the VmaAllocator created against the Context device and provides the

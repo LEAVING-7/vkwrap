@@ -169,11 +169,15 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
       .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
       .usage = desc.usage,
   };
+  const bool concurrent = desc.sharing_mode == VK_SHARING_MODE_CONCURRENT;
   const VkBufferCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .pNext = &usage_info,
       .size = desc.size,
-      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .sharingMode = desc.sharing_mode,
+      .queueFamilyIndexCount =
+          concurrent ? static_cast<std::uint32_t>(desc.queue_families.size()) : 0,
+      .pQueueFamilyIndices = concurrent ? desc.queue_families.data() : nullptr,
   };
   VmaAllocationCreateInfo alloc_info{};
   alloc_info.flags = desc.flags;

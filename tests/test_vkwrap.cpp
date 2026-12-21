@@ -487,6 +487,45 @@ auto TestFrameSync() -> void {
   REQUIRE_OK(sync.Wait(2));
 }
 
+auto TestContextQueueSelection() -> void {
+  PrintLine("test: two-phase context queue selection");
+  vkw::Context context;
+  REQUIRE_OK(context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  const std::span<const vkw::QueueFamilyInfo> families = context.QueueFamilies();
+  REQUIRE_TRUE(!families.empty());
+  std::uint32_t chosen_family = UINT32_MAX;
+  for (const vkw::QueueFamilyInfo &family : families) {
+    if ((family.flags & static_cast<VkQueueFlags>(VK_QUEUE_TRANSFER_BIT)) != 0
+        && family.queue_count >= 1) {
+      chosen_family = family.family_index;
+      break;
+    }
+  }
+  REQUIRE_TRUE(chosen_family != UINT32_MAX);
+  const std::array<vkw::QueueSelection, 1> selections = {
+      vkw::QueueSelection{.family_index = chosen_family, .queue_count = 1},
+  };
+  REQUIRE_OK(context.InitDevice(selections));
+  const vkw::QueueInfo queue = context.Queue(0);
+  REQUIRE_TRUE(queue.queue != VK_NULL_HANDLE);
+  REQUIRE_TRUE(queue.family_index == chosen_family);
+  REQUIRE_TRUE(context.Queue(1).queue == VK_NULL_HANDLE);
+
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(context));
+  if (families.size() >= 2) {
+    const std::array<std::uint32_t, 2> shared_families = {families[0].family_index,
+                                                          families[1].family_index};
+    vkw::Buffer shared = allocator.CreateBuffer(vkw::BufferDesc{
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+        .sharing_mode = VK_SHARING_MODE_CONCURRENT,
+        .queue_families = shared_families,
+    });
+    REQUIRE_TRUE(shared.Handle() != VK_NULL_HANDLE);
+  }
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -494,6 +533,7 @@ auto main() -> int {
   TestComputeBda();
   TestOffscreenGraphics();
   TestFrameSync();
+  TestContextQueueSelection();
   if (g_failures != 0) {
     PrintError("{} check(s) failed", g_failures);
     return 1;
