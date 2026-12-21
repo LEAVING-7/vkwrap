@@ -1,0 +1,47 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 31, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "win-clang-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "VKWRAP_BUILD_TESTS": "ON",
+        "VKWRAP_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "win-clang-debug",
+      "inherits": "win-clang-base"
+    },
+    {
+      "name": "win-clang-release",
+      "inherits": "win-clang-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "win-clang-debug", "configurePreset": "win-clang-debug" },
+    { "name": "win-clang-release", "configurePreset": "win-clang-release" }
+  ],
+  "testPresets": [
+    {
+      "name": "win-clang-debug",
+      "configurePreset": "win-clang-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "win-clang-release",
+      "configurePreset": "win-clang-release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

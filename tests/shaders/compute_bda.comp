@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushData {
+    uint64_t in_address;
+    uint64_t out_address;
+    uint32_t count;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer InBuffer {
+    float values[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutBuffer {
+    float values[];
+};
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.count) {
+        return;
+    }
+    InBuffer in_buffer = InBuffer(pc.in_address);
+    OutBuffer out_buffer = OutBuffer(pc.out_address);
+    out_buffer.values[index] = in_buffer.values[index] * 2.0 + 1.0;
+}

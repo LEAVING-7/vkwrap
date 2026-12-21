@@ -1,0 +1,180 @@
+# vkwrap
+
+一个独立的 **Vulkan 1.4 薄封装**（命名空间 `vkw`，静态库 target `vkw::vkwrap`）。
+设计参考了 `../vulkan-renderer/src/vkl`、`lightweightvk` 与 `vk_minimal_latest`，
+只保留一层紧贴 Vulkan 的现代 C++ 封装：**不隐藏 Vulkan、不引入引擎级抽象**，
+同时利用 Vulkan 1.4 的现代特性消掉传统样板代码。
+
+代码风格与格式沿用 `../opengl-engine` 的 `.clang-format` / `.clang-tidy`。
+
+## 特性
+
+### 固定 Vulkan 1.4
+
+`Context` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用以下特性：
+
+- 动态渲染（`dynamicRendering`，无 `VkRenderPass` / `VkFramebuffer`）
+- `synchronization2`（`vkCmdPipelineBarrier2` / `vkQueueSubmit2`）
+- 时间线信号量（`timelineSemaphore`）— `FrameSync` 用单条单调递增时间线做帧节流
+- 缓冲区设备地址（`bufferDeviceAddress`）+ `scalarBlockLayout`
+- 描述符索引（`descriptorIndexing` 及 bindless 相关位）
+- `maintenance4` / `maintenance5` / `maintenance6`：
+  - 64 位 `VkBufferUsageFlags2`（经 `VkBufferUsageFlags2CreateInfo`）
+  - `vkCmdBindIndexBuffer2`
+  - 管线创建时将 `VkShaderModuleCreateInfo` 直接链入
+    `VkPipelineShaderStageCreateInfo::pNext`，不再创建 `VkShaderModule` 中间对象
+- `pushDescriptor`（Vulkan 1.4 核心化的 push descriptors，无需 descriptor pool）
+- `VK_EXT_vertex_input_dynamic_state`：整个顶点输入状态在绘制时通过
+  `vkCmdSetVertexInputEXT` 动态绑定，`GraphicsPipeline` 无需按顶点格式分叉
+- `VK_EXT_host_image_copy`（Vulkan 1.4 核心特性 `hostImageCopy`，可选加速）：
+  - `Allocator::CreateImage` 在设备支持且图像符合条件时自动追加
+    `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`（`Image::Usage()` 返回最终生效的 usage）；
+  - `UploadImageData` 优先使用 `vkTransitionImageLayout` + `vkCopyMemoryToImage`
+    直接从主机内存上传到图像，**无需 staging buffer 和队列提交**；
+  - 不满足条件（格式不支持、usage 含 storage/attachment、加入 `HOST_TRANSFER`
+    会丢失设备本地 VRAM heap、目标 layout 不受支持等）时自动回退到
+    staging buffer + `vkCmdCopyBufferToImage` 路径；
+  - host copy 路径不与 GPU 同步，只适用于新创建图像的首次上传；对可能仍在
+    GPU 使用的图像请传 `allow_host_copy = false` 强制走同步的 staging 路径
+- 任意额外扩展可通过 `ContextCreateInfo::device_extensions` 与
+  `extra_features`（pNext 特性链）按需开启
+
+### 简洁的同步与渲染约定
+
+- 渲染 / 离屏图像统一使用 `VK_IMAGE_LAYOUT_GENERAL` 约定（`CmdInitImageGeneral`），
+  只有 swapchain 图像在 acquire 后与 present 前做布局转换。
+- `Swapchain` 采用 vk_minimal_latest 的同步模型：
+  - 每个 swapchain 图像持有自己的二进制 `present` 信号量（acquire 可能乱序返回图像）；
+  - 每个 in-flight 槽位持有自己的二进制 `acquire` 信号量；
+  - 图像数（默认 3）与 frames-in-flight（默认 2）解耦。
+- `FrameSync` 管理一条时间线信号量：`BeginFrame(slot)` 等待该槽位上次提交完成并返回
+  下一次要 signal 的单调值，`Submit(...)` 自动把时间线信号附加到 `vkQueueSubmit2` 的
+  signal 列表里。
+
+### 错误处理与返回值
+
+- **不使用 `std::expected` / `absl::Status`**：可失败操作直接返回 `VkResult`，
+  资源工厂直接返回 RAII 对象（失败时为空句柄，`Handle() == VK_NULL_HANDLE`），
+  查询函数直接返回句柄 / 值。
+- 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后调用
+  **`vkSubmitDebugUtilsMessageEXT`** 提交给 Vulkan（传入调试工具 / 验证层 / RenderDoc）；
+  `Context` 注册的 debug messenger 回调会把它打印到 stderr。
+  在没有 `VkInstance` 或 `VK_EXT_debug_utils` 的极早期阶段自动回退到 stderr。
+  框架本身不包含独立的日志模块 / 头文件。
+- Debug 构建默认开启 `VK_LAYER_KHRONOS_validation` 与
+  `VK_EXT_layer_settings` 配置；`VK_EXT_debug_utils` 可用时始终创建 messenger
+  （即使关闭验证层，框架上报的错误也能被看到）。
+- `ReportError` 内部使用 `std::format`；`VkResultName` 使用 SDK 的
+  `vulkan/vk_enum_string_helper.h`（`string_VkResult`），不手写枚举名表。
+
+### 依赖
+
+- Vulkan SDK 1.4（`VULKAN_SDK` 环境变量；使用其头文件与 `glslangValidator`）
+- 仅 vendored 两个第三方源码：
+  - `third_party/volk`（动态加载 Vulkan 入口点）
+  - `third_party/VulkanMemoryAllocator/include/vk_mem_alloc.h`（VMA 头文件，
+    `src/VmaImpl.cpp` 编译实现）
+- 无 Abseil、无独立日志模块、无窗口系统依赖（窗口/表面由使用方提供）
+
+## 目录结构
+
+```
+include/vkw/
+  Common.hpp        VkResultName
+  DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
+                    ReportError / ReportWarning / SubmitDebugMessage
+  Context.hpp       Context：instance / physical device / device / queues
+  Allocator.hpp     Allocator、Buffer、Image、ImageView、Sampler、
+                    UploadBuffer、UploadImageData
+  Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
+                    viewport/scissor、动态顶点输入、push constants / push descriptors
+  Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
+  Pipeline.hpp      LoadSpirv、PipelineLayout、GraphicsPipeline、ComputePipeline
+  Swapchain.hpp     Swapchain（images / frames-in-flight 解耦）
+  FrameSync.hpp     FrameSync（时间线信号量帧同步）
+src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
+tests/              vkw_tests：计算（BDA+push constants）、离屏图形
+                    （动态渲染 + push descriptors + 动态顶点输入 + 纹理采样）、FrameSync
+examples/           vkw_triangle：Win32 窗口 + swapchain + 三角形，支持 --frames N
+cmake/              ShaderCompiler.cmake（GLSL -> SPIR-V / 嵌入头文件）
+third_party/        volk、VulkanMemoryAllocator
+```
+
+## 构建与运行（Windows / clang++ + Ninja）
+
+```powershell
+cmake --preset win-clang-debug
+cmake --build build/win-clang-debug
+ctest --preset win-clang-debug
+
+# 或直接运行
+.\build\win-clang-debug\tests\vkw_tests.exe
+.\build\win-clang-debug\examples\vkw_triangle.exe --frames 60
+```
+
+Release 构建：
+
+```powershell
+cmake --preset win-clang-release
+cmake --build build/win-clang-release
+```
+
+工具链策略与 opengl-engine 一致：`clang++`（MSVC ABI）、C++23、
+第一方代码禁用异常与 RTTI（`-fno-exceptions -fno-rtti`）、
+`-Wall -Wextra -Wpedantic`。需要 CMake ≥ 3.31、Ninja、Vulkan SDK 1.4。
+
+## 最小用法示例
+
+```cpp
+#include "vkw/Allocator.hpp"
+#include "vkw/Commands.hpp"
+#include "vkw/Context.hpp"
+#include "vkw/Pipeline.hpp"
+
+vkw::Context context;
+if (context.Init({.app_name = "app"}) != VK_SUCCESS) return 1;
+
+vkw::Allocator allocator;
+allocator.Init(context);
+
+// 设备本地缓冲 + 暂存上传（返回 Buffer，失败为空句柄）
+vkw::Buffer buffer = vkw::UploadBuffer(
+    context, allocator,
+    VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+    std::as_bytes(std::span(data)));
+
+// 着色器与计算管线
+const auto spirv = vkw::LoadSpirv("shader.comp.spv");
+vkw::PipelineLayout layout;
+layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(PushData));
+vkw::ComputePipeline pipeline;
+pipeline.Init(context.Device(), layout.Handle(), spirv);
+
+// 录制与提交
+vkw::CommandPool pool;
+pool.Init(context.Device(), context.GraphicsQueue().family_index);
+const VkCommandBuffer cmd = pool.Allocate();
+// ... vkBeginCommandBuffer / vkCmdBindPipeline / vkw::CmdPushConstants /
+//     vkCmdDispatch / vkEndCommandBuffer ...
+```
+
+## 文件分工速览
+
+| 模块 | 主要内容 |
+| --- | --- |
+| `Context` | 校验 Vulkan 1.4、扩展与必需特性；选择最佳物理设备（优先独显）；支持多队列请求、验证层设置、`extra_features` 扩展特性链；队列命名。 |
+| `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
+| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering` / `CmdEndRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindIndexBuffer`（`vkCmdBindIndexBuffer2`）；`CmdPushConstants`；`CmdPushDescriptors`。 |
+| `Pipeline` | `LoadSpirv`（校验字长与魔数）；`PipelineLayout`；`GraphicsPipeline`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor/vertex input 动态，其余状态由 `GraphicsPipelineDesc` 静态烘焙，支持自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
+| `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
+| `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
+| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |
+
+## 备注
+
+- `.clang-tidy` 沿用 opengl-engine 的检查集，仅把 `HeaderFilterRegex` 调整为本仓库目录并
+  关闭了与 `#pragma once` 风格冲突的 `portability-avoid-pragma-once`。
+  clang-tidy 23 的 `readability-trailing-comma` 对默认参数等场景存在误报，当前暂未强制
+  通过 tidy；`clang-format` 已统一执行。
+- Win32 示例直接调用 `vkCreateWin32SurfaceKHR`（`vkwrap_volk` 在 Windows 下公开定义
+  `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。

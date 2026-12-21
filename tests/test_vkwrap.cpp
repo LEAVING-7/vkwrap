@@ -1,0 +1,489 @@
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <print>
+#include <source_location>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "vkw/Allocator.hpp"
+#include "vkw/Commands.hpp"
+#include "vkw/Context.hpp"
+#include "vkw/DebugUtils.hpp"
+#include "vkw/Descriptors.hpp"
+#include "vkw/FrameSync.hpp"
+#include "vkw/Pipeline.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+auto CheckBool(bool condition, const char *expression,
+               const std::source_location &location = std::source_location::current()) -> bool {
+  if (condition) {
+    return true;
+  }
+  std::println(stderr, "{}:{}: check failed: {}", location.file_name(), location.line(),
+               expression);
+  ++g_failures;
+  return false;
+}
+
+auto CheckVk(VkResult result, const char *expression,
+             const std::source_location &location = std::source_location::current()) -> bool {
+  if (result == VK_SUCCESS) {
+    return true;
+  }
+  std::println(stderr, "{}:{}: {} returned {}", location.file_name(), location.line(), expression,
+               vkw::VkResultName(result));
+  ++g_failures;
+  return false;
+}
+
+#define REQUIRE_OK(expression)                 \
+  do {                                         \
+    if (!CheckVk((expression), #expression)) { \
+      return;                                  \
+    }                                          \
+  } while (false)
+
+#define REQUIRE_TRUE(expression)                 \
+  do {                                           \
+    if (!CheckBool((expression), #expression)) { \
+      return;                                    \
+    }                                            \
+  } while (false)
+
+auto SubmitAndWait(vkw::Context &context, VkCommandBuffer cmd) -> VkResult {
+  const VkDevice device = context.Device();
+  const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence = VK_NULL_HANDLE;
+  VkResult result = vkCreateFence(device, &fence_info, nullptr, &fence);
+  if (result != VK_SUCCESS) {
+    std::println(stderr, "vkCreateFence failed ({})", vkw::VkResultName(result));
+    return result;
+  }
+  const VkCommandBufferSubmitInfo cmd_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cmd,
+  };
+  const VkSubmitInfo2 submit_info{
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &cmd_info,
+  };
+  result = vkQueueSubmit2(context.GraphicsQueue().queue, 1, &submit_info, fence);
+  if (result == VK_SUCCESS) {
+    result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+  }
+  vkDestroyFence(device, fence, nullptr);
+  if (result != VK_SUCCESS) {
+    std::println(stderr, "queue submit/wait failed ({})", vkw::VkResultName(result));
+  }
+  return result;
+}
+
+struct ComputePush {
+  std::uint64_t in_address = 0;
+  std::uint64_t out_address = 0;
+  std::uint32_t count = 0;
+};
+
+static_assert(sizeof(ComputePush) == 24);
+static_assert(offsetof(ComputePush, in_address) == 0);
+static_assert(offsetof(ComputePush, out_address) == 8);
+static_assert(offsetof(ComputePush, count) == 16);
+
+struct TintPush {
+  float red = 1.0F;
+  float green = 1.0F;
+  float blue = 1.0F;
+  float alpha = 1.0F;
+};
+
+static_assert(sizeof(TintPush) == 16);
+
+auto TestComputeBda() -> void {
+  std::println("test: compute + BDA + push constants");
+  vkw::Context context;
+  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(context));
+
+  constexpr std::uint32_t kCount = 128;
+  std::vector<float> input(kCount);
+  for (std::uint32_t i = 0; i < kCount; ++i) {
+    input[i] = static_cast<float>(i) * 0.5F;
+  }
+  vkw::Buffer input_buffer = vkw::UploadBuffer(
+      context, allocator,
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+      std::as_bytes(std::span<const float>(input.data(), input.size())));
+  REQUIRE_TRUE(input_buffer.Handle() != VK_NULL_HANDLE);
+  vkw::Buffer output_buffer = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = kCount * sizeof(float),
+      .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO,
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+  });
+  REQUIRE_TRUE(output_buffer.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(input_buffer.Address() != 0);
+  REQUIRE_TRUE(output_buffer.Address() != 0);
+
+  const std::vector<std::uint32_t> spirv =
+      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "compute_bda.comp.spv");
+  REQUIRE_TRUE(!spirv.empty());
+
+  vkw::PipelineLayout layout;
+  REQUIRE_OK(layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)));
+  vkw::ComputePipeline pipeline;
+  REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), spirv));
+  vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.compute_bda");
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+  const VkCommandBuffer cmd = pool.Allocate();
+  REQUIRE_TRUE(cmd != VK_NULL_HANDLE);
+  const VkCommandBufferBeginInfo begin_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  REQUIRE_TRUE(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
+  const ComputePush push{
+      .in_address = input_buffer.Address(),
+      .out_address = output_buffer.Address(),
+      .count = kCount,
+  };
+  vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
+  vkCmdDispatch(cmd, (kCount + 63) / 64, 1, 1);
+  REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(context, cmd));
+
+  REQUIRE_TRUE(output_buffer.Invalidate());
+  const auto *out = static_cast<const float *>(output_buffer.Mapped());
+  REQUIRE_TRUE(out != nullptr);
+  for (std::uint32_t i = 0; i < kCount; ++i) {
+    const float expected = input[i] * 2.0F + 1.0F;
+    if (out[i] != expected) {
+      CheckBool(false, "compute output value mismatch");
+      std::println(stderr, "index {}: got {}, expected {}", i, out[i], expected);
+      return;
+    }
+  }
+}
+
+auto TestOffscreenGraphics() -> void {
+  std::println("test: offscreen dynamic rendering + push descriptors + vertex input dynamic state");
+  vkw::Context context;
+  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  std::println("host image copy: {}", context.HostImageCopySupported() ? "ON" : "OFF");
+
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(context));
+
+  constexpr std::uint32_t kExtent = 32;
+  constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+
+  const VkImageCreateInfo color_image_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = kColorFormat,
+      .extent = {.width = kExtent, .height = kExtent, .depth = 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  vkw::Image color_image = allocator.CreateImage(color_image_info);
+  REQUIRE_TRUE(color_image.Handle() != VK_NULL_HANDLE);
+
+  const auto make_view = [&](VkImage image, VkFormat format) -> vkw::ImageView {
+    const VkImageViewCreateInfo view_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = format,
+        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .baseMipLevel = 0,
+                             .levelCount = 1,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+    };
+    return allocator.CreateImageView(view_info);
+  };
+  vkw::ImageView color_view = make_view(color_image.Handle(), kColorFormat);
+  REQUIRE_TRUE(color_view.Handle() != VK_NULL_HANDLE);
+
+  constexpr std::uint32_t kTextureExtent = 2;
+  const VkImageCreateInfo texture_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = kColorFormat,
+      .extent = {.width = kTextureExtent, .height = kTextureExtent, .depth = 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  vkw::Image texture_image = allocator.CreateImage(texture_info);
+  REQUIRE_TRUE(texture_image.Handle() != VK_NULL_HANDLE);
+  vkw::ImageView texture_view = make_view(texture_image.Handle(), kColorFormat);
+  REQUIRE_TRUE(texture_view.Handle() != VK_NULL_HANDLE);
+
+  const VkSamplerCreateInfo sampler_info{
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .maxLod = VK_LOD_CLAMP_NONE,
+  };
+  vkw::Sampler sampler = allocator.CreateSampler(sampler_info);
+  REQUIRE_TRUE(sampler.Handle() != VK_NULL_HANDLE);
+
+  // Row-major 2x2 RGBA8 texture: red, green / blue, white.
+  constexpr std::array<std::uint8_t, 16> kTexels = {
+      255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+  };
+  REQUIRE_OK(vkw::UploadImageData(context, allocator, texture_image,
+                                  {.width = kTextureExtent, .height = kTextureExtent},
+                                  std::as_bytes(std::span(kTexels))));
+  if (context.HostImageCopySupported()) {
+    REQUIRE_TRUE(
+        (texture_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+        != 0);
+  }
+
+  // Storage images are excluded from the automatic HOST_TRANSFER usage, so this
+  // upload exercises the staging-buffer fallback path.
+  const VkImageCreateInfo fallback_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = kColorFormat,
+      .extent = {.width = kTextureExtent, .height = kTextureExtent, .depth = 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  vkw::Image fallback_image = allocator.CreateImage(fallback_info);
+  REQUIRE_TRUE(fallback_image.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(
+      (fallback_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+      == 0);
+  REQUIRE_OK(vkw::UploadImageData(context, allocator, fallback_image,
+                                  {.width = kTextureExtent, .height = kTextureExtent},
+                                  std::as_bytes(std::span(kTexels))));
+
+  vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = kExtent * kExtent * 4,
+      .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO,
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+  });
+  REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
+
+  const std::vector<std::uint32_t> vert_spirv =
+      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "fullscreen.vert.spv");
+  REQUIRE_TRUE(!vert_spirv.empty());
+  const std::vector<std::uint32_t> frag_spirv =
+      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "textured.frag.spv");
+  REQUIRE_TRUE(!frag_spirv.empty());
+
+  const VkDescriptorSetLayoutBinding texture_binding{
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+  };
+  vkw::DescriptorSetLayout set_layout;
+  REQUIRE_OK(set_layout.Init(context.Device(),
+                             std::span<const VkDescriptorSetLayoutBinding>(&texture_binding, 1),
+                             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
+
+  const std::array<VkDescriptorSetLayout, 1> set_layouts = {set_layout.Handle()};
+  vkw::PipelineLayout layout;
+  REQUIRE_OK(
+      layout.Init(context.Device(), set_layouts, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(TintPush)));
+
+  const std::array<VkFormat, 1> color_formats = {kColorFormat};
+  vkw::GraphicsPipeline pipeline;
+  REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), vert_spirv, frag_spirv,
+                           vkw::GraphicsPipelineDesc{.color_formats = color_formats}));
+  vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.textured_pipeline");
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+  const VkCommandBuffer cmd = pool.Allocate();
+  REQUIRE_TRUE(cmd != VK_NULL_HANDLE);
+  const VkCommandBufferBeginInfo begin_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  REQUIRE_TRUE(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+  vkw::CmdInitImageGeneral(cmd, color_image.Handle());
+
+  const std::array<VkRenderingAttachmentInfo, 1> attachments = {
+      vkw::MakeColorAttachment(color_view.Handle(), vkw::ClearColor(0.1F, 0.2F, 0.3F, 1.0F)),
+  };
+  vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
+  {
+    vkw::ScopedCmdLabel label(cmd, "textured quad");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
+    vkw::CmdSetVertexInput(cmd, {}, {});
+
+    const VkDescriptorImageInfo image_info{
+        .sampler = sampler.Handle(),
+        .imageView = texture_view.Handle(),
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    const VkWriteDescriptorSet write{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &image_info,
+    };
+    vkw::CmdPushDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.Handle(), 0,
+                            std::span<const VkWriteDescriptorSet>(&write, 1));
+    vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+  }
+  vkw::CmdEndRendering(cmd);
+
+  vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1, 0, 1);
+  const VkBufferImageCopy copy_region{
+      .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+      .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
+  };
+  vkCmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1,
+                         &copy_region);
+  vkw::CmdBufferBarrier(cmd, readback.Handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                        VK_ACCESS_2_HOST_READ_BIT);
+  REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(context, cmd));
+
+  REQUIRE_TRUE(readback.Invalidate());
+  const auto *pixels = static_cast<const std::uint8_t *>(readback.Mapped());
+  REQUIRE_TRUE(pixels != nullptr);
+  const auto pixel_at = [&](std::uint32_t x, std::uint32_t y) -> std::array<std::uint8_t, 4> {
+    const std::size_t index = (static_cast<std::size_t>(y) * kExtent + x) * 4;
+    return {pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]};
+  };
+  const auto expect_pixel = [&](std::uint32_t x, std::uint32_t y,
+                                std::array<std::uint8_t, 4> expected) -> void {
+    const std::array<std::uint8_t, 4> actual = pixel_at(x, y);
+    if (actual != expected) {
+      CheckBool(false, "offscreen pixel mismatch");
+      std::println(stderr, "pixel ({}, {}): got ({}, {}, {}, {}), expected ({}, {}, {}, {})", x, y,
+                   actual[0], actual[1], actual[2], actual[3], expected[0], expected[1],
+                   expected[2], expected[3]);
+    }
+  };
+  expect_pixel(0, 0, {255, 0, 0, 255});
+  expect_pixel(kExtent - 1, 0, {0, 255, 0, 255});
+  expect_pixel(0, kExtent - 1, {0, 0, 255, 255});
+  expect_pixel(kExtent - 1, kExtent - 1, {255, 255, 255, 255});
+}
+
+auto TestFrameSync() -> void {
+  std::println("test: timeline semaphore frame sync");
+  vkw::Context context;
+  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  const vkw::QueueInfo queue = context.GraphicsQueue();
+
+  vkw::FrameSync sync;
+  REQUIRE_OK(sync.Init(context.Device(), 2));
+  REQUIRE_TRUE(sync.FramesInFlight() == 2);
+  REQUIRE_TRUE(sync.Timeline() != VK_NULL_HANDLE);
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(context.Device(), queue.family_index));
+
+  const auto submit_empty = [&](std::uint32_t slot, std::uint64_t value) -> VkResult {
+    const VkCommandBuffer cmd = pool.Allocate();
+    if (cmd == VK_NULL_HANDLE) {
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const VkCommandBufferBeginInfo begin_info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VkResult result = vkBeginCommandBuffer(cmd, &begin_info);
+    if (result != VK_SUCCESS) {
+      return result;
+    }
+    result = vkEndCommandBuffer(cmd);
+    if (result != VK_SUCCESS) {
+      return result;
+    }
+    const VkCommandBufferSubmitInfo cmd_info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    const VkSubmitInfo2 submit_info{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmd_info,
+    };
+    return sync.Submit(slot, value, queue, submit_info);
+  };
+
+  const std::uint64_t first = sync.BeginFrame(0);
+  REQUIRE_TRUE(first == 1);
+  REQUIRE_OK(submit_empty(0, first));
+  REQUIRE_TRUE(sync.SlotValue(0) == 1);
+
+  const std::uint64_t second = sync.BeginFrame(1);
+  REQUIRE_TRUE(second == 2);
+  REQUIRE_OK(submit_empty(1, second));
+  REQUIRE_TRUE(sync.SlotValue(1) == 2);
+
+  const std::uint64_t third = sync.BeginFrame(0);
+  REQUIRE_TRUE(third == 3);
+  REQUIRE_OK(submit_empty(0, third));
+  REQUIRE_TRUE(sync.SlotValue(0) == 3);
+  REQUIRE_OK(sync.Wait(3));
+  REQUIRE_OK(sync.Wait(2));
+}
+
+}  // namespace
+
+auto main() -> int {
+  std::println("vkwrap tests (shaders: {})", VKW_TEST_SHADER_DIR);
+  TestComputeBda();
+  TestOffscreenGraphics();
+  TestFrameSync();
+  if (g_failures != 0) {
+    std::println(stderr, "{} check(s) failed", g_failures);
+    return 1;
+  }
+  std::println("all vkwrap tests passed");
+  return 0;
+}

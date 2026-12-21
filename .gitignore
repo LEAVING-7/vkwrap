@@ -1,0 +1,14 @@
+/build/
+/out/
+.vscode/
+.vs/
+.idea/
+*.user
+*.log
+__pycache__/
+.cache/
+compile_commands.json
+CMakeUserPresets.json
+*.dmp
+Thumbs.db
+Desktop.ini

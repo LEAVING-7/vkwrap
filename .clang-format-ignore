@@ -1,0 +1,4 @@
+# Keep vendored third-party code and build outputs untouched.
+build/**
+out/**
+third_party/**

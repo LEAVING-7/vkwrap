@@ -1,0 +1,395 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include <volk.h>
+
+#define VMA_STATIC_VULKAN_FUNCTIONS 0
+#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
+
+#include <vk_mem_alloc.h>
+
+namespace vkw {
+
+class Context;
+
+// Move-only RAII wrapper over a VMA-allocated buffer. When created with
+// VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT the device address is queried
+// once at creation and exposed through Address().
+class Buffer final {
+ public:
+  Buffer() = default;
+  Buffer(const Buffer &) = delete;
+  auto operator=(const Buffer &) -> Buffer & = delete;
+
+  Buffer(Buffer &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(Buffer &&other) noexcept -> Buffer & {
+    if (this != &other) {
+      Reset();
+      allocator_ = std::exchange(other.allocator_, nullptr);
+      buffer_ = std::exchange(other.buffer_, VK_NULL_HANDLE);
+      allocation_ = std::exchange(other.allocation_, nullptr);
+      size_ = std::exchange(other.size_, 0);
+      address_ = std::exchange(other.address_, 0);
+      mapped_ = std::exchange(other.mapped_, nullptr);
+    }
+    return *this;
+  }
+
+  ~Buffer() { Reset(); }
+
+  void Reset() {
+    if (allocator_ != nullptr) {
+      vmaDestroyBuffer(allocator_, buffer_, allocation_);
+    }
+    allocator_ = nullptr;
+    buffer_ = VK_NULL_HANDLE;
+    allocation_ = nullptr;
+    size_ = 0;
+    address_ = 0;
+    mapped_ = nullptr;
+  }
+
+  [[nodiscard]]
+  auto Handle() const -> VkBuffer {
+    return buffer_;
+  }
+
+  [[nodiscard]]
+  auto Size() const -> VkDeviceSize {
+    return size_;
+  }
+
+  [[nodiscard]]
+  auto Address() const -> VkDeviceAddress {
+    return address_;
+  }
+
+  [[nodiscard]]
+  auto Mapped() const -> void * {
+    return mapped_;
+  }
+
+  // Copies into a persistently mapped allocation and flushes the written range
+  // for non-coherent memory. Returns false when the buffer is not mapped or the
+  // write would overflow.
+  auto Write(const void *data, std::size_t size, std::size_t offset = 0) -> bool {
+    if (mapped_ == nullptr || static_cast<VkDeviceSize>(offset) > size_
+        || static_cast<VkDeviceSize>(size) > size_ - static_cast<VkDeviceSize>(offset)) {
+      return false;
+    }
+    if (size > 0) {
+      std::memcpy(static_cast<std::uint8_t *>(mapped_) + offset, data, size);
+    }
+    return Flush(static_cast<VkDeviceSize>(offset), static_cast<VkDeviceSize>(size));
+  }
+
+  auto Flush(VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE) -> bool {
+    return allocator_ != nullptr
+           && vmaFlushAllocation(allocator_, allocation_, offset, size) == VK_SUCCESS;
+  }
+
+  auto Invalidate(VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE) -> bool {
+    return allocator_ != nullptr
+           && vmaInvalidateAllocation(allocator_, allocation_, offset, size) == VK_SUCCESS;
+  }
+
+ private:
+  friend class Allocator;
+
+  Buffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation, VkDeviceSize size,
+         VkDeviceAddress address, void *mapped) noexcept
+      : allocator_(allocator),
+        buffer_(buffer),
+        allocation_(allocation),
+        size_(size),
+        address_(address),
+        mapped_(mapped) {}
+
+  VmaAllocator allocator_ = nullptr;
+  VkBuffer buffer_ = VK_NULL_HANDLE;
+  VmaAllocation allocation_ = nullptr;
+  VkDeviceSize size_ = 0;
+  VkDeviceAddress address_ = 0;
+  void *mapped_ = nullptr;
+};
+
+// Move-only RAII wrapper over a VMA-allocated image.
+class Image final {
+ public:
+  Image() = default;
+  Image(const Image &) = delete;
+  auto operator=(const Image &) -> Image & = delete;
+
+  Image(Image &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(Image &&other) noexcept -> Image & {
+    if (this != &other) {
+      Reset();
+      allocator_ = std::exchange(other.allocator_, nullptr);
+      image_ = std::exchange(other.image_, VK_NULL_HANDLE);
+      allocation_ = std::exchange(other.allocation_, nullptr);
+      format_ = std::exchange(other.format_, VK_FORMAT_UNDEFINED);
+      extent_ = std::exchange(other.extent_, VkExtent3D{});
+      mip_levels_ = std::exchange(other.mip_levels_, 0);
+      array_layers_ = std::exchange(other.array_layers_, 0);
+      usage_ = std::exchange(other.usage_, 0);
+    }
+    return *this;
+  }
+
+  ~Image() { Reset(); }
+
+  void Reset() {
+    if (allocator_ != nullptr) {
+      vmaDestroyImage(allocator_, image_, allocation_);
+    }
+    allocator_ = nullptr;
+    image_ = VK_NULL_HANDLE;
+    allocation_ = nullptr;
+    format_ = VK_FORMAT_UNDEFINED;
+    extent_ = {};
+    mip_levels_ = 0;
+    array_layers_ = 0;
+    usage_ = 0;
+  }
+
+  [[nodiscard]]
+  auto Handle() const -> VkImage {
+    return image_;
+  }
+
+  [[nodiscard]]
+  auto Format() const -> VkFormat {
+    return format_;
+  }
+
+  [[nodiscard]]
+  auto Extent() const -> VkExtent3D {
+    return extent_;
+  }
+
+  [[nodiscard]]
+  auto MipLevels() const -> std::uint32_t {
+    return mip_levels_;
+  }
+
+  [[nodiscard]]
+  auto ArrayLayers() const -> std::uint32_t {
+    return array_layers_;
+  }
+
+  // Effective usage flags the image was created with. May include
+  // VK_IMAGE_USAGE_HOST_TRANSFER_BIT added automatically by CreateImage() when
+  // host image copy is supported and eligible.
+  [[nodiscard]]
+  auto Usage() const -> VkImageUsageFlags {
+    return usage_;
+  }
+
+ private:
+  friend class Allocator;
+
+  Image(VmaAllocator allocator, VkImage image, VmaAllocation allocation, VkFormat format,
+        VkExtent3D extent, std::uint32_t mip_levels, std::uint32_t array_layers,
+        VkImageUsageFlags usage) noexcept
+      : allocator_(allocator),
+        image_(image),
+        allocation_(allocation),
+        format_(format),
+        extent_(extent),
+        mip_levels_(mip_levels),
+        array_layers_(array_layers),
+        usage_(usage) {}
+
+  VmaAllocator allocator_ = nullptr;
+  VkImage image_ = VK_NULL_HANDLE;
+  VmaAllocation allocation_ = nullptr;
+  VkFormat format_ = VK_FORMAT_UNDEFINED;
+  VkExtent3D extent_{};
+  std::uint32_t mip_levels_ = 0;
+  std::uint32_t array_layers_ = 0;
+  VkImageUsageFlags usage_ = 0;
+};
+
+// Move-only RAII wrapper over a VkImageView.
+class ImageView final {
+ public:
+  ImageView() = default;
+  ImageView(const ImageView &) = delete;
+  auto operator=(const ImageView &) -> ImageView & = delete;
+
+  ImageView(ImageView &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(ImageView &&other) noexcept -> ImageView & {
+    if (this != &other) {
+      Reset();
+      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      view_ = std::exchange(other.view_, VK_NULL_HANDLE);
+    }
+    return *this;
+  }
+
+  ~ImageView() { Reset(); }
+
+  void Reset() {
+    if (device_ != VK_NULL_HANDLE && view_ != VK_NULL_HANDLE) {
+      vkDestroyImageView(device_, view_, nullptr);
+    }
+    device_ = VK_NULL_HANDLE;
+    view_ = VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
+  auto Handle() const -> VkImageView {
+    return view_;
+  }
+
+ private:
+  friend class Allocator;
+
+  ImageView(VkDevice device, VkImageView view) noexcept : device_(device), view_(view) {}
+
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkImageView view_ = VK_NULL_HANDLE;
+};
+
+// Move-only RAII wrapper over a VkSampler.
+class Sampler final {
+ public:
+  Sampler() = default;
+  Sampler(const Sampler &) = delete;
+  auto operator=(const Sampler &) -> Sampler & = delete;
+
+  Sampler(Sampler &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(Sampler &&other) noexcept -> Sampler & {
+    if (this != &other) {
+      Reset();
+      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      sampler_ = std::exchange(other.sampler_, VK_NULL_HANDLE);
+    }
+    return *this;
+  }
+
+  ~Sampler() { Reset(); }
+
+  void Reset() {
+    if (device_ != VK_NULL_HANDLE && sampler_ != VK_NULL_HANDLE) {
+      vkDestroySampler(device_, sampler_, nullptr);
+    }
+    device_ = VK_NULL_HANDLE;
+    sampler_ = VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
+  auto Handle() const -> VkSampler {
+    return sampler_;
+  }
+
+ private:
+  friend class Allocator;
+
+  Sampler(VkDevice device, VkSampler sampler) noexcept : device_(device), sampler_(sampler) {}
+
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkSampler sampler_ = VK_NULL_HANDLE;
+};
+
+struct BufferDesc {
+  VkDeviceSize size = 0;
+  // 64-bit usage flags carried through VkBufferUsageFlags2CreateInfo
+  // (maintenance5): every usage bit, including extension bits, is expressible.
+  VkBufferUsageFlags2 usage = 0;
+  VmaMemoryUsage memory_usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+  VmaAllocationCreateFlags flags = 0;
+  VkDeviceSize alignment = 0;
+};
+
+// Owns the VmaAllocator created against the Context device and provides the
+// resource factories so Buffer/Image/ImageView/Sampler never need to know how
+// they were created.
+class Allocator final {
+ public:
+  Allocator() = default;
+  Allocator(const Allocator &) = delete;
+  auto operator=(const Allocator &) -> Allocator & = delete;
+  ~Allocator();
+
+  auto Init(const Context &context) -> VkResult;
+  void Shutdown();
+
+  auto CreateBuffer(const BufferDesc &desc) -> Buffer;
+  auto CreateImage(const VkImageCreateInfo &info) -> Image;
+  auto CreateImageView(const VkImageViewCreateInfo &info) -> ImageView;
+  auto CreateSampler(const VkSamplerCreateInfo &info) -> Sampler;
+
+  [[nodiscard]]
+  auto Raw() const -> VmaAllocator {
+    return allocator_;
+  }
+
+  [[nodiscard]]
+  auto Device() const -> VkDevice {
+    return device_;
+  }
+
+  // True when VK_EXT_host_image_copy (core Vulkan 1.4 feature `hostImageCopy`)
+  // is enabled for this allocator's context.
+  [[nodiscard]]
+  auto HostImageCopyEnabled() const -> bool {
+    return host_image_copy_;
+  }
+
+  // True when `layout` is a valid destination layout for vkCopyMemoryToImage.
+  [[nodiscard]]
+  auto SupportsHostImageCopyLayout(VkImageLayout layout) const -> bool;
+
+ private:
+  auto ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -> bool;
+
+  VmaAllocator allocator_ = nullptr;
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+  VkPhysicalDeviceMemoryProperties memory_properties_{};
+  std::vector<VkImageLayout> host_copy_dst_layouts_;
+  bool host_image_copy_ = false;
+  bool host_copy_identical_memory_types_ = false;
+};
+
+// Creates a device-local buffer with `usage | TRANSFER_DST`, copies `data` into
+// it through a temporary staging buffer and a blocking immediate submit.
+auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFlags2 usage,
+                  std::span<const std::byte> data) -> Buffer;
+
+// Uploads tightly packed texel data into mip 0 of a freshly created 2D color
+// image. When host image copy is available and the image was created with
+// VK_IMAGE_USAGE_HOST_TRANSFER_BIT (CreateImage adds that usage automatically
+// when eligible), the upload uses vkTransitionImageLayout + vkCopyMemoryToImage
+// directly from host memory without a staging buffer or queue submit.
+// Otherwise it falls back to the staging path: UNDEFINED ->
+// TRANSFER_DST_OPTIMAL, vkCmdCopyBufferToImage, -> final_layout.
+//
+// The host-copy path is not synchronized with the GPU: only use it for the
+// first upload of a fresh image that is not in use by the GPU. Pass
+// `allow_host_copy = false` to force the synchronized staging path.
+auto UploadImageData(const Context &context, Allocator &allocator, const Image &image,
+                     VkExtent2D extent, std::span<const std::byte> data,
+                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
+                     bool allow_host_copy = true) -> VkResult;
+
+// Raw-handle overload. Host copy is only attempted when `allow_host_copy` is
+// true and the caller created the image with VK_IMAGE_USAGE_HOST_TRANSFER_BIT
+// (and guarantees it is fresh/not in use by the GPU).
+auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
+                     std::span<const std::byte> data,
+                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
+                     bool allow_host_copy = false) -> VkResult;
+
+}  // namespace vkw
