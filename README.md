@@ -108,7 +108,7 @@ include/vkw/
   Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
                     viewport/scissor、动态顶点输入、push constants / push descriptors
   Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
-  Pipeline.hpp      LoadSpirv、PipelineLayout、GraphicsPipeline、ComputePipeline
+  Pipeline.hpp      PipelineLayout、GraphicsPipeline、ComputePipeline
   Swapchain.hpp     Swapchain（images / frames-in-flight 解耦）
   FrameSync.hpp     FrameSync（时间线信号量帧同步）
 src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
@@ -143,13 +143,16 @@ cmake --build build/win-clang-release
 
 工具链策略与 opengl-engine 一致：`clang++`（MSVC ABI）、C++23、
 第一方代码禁用异常与 RTTI（`-fno-exceptions -fno-rtti`）、
-`-Wall -Wextra -Wpedantic`。不使用 C++ iostream / 流库（输出使用 C stdio，
-SPIR-V 读取使用 `std::fopen` / `std::fread`）。
+`-Wall -Wextra -Wpedantic`。不使用 C++ iostream / 流库（输出、示例与测试的文件读取使用 C stdio）。
+框架不提供文件读取接口，SPIR-V 由使用方自行读入后传给管线创建接口。
 需要 CMake ≥ 3.31、Ninja、Vulkan SDK 1.4。
 
 ## 最小用法示例
 
 ```cpp
+#include <cstdint>
+#include <vector>
+
 #include "vkw/Allocator.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Context.hpp"
@@ -167,8 +170,8 @@ vkw::Buffer buffer = vkw::UploadBuffer(
     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
     std::as_bytes(std::span(data)));
 
-// 着色器与计算管线
-const auto spirv = vkw::LoadSpirv("shader.comp.spv");
+// 着色器与计算管线（SPIR-V 由使用方自行读入 std::vector<std::uint32_t>）
+std::vector<std::uint32_t> spirv = /* read "shader.comp.spv" */;
 vkw::PipelineLayout layout;
 layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(PushData));
 vkw::ComputePipeline pipeline;
@@ -189,7 +192,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 | `Context` | 校验 Vulkan 1.4、扩展与必需特性；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；验证层设置、`extra_features` 扩展特性链；队列命名。 |
 | `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
 | `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering` / `CmdEndRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindIndexBuffer`（`vkCmdBindIndexBuffer2`）；`CmdPushConstants`；`CmdPushDescriptors`。 |
-| `Pipeline` | `LoadSpirv`（校验字长与魔数）；`PipelineLayout`；`GraphicsPipeline`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor/vertex input 动态，其余状态由 `GraphicsPipelineDesc` 静态烘焙，支持自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
+| `Pipeline` | `PipelineLayout`；`GraphicsPipeline`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor/vertex input 动态，其余状态由 `GraphicsPipelineDesc` 静态烘焙，支持自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
 | `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |

@@ -2,8 +2,6 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdio>
-#include <format>
 #include <vector>
 
 #include "vkw/Assert.hpp"
@@ -11,53 +9,6 @@
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
-namespace {
-
-constexpr std::uint32_t kSpirvMagic = 0x07230203U;
-
-}  // namespace
-
-auto LoadSpirv(const std::filesystem::path &path) -> std::vector<std::uint32_t> {
-  std::FILE *file = std::fopen(path.string().c_str(), "rb");
-  if (file == nullptr) {
-    ReportError("cannot open shader {}", path.string());
-    return {};
-  }
-  if (std::fseek(file, 0, SEEK_END) != 0) {
-    std::fclose(file);
-    ReportError("cannot seek shader {}", path.string());
-    return {};
-  }
-  const long raw_size = std::ftell(file);
-  if (raw_size <= 0) {
-    std::fclose(file);
-    ReportError("invalid SPIR-V size {} in {}", raw_size, path.string());
-    return {};
-  }
-  const auto size = static_cast<std::size_t>(raw_size);
-  if (size < sizeof(std::uint32_t) || size % sizeof(std::uint32_t) != 0) {
-    std::fclose(file);
-    ReportError("invalid SPIR-V size {} in {}", size, path.string());
-    return {};
-  }
-  if (std::fseek(file, 0, SEEK_SET) != 0) {
-    std::fclose(file);
-    ReportError("cannot seek shader {}", path.string());
-    return {};
-  }
-  std::vector<std::uint32_t> words(size / sizeof(std::uint32_t));
-  const std::size_t read_size = std::fread(words.data(), 1, size, file);
-  std::fclose(file);
-  if (read_size != size) {
-    ReportError("failed to read shader {}", path.string());
-    return {};
-  }
-  if (words[0] != kSpirvMagic) {
-    ReportError("{} is not a SPIR-V binary", path.string());
-    return {};
-  }
-  return words;
-}
 
 auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
                           std::span<const VkPushConstantRange> push_constant_ranges) -> VkResult {

@@ -37,6 +37,35 @@ void PrintError(std::format_string<Args...> fmt, Args &&...args) {
   std::fputc('\n', stderr);
 }
 
+auto ReadSpirvFile(const std::filesystem::path &path) -> std::vector<std::uint32_t> {
+  std::FILE *file = std::fopen(path.string().c_str(), "rb");
+  if (file == nullptr) {
+    PrintError("cannot open shader {}", path.string());
+    return {};
+  }
+  std::fseek(file, 0, SEEK_END);
+  const long raw_size = std::ftell(file);
+  std::fseek(file, 0, SEEK_SET);
+  if (raw_size <= 0 || raw_size % static_cast<long>(sizeof(std::uint32_t)) != 0) {
+    std::fclose(file);
+    PrintError("invalid SPIR-V size {} in {}", raw_size, path.string());
+    return {};
+  }
+  const auto size = static_cast<std::size_t>(raw_size);
+  std::vector<std::uint32_t> words(size / sizeof(std::uint32_t));
+  const std::size_t read_size = std::fread(words.data(), 1, size, file);
+  std::fclose(file);
+  if (read_size != size) {
+    PrintError("failed to read shader {}", path.string());
+    return {};
+  }
+  if (words[0] != 0x07230203U) {
+    PrintError("{} is not a SPIR-V binary", path.string());
+    return {};
+  }
+  return words;
+}
+
 auto CheckBool(bool condition, const char *expression,
                const std::source_location &location = std::source_location::current()) -> bool {
   if (condition) {
@@ -150,7 +179,7 @@ auto TestComputeBda() -> void {
   REQUIRE_TRUE(output_buffer.Address() != 0);
 
   const std::vector<std::uint32_t> spirv =
-      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "compute_bda.comp.spv");
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "compute_bda.comp.spv");
   REQUIRE_TRUE(!spirv.empty());
 
   vkw::PipelineLayout layout;
@@ -315,10 +344,10 @@ auto TestOffscreenGraphics() -> void {
   REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
 
   const std::vector<std::uint32_t> vert_spirv =
-      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "fullscreen.vert.spv");
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "fullscreen.vert.spv");
   REQUIRE_TRUE(!vert_spirv.empty());
   const std::vector<std::uint32_t> frag_spirv =
-      vkw::LoadSpirv(std::filesystem::path(VKW_TEST_SHADER_DIR) / "textured.frag.spv");
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "textured.frag.spv");
   REQUIRE_TRUE(!frag_spirv.empty());
 
   const VkDescriptorSetLayoutBinding texture_binding{

@@ -2,17 +2,12 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <span>
 #include <utility>
-#include <vector>
 
 #include <volk.h>
 
 namespace vkw {
-
-// Reads a SPIR-V binary from disk and validates word count and magic number.
-auto LoadSpirv(const std::filesystem::path &path) -> std::vector<std::uint32_t>;
 
 // Move-only RAII wrapper over a VkPipelineLayout.
 class PipelineLayout final {
