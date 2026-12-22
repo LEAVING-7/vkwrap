@@ -16,6 +16,7 @@ target_compile_definitions(vkw_examples_glm INTERFACE
 
 add_library(vkw_examples_common STATIC
     common/ArcballCamera.cpp
+    common/FpsCamera.cpp
     common/Scene.cpp
     common/Screenshot.cpp)
 add_library(vkw::examples_common ALIAS vkw_examples_common)

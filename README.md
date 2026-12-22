@@ -226,8 +226,9 @@ examples/
   common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭、鼠标输入捕获）+
                     CreateWin32Surface；Scene / GpuScene（cgltf 解析 glTF、
                     stb_image 解码纹理、GPU 顶点/索引/纹理上传，公共数据结构
-                    使用 glm::vec3 / glm::vec4 / glm::mat4）；ArcballCamera
-                    （围绕目标点的轨道相机：左键拖动旋转、右键/中键平移、滚轮缩放）；
+                    使用 glm::vec3 / glm::vec4 / glm::mat4）；FpsCamera（默认自由视角：
+                    按住鼠标拖动看向、WASD 移动、Q/E 上下、滚轮前后）与 ArcballCamera
+                    （轨道相机：左键拖动旋转、右键/中键平移、滚轮缩放）；
                     Screenshot（通过 VK_LAYER_LUNARG_screenshot 抓帧），供示例复用
   queue_coop/       vkw_queue_coop：transfer + compute 队列协同（两阶段选队列、
                     跨队列信号量同步、可自动回退同队列）
@@ -236,7 +237,7 @@ examples/
   gltf_renderer/    vkw_gltf_renderer：从 ErfanMo77/gltf-research-scenes 按需下载
                     的 glTF 场景（默认 vintage-car），用全局 bindless 描述符集 +
                     深度缓冲 deferred 管线（Shadow/GBuffer/Lighting）渲染，
-                    支持鼠标 Arcball 相机（左键旋转 / 右键或中键平移 / 滚轮缩放）、
+                    默认 FPS 相机（--camera orbit 可切回 Arcball 轨道相机）、
                     --scene classroom|vintage-car|coffee-maker、--frames N、
                     --model path、--screenshot frames
 cmake/              ShaderCompiler.cmake（GLSL -> SPIR-V / 嵌入头文件）
@@ -378,9 +379,11 @@ const VkCommandBuffer cmd = pool.Allocate();
   在 Windows 下公开定义 `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
   `Win32Window::TakeMouseInput()` 返回上一帧以来累计的鼠标位移、滚轮步数与按键状态
   并清零累计值；按住鼠标键时自动捕获鼠标，释放全部按键后归还捕获。
-- `gltf_renderer` 使用 `examples/common/ArcballCamera` 围绕场景包围盒中心观察：
-  yaw/pitch 球面轨道、`Pan` 按距离和垂直 FOV 换算世界位移、`Zoom` 指数缩放并限制
-  距离范围；投影矩阵直接适配 Vulkan 裁剪空间（Y 翻转、深度 `[0, 1]`）。
+- `gltf_renderer` 默认使用 `examples/common/FpsCamera`（位置 + yaw/pitch 自由视角，
+  按住鼠标拖动转向，WASD/QE 移动，速度按场景包围半径缩放）；
+  `--camera orbit` 切回 `ArcballCamera` 围绕包围盒中心观察：yaw/pitch 球面轨道、
+  `Pan` 按距离和垂直 FOV 换算世界位移、`Zoom` 指数缩放并限制距离范围；两者的投影
+  矩阵均直接适配 Vulkan 裁剪空间（Y 翻转、深度 `[0, 1]`）。
 - 生成 mipmap 时，在 `Allocator::CreateImage` 中用 `MipLevelCount(width, height)`
   设置 `mipLevels`，并确保 `usage` 含 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
   VK_IMAGE_USAGE_TRANSFER_DST_BIT` 且为单采样；`UploadImageData` 上传 mip 0 后调用

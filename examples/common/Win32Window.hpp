@@ -6,6 +6,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -55,6 +56,13 @@ class Win32Window final {
   // delta since the previous call, then resets the accumulated deltas.
   auto TakeMouseInput() -> MouseInput;
 
+  // True while the given virtual key (e.g. 'W', VK_SHIFT) is held down.
+  [[nodiscard]]
+  auto IsKeyDown(int virtual_key) const -> bool {
+    return virtual_key >= 0 && virtual_key < 256
+           && keys_down_[static_cast<std::size_t>(virtual_key)];
+  }
+
   [[nodiscard]]
   auto Handle() const -> HWND {
     return hwnd_;
@@ -88,6 +96,7 @@ class Win32Window final {
   bool mouse_middle_ = false;
   bool mouse_right_ = false;
   bool mouse_position_valid_ = false;
+  std::array<bool, 256> keys_down_{};
 };
 
 }  // namespace vkw::example

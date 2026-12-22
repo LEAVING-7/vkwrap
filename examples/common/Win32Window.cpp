@@ -105,6 +105,7 @@ void Win32Window::Shutdown() {
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
   }
+  keys_down_.fill(false);
   closed_ = true;
   mouse_left_ = false;
   mouse_middle_ = false;
@@ -183,17 +184,24 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
       PostQuitMessage(0);
       return 0;
     case WM_KEYDOWN:
+      if (window != nullptr) {
+        window->keys_down_[static_cast<std::size_t>(wparam & 0xFFU)] = true;
+      }
       if (wparam == VK_ESCAPE) {
         DestroyWindow(hwnd);
         return 0;
+      }
+      break;
+    case WM_KEYUP:
+      if (window != nullptr) {
+        window->keys_down_[static_cast<std::size_t>(wparam & 0xFFU)] = false;
       }
       break;
     case WM_MOUSEMOVE:
       if (window != nullptr) {
         const auto x = MouseX(lparam);
         const auto y = MouseY(lparam);
-        if (window->mouse_position_valid_
-            && (window->mouse_left_ || window->mouse_middle_ || window->mouse_right_)) {
+        if (window->mouse_position_valid_) {
           window->mouse_delta_x_ += x - window->mouse_x_;
           window->mouse_delta_y_ += y - window->mouse_y_;
         }
@@ -253,6 +261,7 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
       return 0;
     case WM_KILLFOCUS:
       if (window != nullptr) {
+        window->keys_down_.fill(false);
         window->mouse_left_ = false;
         window->mouse_middle_ = false;
         window->mouse_right_ = false;

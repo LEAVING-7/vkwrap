@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "common/ArcballCamera.hpp"
+#include "common/FpsCamera.hpp"
 #include "common/Scene.hpp"
 #include "common/Screenshot.hpp"
 #include "common/Win32Surface.hpp"
@@ -155,6 +157,39 @@ auto MakeArcballCamera(const vkw::example::Scene &scene) -> vkw::example::Arcbal
   return camera;
 }
 
+auto MakeFpsCamera(const vkw::example::Scene &scene) -> vkw::example::FpsCamera {
+  const auto center = scene.Bounds().Center();
+  const auto radius = std::max(scene.Bounds().Radius(), 0.001F);
+  const auto default_direction = glm::normalize(glm::vec3(0.55F, 0.35F, 0.75F));
+
+  auto position = center + default_direction * radius * 2.4F;
+  auto forward = glm::normalize(center - position);
+  float yfov = 0.8F;
+  float znear = std::max(radius * 0.01F, 0.001F);
+  float zfar = radius * 30.0F;
+  if (scene.Camera().valid) {
+    const auto &world = scene.Camera().world_matrix;
+    position = glm::vec3(world[3]);
+    // glTF cameras look down their local -Z axis.
+    forward = -glm::vec3(world[2]);
+    if (glm::length(forward) > 1.0e-6F) {
+      forward = glm::normalize(forward);
+    } else {
+      forward = glm::normalize(center - position);
+    }
+    yfov = scene.Camera().yfov;
+    znear = scene.Camera().znear;
+    zfar = scene.Camera().zfar;
+  }
+
+  const float yaw = std::atan2(-forward.x, -forward.z);
+  const float pitch = std::asin(std::clamp(forward.y, -1.0F, 1.0F));
+
+  vkw::example::FpsCamera camera;
+  camera.Init(position, yaw, pitch, yfov, znear, zfar);
+  return camera;
+}
+
 auto MakeLightViewProj(const vkw::example::SceneBounds &bounds, const glm::vec3 &light_dir,
                        float &out_radius) -> glm::mat4 {
   const auto center = bounds.Center();
@@ -184,7 +219,7 @@ auto MakeUBOBuffer(vkw::Allocator &allocator, VkDeviceSize size) -> vkw::Buffer 
 auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
          vkw::Allocator &allocator, const vkw::example::Scene &scene,
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
-         int max_frames) -> bool {
+         vkw::example::FpsCamera &fps_camera, bool use_fps_camera, int max_frames) -> bool {
   if (!context.DescriptorIndexingSupported()) {
     vkw::ReportError("gltf_renderer: device lacks descriptor indexing support for bindless");
     return false;
@@ -833,6 +868,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
   bool ok = true;
   std::uint64_t frames_presented = 0;
+  auto last_frame_time = std::chrono::steady_clock::now();
 
   while (ok && window.ProcessMessages()) {
     const auto client_size = window.ClientSize();
@@ -864,15 +900,61 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     }
 
     const auto extent = swapchain.Extent();
-    if (mouse.left) {
-      camera.Orbit(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y));
-    }
-    if (mouse.right || mouse.middle) {
-      camera.Pan(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y),
-                 static_cast<float>(extent.width), static_cast<float>(extent.height));
-    }
-    if (mouse.wheel_steps != 0.0F) {
-      camera.Zoom(mouse.wheel_steps);
+    const float aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
+    glm::mat4 view_proj;
+    glm::vec3 camera_position;
+    if (use_fps_camera) {
+      const auto now = std::chrono::steady_clock::now();
+      const float delta_time =
+          std::clamp(std::chrono::duration<float>(now - last_frame_time).count(), 0.0F, 0.1F);
+      last_frame_time = now;
+      if (mouse.left || mouse.middle || mouse.right) {
+        fps_camera.Look(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y));
+      }
+      float speed = std::max(scene.Bounds().Radius() * 0.15F, 0.05F);
+      if (window.IsKeyDown(VK_SHIFT)) {
+        speed *= 4.0F;
+      }
+      glm::vec3 move{0.0F};
+      if (window.IsKeyDown('W')) {
+        move += fps_camera.Forward();
+      }
+      if (window.IsKeyDown('S')) {
+        move -= fps_camera.Forward();
+      }
+      if (window.IsKeyDown('D')) {
+        move += fps_camera.Right();
+      }
+      if (window.IsKeyDown('A')) {
+        move -= fps_camera.Right();
+      }
+      if (window.IsKeyDown('E') || window.IsKeyDown(VK_SPACE)) {
+        move += fps_camera.Up();
+      }
+      if (window.IsKeyDown('Q')) {
+        move -= fps_camera.Up();
+      }
+      if (const float move_length = glm::length(move); move_length > 0.0F) {
+        fps_camera.Translate(move / move_length * speed * delta_time);
+      }
+      if (mouse.wheel_steps != 0.0F) {
+        fps_camera.Translate(fps_camera.Forward() * mouse.wheel_steps * speed * 0.25F);
+      }
+      view_proj = fps_camera.ViewProjection(aspect);
+      camera_position = fps_camera.Position();
+    } else {
+      if (mouse.left) {
+        camera.Orbit(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y));
+      }
+      if (mouse.right || mouse.middle) {
+        camera.Pan(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y),
+                   static_cast<float>(extent.width), static_cast<float>(extent.height));
+      }
+      if (mouse.wheel_steps != 0.0F) {
+        camera.Zoom(mouse.wheel_steps);
+      }
+      view_proj = camera.ViewProjection(aspect);
+      camera_position = camera.Position();
     }
 
     const auto slot = swapchain.FrameResourceIndex();
@@ -892,12 +974,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       break;
     }
 
-    const auto aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
-    const glm::mat4 view_proj = camera.ViewProjection(aspect);
     const CameraData camera_data{
         .view_proj = view_proj,
         .inv_view_proj = glm::inverse(view_proj),
-        .camera_pos = glm::vec4(camera.Position(), 1.0F),
+        .camera_pos = glm::vec4(camera_position, 1.0F),
     };
     VKW_ASSERT(camera_buffers[slot].Write(&camera_data, sizeof(CameraData)));
     const FrameData frame_data{
@@ -1141,6 +1221,7 @@ auto main(int argc, char **argv) -> int {
   const char *model_arg = nullptr;
   enum class SceneKind { VintageCar, Classroom, CoffeeMaker };
   SceneKind scene_kind = SceneKind::VintageCar;
+  bool use_fps_camera = true;
   vkw::example::ScreenshotConfig screenshot;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -1164,6 +1245,17 @@ auto main(int argc, char **argv) -> int {
         std::fprintf(stderr,
                      "unknown scene '%s' (expected 'vintage-car', 'classroom' or 'coffee-maker')\n",
                      scene_name);
+        return 1;
+      }
+    } else if (std::strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
+      const char *camera_name = argv[++i];
+      if (std::strcmp(camera_name, "fps") == 0) {
+        use_fps_camera = true;
+      } else if (std::strcmp(camera_name, "orbit") == 0
+                 || std::strcmp(camera_name, "arcball") == 0) {
+        use_fps_camera = false;
+      } else {
+        std::fprintf(stderr, "unknown camera '%s' (expected 'fps' or 'orbit')\n", camera_name);
         return 1;
       }
     } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -1229,13 +1321,17 @@ auto main(int argc, char **argv) -> int {
   std::printf("bounds: min=(%.2f, %.2f, %.2f) max=(%.2f, %.2f, %.2f)\n", bounds.min.x, bounds.min.y,
               bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z);
   vkw::example::ArcballCamera camera = MakeArcballCamera(scene);
-  const auto camera_position = camera.Position();
-  const auto camera_forward = camera.Forward();
-  std::printf("camera: %s pos=(%.2f, %.2f, %.2f) forward=(%.2f, %.2f, %.2f) yfov=%.3f\n",
-              scene.Camera().valid ? "gltf" : "auto", camera_position.x, camera_position.y,
-              camera_position.z, camera_forward.x, camera_forward.y, camera_forward.z,
-              camera.YFov());
-  std::printf("controls: left drag orbit, right/middle drag pan, wheel zoom\n");
+  vkw::example::FpsCamera fps_camera = MakeFpsCamera(scene);
+  const auto camera_position = use_fps_camera ? fps_camera.Position() : camera.Position();
+  const auto camera_forward = use_fps_camera ? fps_camera.Forward() : camera.Forward();
+  std::printf("camera (%s): %s pos=(%.2f, %.2f, %.2f) forward=(%.2f, %.2f, %.2f) yfov=%.3f\n",
+              use_fps_camera ? "fps" : "orbit", scene.Camera().valid ? "gltf" : "auto",
+              camera_position.x, camera_position.y, camera_position.z, camera_forward.x,
+              camera_forward.y, camera_forward.z, camera.YFov());
+  std::printf("controls: %s\n",
+              use_fps_camera ? "hold mouse button drag to look, WASD move, Q/E down/up, Shift "
+                               "fast, wheel forward/back"
+                             : "left drag orbit, right/middle drag pan, wheel zoom");
 
   constexpr std::array<const char *, 2> kInstanceExtensions = {
       VK_KHR_SURFACE_EXTENSION_NAME,
@@ -1275,6 +1371,7 @@ auto main(int argc, char **argv) -> int {
     return 1;
   }
 
-  const bool ok = Run(context, surface, window, allocator, scene, gpu_scene, camera, max_frames);
+  const bool ok = Run(context, surface, window, allocator, scene, gpu_scene, camera, fps_camera,
+                      use_fps_camera, max_frames);
   return ok ? 0 : 1;
 }
