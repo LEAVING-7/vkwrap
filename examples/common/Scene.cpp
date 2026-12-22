@@ -162,7 +162,10 @@ auto FloatToHalfBits(float value) -> std::uint16_t {
   }
   const std::int32_t half_exponent = static_cast<std::int32_t>(exponent) - 127 + 15;
   if (half_exponent >= 31) {
-    return static_cast<std::uint16_t>(sign | 0x7C00U);
+    // Finite overflow (e.g. an HDR sun texel above the half-float maximum):
+    // clamp to the largest finite half instead of producing Inf, which would
+    // poison every mip level built from it.
+    return static_cast<std::uint16_t>(sign | 0x7BFFU);
   }
   if (half_exponent <= 0) {
     if (half_exponent < -10) {
