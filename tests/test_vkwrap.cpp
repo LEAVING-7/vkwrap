@@ -411,7 +411,7 @@ auto TestOffscreenGraphics() -> void {
     vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
     vkCmdDraw(cmd, 3, 1, 0, 0);
   }
-  vkw::CmdEndRendering(cmd);
+  vkCmdEndRendering(cmd);
 
   vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -598,8 +598,8 @@ auto TestVertexInputModes() -> void {
           .maxDepth = 1.0F,
       };
       const VkRect2D scissor{.offset = {0, 0}, .extent = {kExtent, kExtent}};
-      vkw::CmdSetViewportWithCount(cmd, std::span<const VkViewport>(&viewport, 1));
-      vkw::CmdSetScissorWithCount(cmd, std::span<const VkRect2D>(&scissor, 1));
+      vkCmdSetViewportWithCount(cmd, 1, &viewport);
+      vkCmdSetScissorWithCount(cmd, 1, &scissor);
 
       const VkVertexInputBindingDescription2EXT binding2{
           .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
@@ -626,11 +626,11 @@ auto TestVertexInputModes() -> void {
                                  attributes2.data(), attributes2.size()));
     } else {
       vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
-      vkw::CmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+      vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
     }
     vkw::CmdBindVertexBuffer(cmd, 0, vertex_buffer.Handle());
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkw::CmdEndRendering(cmd);
+    vkCmdEndRendering(cmd);
 
     vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,

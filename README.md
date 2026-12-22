@@ -51,9 +51,10 @@
 
 `GraphicsPipeline` 只作为 RAII 句柄，唯一创建入口是 `GraphicsPipelineBuilder`：
 
-- viewport / scissor 始终动态（`CmdSetViewportScissor` 或
-  `CmdSetViewportWithCount` / `CmdSetScissorWithCount`）；其余状态由 builder 方法
-  静态烘焙（blend attachment、blend constants、stencil、depth bounds、logic op 等）。
+- viewport / scissor 始终动态（`CmdSetViewportScissor` 可直接设置单个 viewport/scissor；
+  多 viewport 时直接调用 `vkCmdSetViewportWithCount` / `vkCmdSetScissorWithCount`）；
+  其余状态由 builder 方法静态烘焙（blend attachment、blend constants、stencil、
+  depth bounds、logic op 等）。
 - 顶点输入二选一：
   - 默认：空静态 `pVertexInputState`；
   - `VertexInput(bindings, attributes)`：静态 `pVertexInputState`，`CmdBindVertexBuffer`
@@ -64,8 +65,9 @@
   - Vulkan 1.3+ 已并入核心的 extended dynamic state 1 和 EDS2 core 子集
     （`VK_DYNAMIC_STATE_CULL_MODE`、`DEPTH_TEST_ENABLE`、`PRIMITIVE_TOPOLOGY`、
     `RASTERIZER_DISCARD_ENABLE`、`DEPTH_BIAS_ENABLE`、`PRIMITIVE_RESTART_ENABLE`、
-    `VIEWPORT_WITH_COUNT` / `SCISSOR_WITH_COUNT` 等）无需扩展/feature，配套
-    `CmdSetCullMode` / `CmdSetDepthTestEnable` / `CmdSetViewportWithCount` 等封装；
+    `VIEWPORT_WITH_COUNT` / `SCISSOR_WITH_COUNT` 等）无需扩展/feature，绘制前
+    直接调用对应的 `vkCmdSet*`（如 `vkCmdSetCullMode`），框架不再为这些 1:1
+    setter 提供薄封装；
   - EDS2 可选状态（`LOGIC_OP` / `PATCH_CONTROL_POINTS`）与 EDS3 状态不内建封装：
     通过 `device_extensions` + `extra_features` 显式开启扩展/feature 后，在 builder 中
     用 `DynamicState(token)` 加入 token，并直接调用对应的 `vkCmdSet*EXT`。
@@ -88,8 +90,9 @@
 
 ### 简洁的同步与渲染约定
 
-- 渲染 / 离屏图像统一使用 `VK_IMAGE_LAYOUT_GENERAL` 约定（`CmdInitImageGeneral`），
-  只有 swapchain 图像在 acquire 后与 present 前做布局转换。
+- 渲染 / 离屏颜色图像统一使用 `VK_IMAGE_LAYOUT_GENERAL` 约定（`CmdInitImageGeneral`），
+  只有 swapchain 图像在 acquire 后与 present 前做布局转换；需要深度测试的深度附件使用
+  `VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL`（在部分驱动上 `GENERAL` 深度清除不可靠）。
 - `Swapchain` 采用 vk_minimal_latest 的同步模型：
   - 每个 swapchain 图像持有自己的二进制 `present` 信号量（acquire 可能乱序返回图像）；
   - 每个 in-flight 槽位持有自己的二进制 `acquire` 信号量；
@@ -121,11 +124,19 @@
 
 ### 依赖
 
-- Vulkan SDK 1.4（`VULKAN_SDK` 环境变量；使用其头文件与 `glslangValidator`）
-- 仅 vendored 两个第三方源码：
-  - `third_party/volk`（动态加载 Vulkan 入口点）
-  - `third_party/VulkanMemoryAllocator/include/vk_mem_alloc.h`（VMA 头文件，
-    `src/VmaImpl.cpp` 编译实现）
+- Vulkan SDK 1.4（`VULKAN_SDK` 环境变量；使用其头文件、`glslangValidator`，
+  以及其中的 Volk 与 VMA）：
+  - Volk：`$VULKAN_SDK/Include/Volk/volk.h` 与 `volk.c`（动态加载 Vulkan 入口点）
+  - VMA：`$VULKAN_SDK/Include/vma/vk_mem_alloc.h`（`src/VmaImpl.cpp` 编译实现）
+  - CMake 会检查上述路径，可在配置时用 `VKWRAP_VOLK_INCLUDE_DIR` /
+    `VKWRAP_VMA_INCLUDE_DIR` 覆盖；找不到即报错
+- 示例专用第三方源码由 git submodule 管理（`.gitmodules` 中设置 `update = none`，
+  默认不拉取；仅在 `VKWRAP_BUILD_EXAMPLES=ON` 时要求存在）：
+  - `third_party/cgltf`（glTF/GLB 解析）
+  - `third_party/stb`（`stb_image.h` 纹理解码）
+  - `third_party/glm`（OpenGL Mathematics，header-only 数学库；
+    `examples/CMakeLists.txt` 暴露 `vkw::examples_glm` 并定义
+    `GLM_FORCE_DEPTH_ZERO_TO_ONE` 以匹配 Vulkan 深度范围）
 - 无 Abseil、无独立日志模块、无窗口系统依赖（窗口/表面由使用方提供）
 
 ## 目录结构
@@ -150,16 +161,33 @@ src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
 tests/              vkw_tests：计算（BDA+push constants）、离屏图形
                     （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
                     FrameSync、Context 两阶段队列选择
-examples/           vkw_queue_coop：transfer + compute 队列协同（两阶段选队列、
+examples/
+  common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭）+
+                    CreateWin32Surface；Scene / GpuScene（cgltf 解析 glTF、
+                    stb_image 解码纹理、GPU 顶点/索引/纹理上传，公共数据结构
+                    使用 glm::vec3 / glm::vec4 / glm::mat4）；Screenshot
+                    （通过 VK_LAYER_LUNARG_screenshot 抓帧），供示例复用
+  queue_coop/       vkw_queue_coop：transfer + compute 队列协同（两阶段选队列、
                     跨队列信号量同步、可自动回退同队列）
-                    vkw_triangle：Win32 窗口 + swapchain + 三角形，支持 --frames N
+  triangle_win32/   vkw_triangle：复用 common/Win32Window + swapchain + 三角形，
+                    支持 --frames N、--screenshot frames
+  vintage_car/      vkw_vintage_car：加载 vintage_car_extended.gltf，使用 glTF
+                    相机 + 深度缓冲 + PBR shader 渲染，支持 --frames N、
+                    --model path、--screenshot frames
 cmake/              ShaderCompiler.cmake（GLSL -> SPIR-V / 嵌入头文件）
-third_party/        volk、VulkanMemoryAllocator
+third_party/        示例专用 git submodule：cgltf、stb（stb_image）、glm
 ```
 
 ## 构建与运行（Windows / clang++ + Ninja）
 
 ```powershell
+# 仅核心库 / 测试：不需要初始化任何第三方 submodule
+# （例如在 win-clang-base 配置中把 VKWRAP_BUILD_EXAMPLES 设为 OFF）
+
+# 需要示例时首次初始化示例专用 submodule（默认源里不会自动拉取）
+git submodule update --init --recursive --checkout `
+  third_party/cgltf third_party/stb third_party/glm
+
 cmake --preset win-clang-debug
 cmake --build build/win-clang-debug
 ctest --preset win-clang-debug
@@ -167,7 +195,21 @@ ctest --preset win-clang-debug
 # 或直接运行
 .\build\win-clang-debug\tests\vkw_tests.exe
 .\build\win-clang-debug\examples\vkw_triangle.exe --frames 60
+.\build\win-clang-debug\examples\vkw_vintage_car.exe --frames 60
+
+# 使用 Vulkan SDK 的 VK_LAYER_LUNARG_screenshot 抓帧（帧号从 0 开始，输出 .ppm）
+.\build\win-clang-debug\examples\vkw_vintage_car.exe --frames 3 `
+  --screenshot 0 --screenshot-dir shots
 ```
+
+示例的抓帧参数（仅启用时才加载截图层，需要 Vulkan SDK 的 `VkLayer_screenshot.json`）：
+
+- `--screenshot <frames>`：传给截图层的帧列表，例如 `0`、`1,3`、`0-4-2` 或 `all`；
+- `--screenshot-dir <dir>`：输出目录，默认当前工作目录，不存在时自动创建；
+- `--screenshot-format <format>`：截图层的色彩格式设置，默认使用 swapchain 色彩空间。
+
+输出文件名为 `<dir>/<frame>.ppm`；它直接利用层在 `vkQueuePresentKHR` 阶段抓取交换链图像，
+示例本身不再内置回读代码。
 
 Release 构建：
 
@@ -238,9 +280,9 @@ const VkCommandBuffer cmd = pool.Allocate();
 
 | 模块 | 主要内容 |
 | --- | --- |
-| `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state 等）支持时自动启用；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；验证层设置、`extra_features` 扩展特性链；队列命名。 |
+| `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state 等）支持时自动启用；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；支持额外 `instance_layers` 与经 `VK_EXT_layer_settings` 传入 `layer_settings`；验证层设置、`extra_features` 扩展特性链；队列命名。 |
 | `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
-| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering` / `CmdEndRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；EDS1/EDS2 核心动态状态设置（`CmdSetCullMode` / `CmdSetFrontFace` / `CmdSetPrimitiveTopology` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount` / `CmdSetDepthTestEnable` 等）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`；`CmdBindIndexBuffer`（`vkCmdBindIndexBuffer2`）；`CmdPushConstants`；`CmdPushDescriptors`。 |
+| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；动态状态与渲染结束直接调用 `vkCmd*`；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`；`CmdPushConstants`（类型化值版本）；`CmdPushDescriptors`。 |
 | `Pipeline` | `PipelineLayout`；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
@@ -252,5 +294,16 @@ const VkCommandBuffer cmd = pool.Allocate();
   关闭了与 `#pragma once` 风格冲突的 `portability-avoid-pragma-once`。
   clang-tidy 23 的 `readability-trailing-comma` 对默认参数等场景存在误报，当前暂未强制
   通过 tidy；`clang-format` 已统一执行。
-- Win32 示例直接调用 `vkCreateWin32SurfaceKHR`（`vkwrap_volk` 在 Windows 下公开定义
-  `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
+- Win32 示例共用 `examples/common/Win32Window`（窗口与消息循环封装）和
+  `CreateWin32Surface`；后者内部直接调用 `vkCreateWin32SurfaceKHR`（`vkwrap_volk`
+  在 Windows 下公开定义 `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
+- 示例的 glTF 场景管理在 `examples/common/Scene`：`Scene` 通过 cgltf 解析 glTF/GLB、
+  加载外部缓冲区、展开节点层级/相机/材质，并通过 stb_image 将内嵌或外部纹理解码为
+  RGBA8；`GpuScene` 负责上传顶点/索引缓冲、纹理与采样器并提供默认白色纹理。
+- 示例通过 `vkw::examples_glm` 使用 `third_party/glm` submodule（`GLM_FORCE_DEPTH_ZERO_TO_ONE`）：
+  场景顶点/材质/实例矩阵与 `vintage_car` 的相机、透视、lookAt 计算均使用 glm 类型；
+  Vulkan NDC 与 OpenGL 的 Y 方向相反，透视矩阵在 `vintage_car` 中翻转 Y 分量。
+- 示例抓帧走 `VK_LAYER_LUNARG_screenshot`：`examples/common/Screenshot` 把层名与
+  `frames` / `dir` / `format` 设置填入 `ContextCreateInfo::instance_layers` /
+  `layer_settings`，由 `Context` 通过 `VK_EXT_layer_settings` 链入 instance 创建，
+  无需在示例内实现 GPU→CPU 回读或额外同步。

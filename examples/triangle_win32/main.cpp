@@ -1,9 +1,3 @@
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +6,9 @@
 #include <span>
 #include <vector>
 
+#include "common/Screenshot.hpp"
+#include "common/Win32Surface.hpp"
+#include "common/Win32Window.hpp"
 #include "triangle_frag_spv.h"
 #include "triangle_vert_spv.h"
 #include "vkw/Commands.hpp"
@@ -23,137 +20,43 @@
 #include "vkw/Swapchain.hpp"
 
 #include <volk.h>
-#include <windows.h>
 
 namespace {
 
-LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  switch (message) {
-    case WM_CLOSE:
-      DestroyWindow(hwnd);
-      return 0;
-    case WM_DESTROY:
-      PostQuitMessage(0);
-      return 0;
-    default:
-      return DefWindowProcW(hwnd, message, wparam, lparam);
-  }
-}
-
-auto CreateWin32Surface(VkInstance instance, HINSTANCE hinstance, HWND hwnd) -> VkSurfaceKHR {
-  const VkWin32SurfaceCreateInfoKHR info{
-      .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-      .hinstance = hinstance,
-      .hwnd = hwnd,
-  };
-  VkSurfaceKHR surface = VK_NULL_HANDLE;
-  if (const VkResult result = vkCreateWin32SurfaceKHR(instance, &info, nullptr, &surface);
-      result != VK_SUCCESS) {
-    vkw::ReportError("vkCreateWin32SurfaceKHR failed ({})", vkw::VkResultName(result));
-    return VK_NULL_HANDLE;
-  }
-  return surface;
-}
-
-}  // namespace
-
-auto main(int argc, char **argv) -> int {
-  int max_frames = 0;
-  for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-      max_frames = std::atoi(argv[++i]);
-    }
-  }
-
-  HINSTANCE hinstance = GetModuleHandleW(nullptr);
-  WNDCLASSEXW window_class{};
-  window_class.cbSize = sizeof(WNDCLASSEXW);
-  window_class.style = CS_HREDRAW | CS_VREDRAW;
-  window_class.lpfnWndProc = WindowProc;
-  window_class.hInstance = hinstance;
-  window_class.lpszClassName = L"VkwTriangleWindow";
-  if (RegisterClassExW(&window_class) == 0) {
-    std::fprintf(stderr, "RegisterClassExW failed\n");
-    return 1;
-  }
-
-  RECT window_rect{0, 0, 1280, 720};
-  AdjustWindowRect(&window_rect, WS_OVERLAPPEDWINDOW, FALSE);
-  HWND hwnd =
-      CreateWindowExW(0, window_class.lpszClassName, L"vkwrap triangle", WS_OVERLAPPEDWINDOW,
-                      CW_USEDEFAULT, CW_USEDEFAULT, window_rect.right - window_rect.left,
-                      window_rect.bottom - window_rect.top, nullptr, nullptr, hinstance, nullptr);
-  if (hwnd == nullptr) {
-    std::fprintf(stderr, "CreateWindowExW failed\n");
-    UnregisterClassW(window_class.lpszClassName, hinstance);
-    return 1;
-  }
-  ShowWindow(hwnd, SW_SHOW);
-  UpdateWindow(hwnd);
-
-  constexpr std::array<const char *, 2> kInstanceExtensions = {
-      VK_KHR_SURFACE_EXTENSION_NAME,
-      VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
-  };
-  constexpr std::array<const char *, 1> kDeviceExtensions = {
-      VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-  };
-
-  vkw::Context context;
-  if (context.Init(vkw::ContextCreateInfo{
-          .app_name = "vkw_triangle",
-          .instance_extensions = kInstanceExtensions,
-          .device_extensions = kDeviceExtensions,
-      })
-      != VK_SUCCESS) {
-    DestroyWindow(hwnd);
-    UnregisterClassW(window_class.lpszClassName, hinstance);
-    return 1;
-  }
-
-  const VkSurfaceKHR surface = CreateWin32Surface(context.Instance(), hinstance, hwnd);
-  if (surface == VK_NULL_HANDLE) {
-    DestroyWindow(hwnd);
-    UnregisterClassW(window_class.lpszClassName, hinstance);
-    return 1;
-  }
-
-  RECT client_rect{};
-  GetClientRect(hwnd, &client_rect);
+auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
+         int max_frames) -> bool {
+  const vkw::example::WindowSize initial_size = window.ClientSize();
   const VkExtent2D initial_extent{
-      .width = static_cast<std::uint32_t>(client_rect.right - client_rect.left),
-      .height = static_cast<std::uint32_t>(client_rect.bottom - client_rect.top),
+      .width = initial_size.width,
+      .height = initial_size.height,
   };
 
   vkw::Swapchain swapchain;
   if (swapchain.Init(context.PhysicalDevice(), context.Device(), context.GraphicsQueue(), surface,
                      initial_extent, true)
       != VK_SUCCESS) {
-    vkDestroySurfaceKHR(context.Instance(), surface, nullptr);
-    DestroyWindow(hwnd);
-    UnregisterClassW(window_class.lpszClassName, hinstance);
-    return 1;
+    return false;
   }
 
   vkw::PipelineLayout pipeline_layout;
   if (pipeline_layout.Init(context.Device()) != VK_SUCCESS) {
-    return 1;
+    return false;
   }
   const std::array<VkFormat, 1> color_formats = {swapchain.Format()};
   vkw::GraphicsPipeline pipeline;
-  if ((vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                    std::span<const std::uint32_t>(triangle_vert_spv),
-                                    std::span<const std::uint32_t>(triangle_frag_spv))
-           .ColorFormats(color_formats)
-           .Build(context, pipeline))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
+                                   std::span<const std::uint32_t>(triangle_vert_spv),
+                                   std::span<const std::uint32_t>(triangle_frag_spv))
+          .ColorFormats(color_formats)
+          .Build(context, pipeline)
       != VK_SUCCESS) {
-    return 1;
+    return false;
   }
   vkw::SetObjectName(context.Device(), pipeline.Handle(), "triangle.pipeline");
 
   vkw::FrameSync frame_sync;
   if (frame_sync.Init(context.Device(), swapchain.FramesInFlight()) != VK_SUCCESS) {
-    return 1;
+    return false;
   }
 
   const VkDevice device = context.Device();
@@ -177,24 +80,11 @@ auto main(int argc, char **argv) -> int {
   };
 
   bool ok = ensure_frame_resources(swapchain.FramesInFlight());
-  bool running = ok;
   std::uint64_t frames_presented = 0;
-  while (running) {
-    MSG message{};
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0) {
-      if (message.message == WM_QUIT) {
-        running = false;
-      }
-      TranslateMessage(&message);
-      DispatchMessageW(&message);
-    }
-    if (!running) {
-      break;
-    }
-
-    GetClientRect(hwnd, &client_rect);
-    const std::uint32_t width = static_cast<std::uint32_t>(client_rect.right - client_rect.left);
-    const std::uint32_t height = static_cast<std::uint32_t>(client_rect.bottom - client_rect.top);
+  while (ok && window.ProcessMessages()) {
+    const vkw::example::WindowSize client_size = window.ClientSize();
+    const std::uint32_t width = client_size.width;
+    const std::uint32_t height = client_size.height;
     if (width == 0 || height == 0) {
       Sleep(10);
       continue;
@@ -259,7 +149,7 @@ auto main(int argc, char **argv) -> int {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, swapchain.Extent());
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkw::CmdEndRendering(cmd);
+    vkCmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
     if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
       vkw::ReportError("vkEndCommandBuffer failed ({})", vkw::VkResultName(result));
@@ -306,7 +196,7 @@ auto main(int argc, char **argv) -> int {
 
     ++frames_presented;
     if (max_frames > 0 && frames_presented >= static_cast<std::uint64_t>(max_frames)) {
-      running = false;
+      break;
     }
   }
 
@@ -314,9 +204,58 @@ auto main(int argc, char **argv) -> int {
     std::printf("presented %llu frames\n", static_cast<unsigned long long>(frames_presented));
   }
   vkDeviceWaitIdle(device);
-  swapchain.Shutdown();
+  return ok;
+}
+
+}  // namespace
+
+auto main(int argc, char **argv) -> int {
+  int max_frames = 0;
+  vkw::example::ScreenshotConfig screenshot;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+      max_frames = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+      screenshot.frames = argv[++i];
+    } else if (std::strcmp(argv[i], "--screenshot-dir") == 0 && i + 1 < argc) {
+      screenshot.directory = argv[++i];
+    } else if (std::strcmp(argv[i], "--screenshot-format") == 0 && i + 1 < argc) {
+      screenshot.format = argv[++i];
+    }
+  }
+
+  vkw::example::Win32Window window;
+  if (!window.Init("vkwrap triangle", 1280, 720)) {
+    return 1;
+  }
+
+  constexpr std::array<const char *, 2> kInstanceExtensions = {
+      VK_KHR_SURFACE_EXTENSION_NAME,
+      VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+  };
+  constexpr std::array<const char *, 1> kDeviceExtensions = {
+      VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+  };
+
+  vkw::ContextCreateInfo context_info{
+      .app_name = "vkw_triangle",
+      .instance_extensions = kInstanceExtensions,
+      .device_extensions = kDeviceExtensions,
+  };
+  if (!screenshot.Configure(context_info)) {
+    return 1;
+  }
+  vkw::Context context;
+  if (context.Init(context_info) != VK_SUCCESS) {
+    return 1;
+  }
+
+  const VkSurfaceKHR surface = vkw::example::CreateWin32Surface(context.Instance(), window);
+  if (surface == VK_NULL_HANDLE) {
+    return 1;
+  }
+
+  const bool ok = Run(context, surface, window, max_frames);
   vkDestroySurfaceKHR(context.Instance(), surface, nullptr);
-  DestroyWindow(hwnd);
-  UnregisterClassW(window_class.lpszClassName, hinstance);
   return ok ? 0 : 1;
 }

@@ -38,6 +38,17 @@ struct QueueSelection {
   std::uint32_t queue_count = 1;
 };
 
+// Entry for VK_EXT_layer_settings chained into vkCreateInstance(). `values`
+// points to an array of `value_count` values of `type` and must stay alive
+// until Context::Init()/InitInstance() returns.
+struct LayerSetting {
+  const char *layer_name = nullptr;
+  const char *setting_name = nullptr;
+  VkLayerSettingTypeEXT type = VK_LAYER_SETTING_TYPE_STRING_EXT;
+  std::uint32_t value_count = 0;
+  const void *values = nullptr;
+};
+
 struct ContextCreateInfo {
   const char *app_name = "vkwrap";
   std::uint32_t app_version = 1;
@@ -62,6 +73,12 @@ struct ContextCreateInfo {
 #else
   bool enable_validation = false;
 #endif
+  // Extra instance layers to enable on top of the validation layer (e.g.
+  // "VK_LAYER_LUNARG_screenshot"). Missing requested layers fail Init().
+  std::span<const char *const> instance_layers;
+  // Extra VK_EXT_layer_settings entries. Context provisions the extension and
+  // chains them together with its validation layer settings.
+  std::span<const LayerSetting> layer_settings;
 };
 
 // Owns the Vulkan 1.4 instance, physical device, logical device and queues.

@@ -58,6 +58,20 @@ auto HasLayer(const char *name) -> bool {
   });
 }
 
+auto HasLayerExtension(const char *layer_name, const char *extension_name) -> bool {
+  std::uint32_t count = 0;
+  if (vkEnumerateInstanceExtensionProperties(layer_name, &count, nullptr) != VK_SUCCESS) {
+    return false;
+  }
+  std::vector<VkExtensionProperties> extensions(count);
+  if (count > 0
+      && vkEnumerateInstanceExtensionProperties(layer_name, &count, extensions.data())
+             != VK_SUCCESS) {
+    return false;
+  }
+  return HasExtension(extensions, extension_name);
+}
+
 auto EnumerateQueueFamilies(VkPhysicalDevice device) -> std::vector<QueueFamilyInfo> {
   std::uint32_t count = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
@@ -576,12 +590,39 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
       validation_requested = false;
     }
   }
+  for (const char *name : create_info.instance_layers) {
+    VKW_ASSERT(name != nullptr);
+    if (!HasLayer(name)) {
+      ReportError("instance layer {} is not installed", name);
+      return VK_ERROR_LAYER_NOT_PRESENT;
+    }
+    const bool already_enabled = std::any_of(
+        instance_layers.begin(), instance_layers.end(),
+        [name](const char *enabled) -> bool { return std::strcmp(enabled, name) == 0; });
+    if (!already_enabled) {
+      instance_layers.push_back(name);
+    }
+  }
 
-  const bool layer_settings_available =
+  bool layer_settings_available =
       HasExtension(available_extensions, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+  if (!layer_settings_available) {
+    for (const char *layer : instance_layers) {
+      if (HasLayerExtension(layer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) {
+        layer_settings_available = true;
+        break;
+      }
+    }
+  }
+  if (!create_info.layer_settings.empty() && !layer_settings_available) {
+    ReportError("VK_EXT_layer_settings is not available for the requested instance layers");
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+  }
+  const bool use_layer_settings =
+      layer_settings_available && (validation_requested || !create_info.layer_settings.empty());
   ValidationSettings validation_settings;
   void *instance_pnext = nullptr;
-  if (validation_requested && layer_settings_available) {
+  if (use_layer_settings) {
     const bool already_enabled = std::any_of(
         instance_extensions.begin(), instance_extensions.end(), [](const char *name) -> bool {
           return std::strcmp(name, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0;
@@ -589,7 +630,28 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
     if (!already_enabled) {
       instance_extensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
     }
-    instance_pnext = validation_settings.BuildPNextChain();
+    if (validation_requested) {
+      (void)validation_settings.BuildPNextChain();
+    }
+    for (const LayerSetting &setting : create_info.layer_settings) {
+      VKW_ASSERT(setting.layer_name != nullptr);
+      VKW_ASSERT(setting.setting_name != nullptr);
+      VKW_ASSERT(setting.value_count > 0);
+      VKW_ASSERT(setting.values != nullptr);
+      validation_settings.layer_settings.push_back(VkLayerSettingEXT{
+          .pLayerName = setting.layer_name,
+          .pSettingName = setting.setting_name,
+          .type = setting.type,
+          .valueCount = setting.value_count,
+          .pValues = setting.values,
+      });
+    }
+    if (!validation_settings.layer_settings.empty()) {
+      validation_settings.create_info.settingCount =
+          static_cast<std::uint32_t>(validation_settings.layer_settings.size());
+      validation_settings.create_info.pSettings = validation_settings.layer_settings.data();
+      instance_pnext = &validation_settings.create_info;
+    }
   }
 
   const VkApplicationInfo application_info{

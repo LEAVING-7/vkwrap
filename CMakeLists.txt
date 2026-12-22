@@ -18,8 +18,8 @@ option(VKWRAP_BUILD_TESTS "Build vkwrap smoke tests" ON)
 option(VKWRAP_BUILD_EXAMPLES "Build vkwrap examples" ON)
 option(VKWRAP_WARNINGS_AS_ERRORS "Treat warnings as errors in first-party code" OFF)
 
-# Vulkan 1.4 SDK headers, volk loader and VMA (vendored header) are the only
-# third-party pieces; there is no Abseil / logging framework dependency.
+# Vulkan 1.4 SDK provides headers, volk and VMA; example-only third-party
+# repositories are managed as git submodules under third_party/.
 if(NOT DEFINED ENV{VULKAN_SDK})
     message(FATAL_ERROR "VULKAN_SDK environment variable is not set.")
 endif()
@@ -27,6 +27,19 @@ set(VKWRAP_VULKAN_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include" CACHE PATH
     "Vulkan SDK include directory")
 if(NOT EXISTS "${VKWRAP_VULKAN_INCLUDE_DIR}/vulkan/vulkan_core.h")
     message(FATAL_ERROR "vulkan_core.h not found under ${VKWRAP_VULKAN_INCLUDE_DIR}")
+endif()
+set(VKWRAP_VOLK_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include/Volk" CACHE PATH
+    "Vulkan SDK Volk directory (volk.h and volk.c)")
+if(NOT EXISTS "${VKWRAP_VOLK_INCLUDE_DIR}/volk.h"
+   OR NOT EXISTS "${VKWRAP_VOLK_INCLUDE_DIR}/volk.c")
+    message(FATAL_ERROR
+        "Vulkan SDK Volk sources (volk.h and volk.c) not found under ${VKWRAP_VOLK_INCLUDE_DIR}")
+endif()
+set(VKWRAP_VMA_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include/vma" CACHE PATH
+    "Vulkan SDK VMA include directory")
+if(NOT EXISTS "${VKWRAP_VMA_INCLUDE_DIR}/vk_mem_alloc.h")
+    message(FATAL_ERROR
+        "Vulkan SDK VMA header (vk_mem_alloc.h) not found under ${VKWRAP_VMA_INCLUDE_DIR}")
 endif()
 
 find_program(VKWRAP_GLSLANG_VALIDATOR glslangValidator
@@ -42,8 +55,8 @@ add_library(vkwrap_vulkan_headers INTERFACE)
 target_include_directories(vkwrap_vulkan_headers SYSTEM INTERFACE
     "${VKWRAP_VULKAN_INCLUDE_DIR}")
 
-add_library(vkwrap_volk STATIC third_party/volk/volk.c)
-target_include_directories(vkwrap_volk SYSTEM PUBLIC third_party/volk)
+add_library(vkwrap_volk STATIC "${VKWRAP_VOLK_INCLUDE_DIR}/volk.c")
+target_include_directories(vkwrap_volk SYSTEM PUBLIC "${VKWRAP_VOLK_INCLUDE_DIR}")
 target_link_libraries(vkwrap_volk PUBLIC vkwrap_vulkan_headers)
 target_compile_definitions(vkwrap_volk PUBLIC VK_NO_PROTOTYPES)
 if(WIN32)
@@ -83,8 +96,7 @@ add_library(vkwrap STATIC
 )
 add_library(vkw::vkwrap ALIAS vkwrap)
 target_include_directories(vkwrap PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(vkwrap SYSTEM PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/VulkanMemoryAllocator/include")
+target_include_directories(vkwrap SYSTEM PUBLIC "${VKWRAP_VMA_INCLUDE_DIR}")
 target_link_libraries(vkwrap PUBLIC vkwrap_volk)
 vkwrap_apply_options(vkwrap)
 

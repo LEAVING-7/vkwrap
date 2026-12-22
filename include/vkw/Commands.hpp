@@ -123,8 +123,6 @@ inline void CmdBeginRendering(VkCommandBuffer cmd, VkExtent2D extent,
   vkCmdBeginRendering(cmd, &info);
 }
 
-inline void CmdEndRendering(VkCommandBuffer cmd) { vkCmdEndRendering(cmd); }
-
 // ---------------------------------------------------------------------------
 // Synchronization helpers (synchronization2, Vulkan 1.3 core).
 // ---------------------------------------------------------------------------
@@ -257,72 +255,6 @@ inline void CmdSetViewportScissor(VkCommandBuffer cmd, VkExtent2D extent) {
   vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
-// Vulkan 1.3+ core extended dynamic state setters (extended dynamic state 1
-// and the core-promoted subset of extended dynamic state 2). These states are
-// mandatory in Vulkan 1.3+ and pair with
-// GraphicsPipelineBuilder::DynamicState(VK_DYNAMIC_STATE_...). Optional EDS2
-// states (logicOp / patchControlPoints) and EDS3 states require their extension
-// and feature bits to be enabled through ContextCreateInfo and are called
-// through their extension commands directly.
-
-inline void CmdSetCullMode(VkCommandBuffer cmd, VkCullModeFlags cull_mode) {
-  vkCmdSetCullMode(cmd, cull_mode);
-}
-
-inline void CmdSetFrontFace(VkCommandBuffer cmd, VkFrontFace front_face) {
-  vkCmdSetFrontFace(cmd, front_face);
-}
-
-inline void CmdSetPrimitiveTopology(VkCommandBuffer cmd, VkPrimitiveTopology topology) {
-  vkCmdSetPrimitiveTopology(cmd, topology);
-}
-
-inline void CmdSetViewportWithCount(VkCommandBuffer cmd, std::span<const VkViewport> viewports) {
-  vkCmdSetViewportWithCount(cmd, static_cast<std::uint32_t>(viewports.size()), viewports.data());
-}
-
-inline void CmdSetScissorWithCount(VkCommandBuffer cmd, std::span<const VkRect2D> scissors) {
-  vkCmdSetScissorWithCount(cmd, static_cast<std::uint32_t>(scissors.size()), scissors.data());
-}
-
-inline void CmdSetDepthTestEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetDepthTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetDepthWriteEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetDepthWriteEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetDepthCompareOp(VkCommandBuffer cmd, VkCompareOp compare_op) {
-  vkCmdSetDepthCompareOp(cmd, compare_op);
-}
-
-inline void CmdSetDepthBoundsTestEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetDepthBoundsTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetStencilTestEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetStencilTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetStencilOp(VkCommandBuffer cmd, VkStencilFaceFlags face_mask, VkStencilOp fail_op,
-                            VkStencilOp pass_op, VkStencilOp depth_fail_op,
-                            VkCompareOp compare_op) {
-  vkCmdSetStencilOp(cmd, face_mask, fail_op, pass_op, depth_fail_op, compare_op);
-}
-
-inline void CmdSetRasterizerDiscardEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetRasterizerDiscardEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetDepthBiasEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetDepthBiasEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
-inline void CmdSetPrimitiveRestartEnable(VkCommandBuffer cmd, bool enable) {
-  vkCmdSetPrimitiveRestartEnable(cmd, enable ? VK_TRUE : VK_FALSE);
-}
-
 // VK_EXT_vertex_input_dynamic_state: complete vertex input state is bound at
 // draw time via vkCmdSetVertexInputEXT.
 inline auto VertexInputBinding(std::uint32_t binding, std::uint32_t stride,
@@ -371,26 +303,14 @@ inline void CmdBindVertexBuffer2(VkCommandBuffer cmd, std::uint32_t binding, VkB
   vkCmdBindVertexBuffers2(cmd, binding, 1, &buffer, &offset, &size, &stride);
 }
 
-// vkCmdBindIndexBuffer2 (maintenance5 / Vulkan 1.4 core) with explicit size.
-inline void CmdBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
-                               VkDeviceSize size, VkIndexType index_type) {
-  vkCmdBindIndexBuffer2(cmd, buffer, offset, size, index_type);
-}
-
 // ---------------------------------------------------------------------------
 // Push constants and push descriptors (push descriptors are core in 1.4).
 // ---------------------------------------------------------------------------
 
-inline void CmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
-                             VkShaderStageFlags stages, const void *data, std::size_t size,
-                             std::uint32_t offset = 0) {
-  vkCmdPushConstants(cmd, layout, stages, offset, static_cast<std::uint32_t>(size), data);
-}
-
 template <typename T>
 inline void CmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
                              VkShaderStageFlags stages, const T &value, std::uint32_t offset = 0) {
-  CmdPushConstants(cmd, layout, stages, &value, sizeof(T), offset);
+  vkCmdPushConstants(cmd, layout, stages, offset, static_cast<std::uint32_t>(sizeof(T)), &value);
 }
 
 inline void CmdPushDescriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
