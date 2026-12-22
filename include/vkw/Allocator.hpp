@@ -401,28 +401,33 @@ auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFla
                   std::span<const std::byte> data) -> Buffer;
 
 // Uploads tightly packed texel data into mip 0 of a freshly created 2D color
-// image. When host image copy is available and the image was created with
-// VK_IMAGE_USAGE_HOST_TRANSFER_BIT (CreateImage adds that usage automatically
-// when eligible), the upload uses vkTransitionImageLayout + vkCopyMemoryToImage
-// directly from host memory without a staging buffer or queue submit.
-// Otherwise it falls back to the staging path: UNDEFINED ->
-// TRANSFER_DST_OPTIMAL, vkCmdCopyBufferToImage, -> final_layout.
-//
-// The host-copy path is not synchronized with the GPU: only use it for the
-// first upload of a fresh image that is not in use by the GPU. Pass
-// `allow_host_copy = false` to force the synchronized staging path.
+// image through a staging buffer and a blocking immediate submit: UNDEFINED ->
+// TRANSFER_DST_OPTIMAL, vkCmdCopyBufferToImage, -> final_layout. This path is
+// synchronized with the GPU. The image must still be in
+// VK_IMAGE_LAYOUT_UNDEFINED and created with TRANSFER_DST usage.
 auto UploadImageData(const Context &context, Allocator &allocator, const Image &image,
                      VkExtent2D extent, std::span<const std::byte> data,
-                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
-                     bool allow_host_copy = true) -> VkResult;
-
-// Raw-handle overload. Host copy is only attempted when `allow_host_copy` is
-// true and the caller created the image with VK_IMAGE_USAGE_HOST_TRANSFER_BIT
-// (and guarantees it is fresh/not in use by the GPU).
+                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
 auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
                      std::span<const std::byte> data,
-                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
-                     bool allow_host_copy = false) -> VkResult;
+                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
+
+// Uploads tightly packed texel data into mip 0 of a freshly created 2D color
+// image directly from host memory via vkTransitionImageLayout +
+// vkCopyMemoryToImage, without a staging buffer or queue submit. Unlike
+// UploadImageData this path is NOT synchronized with the GPU: only use it
+// for the first upload of a fresh image that is not in use by the GPU.
+// Requires host image copy support for the device/format/layout and
+// VK_IMAGE_USAGE_HOST_TRANSFER_BIT (CreateImage adds that usage automatically
+// when eligible; the Image overload checks it). Returns
+// VK_ERROR_FEATURE_NOT_PRESENT when host copy is unavailable for this
+// image/layout; there is no staging fallback.
+auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, const Image &image,
+                             VkExtent2D extent, std::span<const std::byte> data,
+                             VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
+auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkImage image,
+                             VkExtent2D extent, std::span<const std::byte> data,
+                             VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
 
 // Full mip chain level count: floor(log2(max(width, height, depth))) + 1.
 [[nodiscard]]

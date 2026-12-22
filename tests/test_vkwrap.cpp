@@ -334,9 +334,17 @@ auto TestOffscreenGraphics() -> void {
   constexpr std::array<std::uint8_t, 16> kTexels = {
       255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
   };
-  REQUIRE_OK(vkw::UploadImageData(context, allocator, texture_image,
-                                  {.width = kTextureExtent, .height = kTextureExtent},
-                                  std::as_bytes(std::span(kTexels))));
+  // Fresh sampled image: exercise the host-copy upload explicitly, falling
+  // back to the synchronized staging upload when host copy is unavailable.
+  VkResult upload_result = vkw::UploadImageDataHostCopy(
+      context, allocator, texture_image, {.width = kTextureExtent, .height = kTextureExtent},
+      std::as_bytes(std::span(kTexels)));
+  if (upload_result == VK_ERROR_FEATURE_NOT_PRESENT) {
+    upload_result = vkw::UploadImageData(context, allocator, texture_image,
+                                         {.width = kTextureExtent, .height = kTextureExtent},
+                                         std::as_bytes(std::span(kTexels)));
+  }
+  REQUIRE_OK(upload_result);
   if (context.HostImageCopySupported()) {
     REQUIRE_TRUE(
         (texture_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
@@ -344,7 +352,7 @@ auto TestOffscreenGraphics() -> void {
   }
 
   // Storage images are excluded from the automatic HOST_TRANSFER usage, so this
-  // upload exercises the staging-buffer fallback path.
+  // upload exercises the synchronized staging path.
   const VkImageCreateInfo fallback_info{
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,

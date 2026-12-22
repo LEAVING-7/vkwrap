@@ -265,63 +265,11 @@ auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFla
 }
 
 auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
-                     std::span<const std::byte> data, VkImageLayout final_layout,
-                     bool allow_host_copy) -> VkResult {
+                     std::span<const std::byte> data, VkImageLayout final_layout) -> VkResult {
   VKW_ASSERT(image != VK_NULL_HANDLE);
   VKW_ASSERT(!data.empty());
-  const VkDevice device = context.Device();
 
-  // Fast path: host image copy (core Vulkan 1.4 / vkCopyMemoryToImage) goes
-  // straight from host memory into the image without a staging buffer or queue
-  // submit. Only valid for the first upload of a fresh image (see header).
-  const bool use_host_copy =
-      allow_host_copy && context.HostImageCopySupported() && allocator.HostImageCopyEnabled()
-      && allocator.SupportsHostImageCopyLayout(final_layout) && vkTransitionImageLayout != nullptr
-      && vkCopyMemoryToImage != nullptr;
-  if (use_host_copy) {
-    const VkHostImageLayoutTransitionInfo transition{
-        .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
-        .image = image,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = final_layout,
-        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                             .baseMipLevel = 0,
-                             .levelCount = 1,
-                             .baseArrayLayer = 0,
-                             .layerCount = 1},
-    };
-    if (const VkResult result = vkTransitionImageLayout(device, 1, &transition);
-        result != VK_SUCCESS) {
-      ReportError("vkTransitionImageLayout failed ({})", VkResultName(result));
-      return result;
-    }
-    const VkMemoryToImageCopy region{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
-        .pHostPointer = data.data(),
-        .memoryRowLength = 0,
-        .memoryImageHeight = 0,
-        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                             .mipLevel = 0,
-                             .baseArrayLayer = 0,
-                             .layerCount = 1},
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
-    };
-    const VkCopyMemoryToImageInfo copy_info{
-        .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
-        .dstImage = image,
-        .dstImageLayout = final_layout,
-        .regionCount = 1,
-        .pRegions = &region,
-    };
-    const VkResult result = vkCopyMemoryToImage(device, &copy_info);
-    if (result != VK_SUCCESS) {
-      ReportError("vkCopyMemoryToImage failed ({})", VkResultName(result));
-    }
-    return result;
-  }
-
-  // Fallback: staging buffer + copy command through ImmediateSubmit.
+  // Staging buffer + copy command through ImmediateSubmit (synchronized).
   Buffer staging = allocator.CreateBuffer(BufferDesc{
       .size = data.size(),
       .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
@@ -359,12 +307,76 @@ auto UploadImageData(const Context &context, Allocator &allocator, VkImage image
 }
 
 auto UploadImageData(const Context &context, Allocator &allocator, const Image &image,
-                     VkExtent2D extent, std::span<const std::byte> data, VkImageLayout final_layout,
-                     bool allow_host_copy) -> VkResult {
-  const bool has_host_transfer =
-      (image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) != 0;
-  return UploadImageData(context, allocator, image.Handle(), extent, data, final_layout,
-                         allow_host_copy && has_host_transfer);
+                     VkExtent2D extent, std::span<const std::byte> data, VkImageLayout final_layout)
+    -> VkResult {
+  return UploadImageData(context, allocator, image.Handle(), extent, data, final_layout);
+}
+
+auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkImage image,
+                             VkExtent2D extent, std::span<const std::byte> data,
+                             VkImageLayout final_layout) -> VkResult {
+  VKW_ASSERT(image != VK_NULL_HANDLE);
+  VKW_ASSERT(!data.empty());
+  const VkDevice device = context.Device();
+
+  const bool supported = context.HostImageCopySupported() && allocator.HostImageCopyEnabled()
+                         && allocator.SupportsHostImageCopyLayout(final_layout)
+                         && vkTransitionImageLayout != nullptr && vkCopyMemoryToImage != nullptr;
+  if (!supported) {
+    ReportError("host image copy is not available for this image/layout");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  const VkHostImageLayoutTransitionInfo transition{
+      .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+      .image = image,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = final_layout,
+      .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .baseMipLevel = 0,
+                           .levelCount = 1,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+  };
+  if (const VkResult result = vkTransitionImageLayout(device, 1, &transition);
+      result != VK_SUCCESS) {
+    ReportError("vkTransitionImageLayout failed ({})", VkResultName(result));
+    return result;
+  }
+  const VkMemoryToImageCopy region{
+      .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+      .pHostPointer = data.data(),
+      .memoryRowLength = 0,
+      .memoryImageHeight = 0,
+      .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+      .imageOffset = {0, 0, 0},
+      .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
+  };
+  const VkCopyMemoryToImageInfo copy_info{
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+      .dstImage = image,
+      .dstImageLayout = final_layout,
+      .regionCount = 1,
+      .pRegions = &region,
+  };
+  const VkResult result = vkCopyMemoryToImage(device, &copy_info);
+  if (result != VK_SUCCESS) {
+    ReportError("vkCopyMemoryToImage failed ({})", VkResultName(result));
+  }
+  return result;
+}
+
+auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, const Image &image,
+                             VkExtent2D extent, std::span<const std::byte> data,
+                             VkImageLayout final_layout) -> VkResult {
+  if ((image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) == 0) {
+    ReportError("UploadImageDataHostCopy: image lacks VK_IMAGE_USAGE_HOST_TRANSFER_BIT");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+  return UploadImageDataHostCopy(context, allocator, image.Handle(), extent, data, final_layout);
 }
 
 auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth)

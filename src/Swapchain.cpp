@@ -96,18 +96,31 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
   VkSurfaceCapabilitiesKHR capabilities{
       .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
   };
-  VKW_ASSERT(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &capabilities)
-             == VK_SUCCESS);
+  // Surface queries can fail at runtime (VK_ERROR_SURFACE_LOST_KHR when the
+  // underlying window/session goes away, or OOM); report and propagate so the
+  // caller can drop the surface and recreate it instead of aborting.
+  if (const VkResult result =
+          vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &capabilities);
+      result != VK_SUCCESS) {
+    ReportError("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed ({})", VkResultName(result));
+    return result;
+  }
 
   std::vector<VkSurfaceFormatKHR> formats;
-  VKW_ASSERT(
-      EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(formats, physical_device_, surface_)
-      == VK_SUCCESS);
+  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(
+          formats, physical_device_, surface_);
+      result != VK_SUCCESS) {
+    ReportError("vkGetPhysicalDeviceSurfaceFormatsKHR failed ({})", VkResultName(result));
+    return result;
+  }
 
   std::vector<VkPresentModeKHR> modes;
-  VKW_ASSERT(
-      EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(modes, physical_device_, surface_)
-      == VK_SUCCESS);
+  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(
+          modes, physical_device_, surface_);
+      result != VK_SUCCESS) {
+    ReportError("vkGetPhysicalDeviceSurfacePresentModesKHR failed ({})", VkResultName(result));
+    return result;
+  }
 
   VKW_ASSERT(!formats.empty() && !modes.empty());
 
@@ -138,9 +151,7 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
       .imageColorSpace = surface_format.colorSpace,
       .imageExtent = extent,
       .imageArrayLayers = 1,
-      .imageUsage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-                    | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                    | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
       .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .preTransform = capabilities.currentTransform,
       .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,

@@ -332,9 +332,9 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {
         vkw::MakeColorAttachment(swapchain.ImageView(), vkw::ClearColor(0.11F, 0.13F, 0.17F)),
     };
-    const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-        depth_views[slot].Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR,
-        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    const VkRenderingAttachmentInfo depth_attachment =
+        vkw::MakeDepthAttachment(depth_views[slot].Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                 VK_ATTACHMENT_STORE_OP_DONT_CARE);
     vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
 
     vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());

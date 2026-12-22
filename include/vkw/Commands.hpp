@@ -96,7 +96,7 @@ inline auto MakeColorAttachment(VkImageView view) -> VkRenderingAttachmentInfo {
 inline auto MakeDepthAttachment(VkImageView view, float clear_depth = 1.0F,
                                 VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
                                 VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE,
-                                VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL)
+                                VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
     -> VkRenderingAttachmentInfo {
   return VkRenderingAttachmentInfo{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -226,7 +226,10 @@ inline void CmdInitImageGeneral(VkCommandBuffer cmd, VkImage image,
 }
 
 // Swapchain images are the only ones that change layout: UNDEFINED -> GENERAL
-// after acquire, GENERAL -> PRESENT_SRC_KHR before present.
+// after acquire, GENERAL -> PRESENT_SRC_KHR before present. Swapchain images
+// are created with COLOR_ATTACHMENT usage only, so these helpers cover just
+// color-attachment rendering; copy/blit/readback on a swapchain image is not
+// supported (that usage bit is not requested at creation).
 inline void CmdTransitionSwapchainToGeneral(VkCommandBuffer cmd, VkImage image) {
   CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_GENERAL, stage::kColorAttachmentOutput, access::kNone,
@@ -235,10 +238,9 @@ inline void CmdTransitionSwapchainToGeneral(VkCommandBuffer cmd, VkImage image) 
 
 inline void CmdTransitionSwapchainToPresent(VkCommandBuffer cmd, VkImage image) {
   CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                  stage::kColorAttachmentOutput | stage::kComputeShader | stage::kTransfer,
-                  access::kColorAttachmentWrite | access::kMemoryRead | access::kMemoryWrite,
-                  stage::kColorAttachmentOutput, access::kNone, 0, 1, 0, 1);
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, stage::kColorAttachmentOutput,
+                  access::kColorAttachmentWrite, stage::kColorAttachmentOutput, access::kNone, 0, 1,
+                  0, 1);
 }
 
 // ---------------------------------------------------------------------------
