@@ -414,7 +414,7 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
   VKW_ASSERT(impl_ != nullptr);
 
   Impl::Module module;
-  const std::size_t byte_size = spirv.size() * sizeof(std::uint32_t);
+  const auto byte_size = spirv.size_bytes();
   const SpvReflectResult create_result =
       spvReflectCreateShaderModule(byte_size, spirv.data(), &module.value);
   if (create_result != SPV_REFLECT_RESULT_SUCCESS) {

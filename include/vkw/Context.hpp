@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -199,6 +200,22 @@ class Context final {
     return vertex_input_dynamic_state_;
   }
 
+  // True when the device supports and enabled VK_EXT_shader_module_identifier.
+  [[nodiscard]]
+  auto ShaderModuleIdentifierSupported() const -> bool {
+    return shader_module_identifier_;
+  }
+
+  // Algorithm UUID reported by VK_EXT_shader_module_identifier. Empty when
+  // ShaderModuleIdentifierSupported() is false. Identifiers are only portable
+  // between devices with the same algorithm UUID.
+  [[nodiscard]]
+  auto ShaderModuleIdentifierAlgorithmUUID() const -> std::span<const std::uint8_t> {
+    return shader_module_identifier_
+               ? std::span<const std::uint8_t>(shader_module_identifier_algorithm_uuid_)
+               : std::span<const std::uint8_t>{};
+  }
+
  private:
   struct SelectionRange {
     std::size_t offset = 0;
@@ -219,6 +236,9 @@ class Context final {
   bool host_image_copy_ = false;
   bool vertex_input_dynamic_state_available_ = false;
   bool vertex_input_dynamic_state_ = false;
+  bool shader_module_identifier_available_ = false;
+  bool shader_module_identifier_ = false;
+  std::array<std::uint8_t, VK_UUID_SIZE> shader_module_identifier_algorithm_uuid_{};
   VkPhysicalDeviceProperties properties_{};
   void *extra_features_ = nullptr;
   std::vector<std::string> enabled_extensions_;

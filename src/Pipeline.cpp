@@ -11,6 +11,108 @@
 #include "vkw/DebugUtils.hpp"
 
 namespace vkw {
+namespace {
+
+void BuildSpirvStageInfos(std::span<const ShaderStage> stages,
+                          std::vector<VkShaderModuleCreateInfo> &module_infos,
+                          std::vector<VkPipelineShaderStageCreateInfo> &stage_infos) {
+  module_infos.clear();
+  stage_infos.clear();
+  module_infos.reserve(stages.size());
+  stage_infos.reserve(stages.size());
+  for (const ShaderStage &stage : stages) {
+    VKW_ASSERT(stage.entry_point != nullptr);
+    VKW_ASSERT(!stage.spirv.empty());
+    module_infos.push_back(VkShaderModuleCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = stage.spirv.size_bytes(),
+        .pCode = stage.spirv.data(),
+    });
+  }
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    const ShaderStage &stage = stages[i];
+    stage_infos.push_back(VkPipelineShaderStageCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext = &module_infos[i],
+        .stage = stage.stage,
+        .module = VK_NULL_HANDLE,
+        .pName = stage.entry_point,
+        .pSpecializationInfo = stage.specialization,
+    });
+  }
+}
+
+void BuildIdentifierStageInfos(
+    std::span<const ShaderStage> stages,
+    std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT> &identifier_infos,
+    std::vector<VkPipelineShaderStageCreateInfo> &stage_infos) {
+  identifier_infos.clear();
+  stage_infos.clear();
+  identifier_infos.reserve(stages.size());
+  stage_infos.reserve(stages.size());
+  for (const ShaderStage &stage : stages) {
+    VKW_ASSERT(stage.entry_point != nullptr);
+    VKW_ASSERT(!stage.spirv.empty());
+    VKW_ASSERT(!stage.identifier.Empty());
+    VKW_ASSERT(stage.identifier.size <= stage.identifier.bytes.size());
+    identifier_infos.push_back(VkPipelineShaderStageModuleIdentifierCreateInfoEXT{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+        .identifierSize = stage.identifier.size,
+        .pIdentifier = stage.identifier.bytes.data(),
+    });
+  }
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    const ShaderStage &stage = stages[i];
+    stage_infos.push_back(VkPipelineShaderStageCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext = &identifier_infos[i],
+        .stage = stage.stage,
+        .module = VK_NULL_HANDLE,
+        .pName = stage.entry_point,
+        .pSpecializationInfo = stage.specialization,
+    });
+  }
+}
+
+}  // namespace
+
+auto ShaderModuleIdentifier::operator==(const ShaderModuleIdentifier &other) const -> bool {
+  if (size != other.size || size > bytes.size()) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < size; ++i) {
+    if (bytes[i] != other.bytes[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+auto GetShaderModuleIdentifier(const Context &context, std::span<const std::uint32_t> spirv)
+    -> ShaderModuleIdentifier {
+  VKW_ASSERT(!spirv.empty());
+  if (!context.ShaderModuleIdentifierSupported()) {
+    return {};
+  }
+  const VkDevice device = context.Device();
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(vkGetShaderModuleCreateInfoIdentifierEXT != nullptr);
+  const VkShaderModuleCreateInfo create_info{
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = spirv.size_bytes(),
+      .pCode = spirv.data(),
+  };
+  VkShaderModuleIdentifierEXT raw_identifier{
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT,
+  };
+  vkGetShaderModuleCreateInfoIdentifierEXT(device, &create_info, &raw_identifier);
+  VKW_ASSERT(raw_identifier.identifierSize > 0
+             && raw_identifier.identifierSize <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
+  ShaderModuleIdentifier identifier;
+  identifier.size = raw_identifier.identifierSize;
+  std::copy_n(raw_identifier.identifier, identifier.size, identifier.bytes.begin());
+  return identifier;
+}
 
 auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
                           std::span<const VkPushConstantRange> push_constant_ranges) -> VkResult {
@@ -80,29 +182,17 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
   // Maintenance5 (Vulkan 1.4 core): VkShaderModuleCreateInfo can be chained
   // directly into VkPipelineShaderStageCreateInfo::pNext, so no intermediate
   // VkShaderModule object needs to be created or destroyed.
-  std::vector<VkPipelineShaderStageCreateInfo> stage_infos;
+  const bool try_identifiers =
+      context.ShaderModuleIdentifierSupported()
+      && std::all_of(stages_.begin(), stages_.end(),
+                     [](const ShaderStage &stage) -> bool { return !stage.identifier.Empty(); });
   std::vector<VkShaderModuleCreateInfo> module_infos;
-  stage_infos.reserve(stages_.size());
-  module_infos.reserve(stages_.size());
-  for (const ShaderStage &stage : stages_) {
-    VKW_ASSERT(stage.entry_point != nullptr);
-    VKW_ASSERT(!stage.spirv.empty());
-    module_infos.push_back(VkShaderModuleCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = stage.spirv.size() * sizeof(std::uint32_t),
-        .pCode = stage.spirv.data(),
-    });
-    stage_infos.push_back(VkPipelineShaderStageCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = nullptr,
-        .stage = stage.stage,
-        .module = VK_NULL_HANDLE,
-        .pName = stage.entry_point,
-        .pSpecializationInfo = stage.specialization,
-    });
-  }
-  for (std::size_t i = 0; i < stage_infos.size(); ++i) {
-    stage_infos[i].pNext = &module_infos[i];
+  std::vector<VkPipelineShaderStageCreateInfo> stage_infos;
+  BuildSpirvStageInfos(stages_, module_infos, stage_infos);
+  std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT> identifier_infos;
+  std::vector<VkPipelineShaderStageCreateInfo> identifier_stage_infos;
+  if (try_identifiers) {
+    BuildIdentifierStageInfos(stages_, identifier_infos, identifier_stage_infos);
   }
 
   const VkPipelineVertexInputStateCreateInfo vertex_input{
@@ -226,7 +316,7 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
       .depthAttachmentFormat = depth_format_,
       .stencilAttachmentFormat = stencil_format_,
   };
-  const VkGraphicsPipelineCreateInfo pipeline_info{
+  VkGraphicsPipelineCreateInfo pipeline_info{
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &rendering_info,
       .flags = flags_,
@@ -245,8 +335,25 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
       .renderPass = VK_NULL_HANDLE,
       .subpass = 0,
   };
-  const VkResult result =
-      vkCreateGraphicsPipelines(device, cache, 1, &pipeline_info, nullptr, &out.pipeline_);
+  const auto create_pipeline =
+      [&](VkPipelineCreateFlags flags,
+          std::span<const VkPipelineShaderStageCreateInfo> stages) -> VkResult {
+    pipeline_info.flags = flags;
+    pipeline_info.stageCount = static_cast<std::uint32_t>(stages.size());
+    pipeline_info.pStages = stages.data();
+    out.pipeline_ = VK_NULL_HANDLE;
+    return vkCreateGraphicsPipelines(device, cache, 1, &pipeline_info, nullptr, &out.pipeline_);
+  };
+  VkResult result = VK_SUCCESS;
+  if (try_identifiers) {
+    result = create_pipeline(flags_ | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+                             identifier_stage_infos);
+    if (result == VK_PIPELINE_COMPILE_REQUIRED) {
+      result = create_pipeline(flags_, stage_infos);
+    }
+  } else {
+    result = create_pipeline(flags_, stage_infos);
+  }
   if (result != VK_SUCCESS) {
     out.pipeline_ = VK_NULL_HANDLE;
     ReportError("vkCreateGraphicsPipelines failed ({})", VkResultName(result));
@@ -272,34 +379,66 @@ auto ComputePipeline::Init(VkDevice device, VkPipelineLayout layout,
                            std::span<const std::uint32_t> spirv, const char *entry_point,
                            const VkSpecializationInfo *specialization, VkPipelineCache cache,
                            VkPipelineCreateFlags flags) -> VkResult {
+  return InitImpl(device, layout, spirv, {}, false, entry_point, specialization, cache, flags);
+}
+
+auto ComputePipeline::Init(const Context &context, VkPipelineLayout layout,
+                           std::span<const std::uint32_t> spirv, ShaderModuleIdentifier identifier,
+                           const char *entry_point, const VkSpecializationInfo *specialization,
+                           VkPipelineCache cache, VkPipelineCreateFlags flags) -> VkResult {
+  return InitImpl(context.Device(), layout, spirv, identifier,
+                  context.ShaderModuleIdentifierSupported() && !identifier.Empty(), entry_point,
+                  specialization, cache, flags);
+}
+
+auto ComputePipeline::InitImpl(VkDevice device, VkPipelineLayout layout,
+                               std::span<const std::uint32_t> spirv,
+                               ShaderModuleIdentifier identifier, bool try_identifier,
+                               const char *entry_point, const VkSpecializationInfo *specialization,
+                               VkPipelineCache cache, VkPipelineCreateFlags flags) -> VkResult {
   Reset();
   VKW_ASSERT(device != VK_NULL_HANDLE);
   VKW_ASSERT(layout != VK_NULL_HANDLE);
   VKW_ASSERT(entry_point != nullptr);
   VKW_ASSERT(!spirv.empty());
-  // Maintenance5 (Vulkan 1.4 core): inline VkShaderModuleCreateInfo through
-  // pNext instead of creating a VkShaderModule.
-  const VkShaderModuleCreateInfo module_info{
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = spirv.size() * sizeof(std::uint32_t),
-      .pCode = spirv.data(),
-  };
-  const VkPipelineShaderStageCreateInfo stage_info{
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .pNext = &module_info,
+  const ShaderStage stage{
       .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = VK_NULL_HANDLE,
-      .pName = entry_point,
-      .pSpecializationInfo = specialization,
+      .spirv = spirv,
+      .entry_point = entry_point,
+      .specialization = specialization,
+      .identifier = identifier,
   };
-  const VkComputePipelineCreateInfo pipeline_info{
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .flags = flags,
-      .stage = stage_info,
-      .layout = layout,
+  const std::array<ShaderStage, 1> stages = {stage};
+  std::vector<VkShaderModuleCreateInfo> module_infos;
+  std::vector<VkPipelineShaderStageCreateInfo> stage_infos;
+  BuildSpirvStageInfos(stages, module_infos, stage_infos);
+  std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT> identifier_infos;
+  std::vector<VkPipelineShaderStageCreateInfo> identifier_stage_infos;
+  if (try_identifier) {
+    BuildIdentifierStageInfos(stages, identifier_infos, identifier_stage_infos);
+  }
+  const auto create_pipeline =
+      [&](VkPipelineCreateFlags create_flags,
+          std::span<const VkPipelineShaderStageCreateInfo> stages_view) -> VkResult {
+    const VkComputePipelineCreateInfo pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .flags = create_flags,
+        .stage = stages_view[0],
+        .layout = layout,
+    };
+    pipeline_ = VK_NULL_HANDLE;
+    return vkCreateComputePipelines(device, cache, 1, &pipeline_info, nullptr, &pipeline_);
   };
-  const VkResult result =
-      vkCreateComputePipelines(device, cache, 1, &pipeline_info, nullptr, &pipeline_);
+  VkResult result = VK_SUCCESS;
+  if (try_identifier) {
+    result = create_pipeline(flags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+                             identifier_stage_infos);
+    if (result == VK_PIPELINE_COMPILE_REQUIRED) {
+      result = create_pipeline(flags, stage_infos);
+    }
+  } else {
+    result = create_pipeline(flags, stage_infos);
+  }
   if (result != VK_SUCCESS) {
     pipeline_ = VK_NULL_HANDLE;
     ReportError("vkCreateComputePipelines failed ({})", VkResultName(result));

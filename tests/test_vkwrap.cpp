@@ -201,6 +201,25 @@ auto TestComputeBda() -> void {
   REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), spirv));
   vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.compute_bda");
 
+  const auto compute_identifier = vkw::GetShaderModuleIdentifier(context, spirv);
+  if (context.ShaderModuleIdentifierSupported()) {
+    REQUIRE_TRUE(!compute_identifier.Empty());
+    REQUIRE_TRUE(compute_identifier.size <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
+    REQUIRE_TRUE(compute_identifier == vkw::GetShaderModuleIdentifier(context, spirv));
+    REQUIRE_TRUE(context.ShaderModuleIdentifierAlgorithmUUID().size() == VK_UUID_SIZE);
+    vkw::ComputePipeline identifier_pipeline;
+    REQUIRE_OK(identifier_pipeline.Init(context, layout.Handle(), spirv, compute_identifier));
+
+    vkw::ShaderModuleIdentifier unknown_identifier = compute_identifier;
+    unknown_identifier.bytes[0] ^= 0xFFU;
+    vkw::ComputePipeline fallback_pipeline;
+    REQUIRE_OK(fallback_pipeline.Init(context, layout.Handle(), spirv, unknown_identifier));
+  } else {
+    REQUIRE_TRUE(compute_identifier.Empty());
+    REQUIRE_TRUE(context.ShaderModuleIdentifierAlgorithmUUID().empty());
+    PrintLine("shader module identifier: unsupported");
+  }
+
   vkw::CommandPool pool;
   REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
   const VkCommandBuffer cmd = pool.Allocate();
@@ -401,6 +420,33 @@ auto TestOffscreenGraphics() -> void {
                   .Build(context, pipeline)));
   REQUIRE_TRUE(!pipeline.UsesDynamicVertexInput());
   vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.textured_pipeline");
+
+  const auto vert_identifier = vkw::GetShaderModuleIdentifier(context, vert_spirv);
+  const auto frag_identifier = vkw::GetShaderModuleIdentifier(context, frag_spirv);
+  if (context.ShaderModuleIdentifierSupported()) {
+    REQUIRE_TRUE(!vert_identifier.Empty());
+    REQUIRE_TRUE(!frag_identifier.Empty());
+    REQUIRE_TRUE(!(vert_identifier == frag_identifier));
+    const std::array<vkw::ShaderStage, 2> identifier_stages = {
+        vkw::ShaderStage{
+            .stage = VK_SHADER_STAGE_VERTEX_BIT,
+            .spirv = vert_spirv,
+            .identifier = vert_identifier,
+        },
+        vkw::ShaderStage{
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .spirv = frag_spirv,
+            .identifier = frag_identifier,
+        },
+    };
+    vkw::GraphicsPipeline identifier_pipeline;
+    REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), identifier_stages)
+                    .ColorFormats(color_formats)
+                    .Build(context, identifier_pipeline)));
+  } else {
+    REQUIRE_TRUE(vert_identifier.Empty());
+    REQUIRE_TRUE(frag_identifier.Empty());
+  }
 
   vkw::CommandPool pool;
   REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
@@ -964,7 +1010,7 @@ auto TestSpecializationConstants() -> void {
 
   const auto *enabled = find(0);
   REQUIRE_TRUE(enabled != nullptr);
-  REQUIRE_TRUE(enabled->type == vkw::SpecializationConstantType::Bool);
+  REQUIRE_TRUE(enabled->type == vkw::SpecializationConstantType::kBool);
   REQUIRE_TRUE(enabled->data_size == 4);
   REQUIRE_TRUE(enabled->stage_flags == VK_SHADER_STAGE_VERTEX_BIT);
   REQUIRE_TRUE(enabled->default_value != nullptr);
@@ -975,7 +1021,7 @@ auto TestSpecializationConstants() -> void {
 
   const auto *flags = find(5);
   REQUIRE_TRUE(flags != nullptr);
-  REQUIRE_TRUE(flags->type == vkw::SpecializationConstantType::Uint);
+  REQUIRE_TRUE(flags->type == vkw::SpecializationConstantType::kUint);
   REQUIRE_TRUE(flags->data_size == 4);
   std::uint32_t flags_value = 0;
   std::memcpy(&flags_value, flags->default_value, sizeof(flags_value));
@@ -983,7 +1029,7 @@ auto TestSpecializationConstants() -> void {
 
   const auto *scale = find(7);
   REQUIRE_TRUE(scale != nullptr);
-  REQUIRE_TRUE(scale->type == vkw::SpecializationConstantType::Int);
+  REQUIRE_TRUE(scale->type == vkw::SpecializationConstantType::kInt);
   REQUIRE_TRUE(scale->data_size == 4);
   std::int32_t scale_value = 0;
   std::memcpy(&scale_value, scale->default_value, sizeof(scale_value));
@@ -991,7 +1037,7 @@ auto TestSpecializationConstants() -> void {
 
   const auto *offset = find(9);
   REQUIRE_TRUE(offset != nullptr);
-  REQUIRE_TRUE(offset->type == vkw::SpecializationConstantType::Float);
+  REQUIRE_TRUE(offset->type == vkw::SpecializationConstantType::kFloat);
   REQUIRE_TRUE(offset->data_size == 4);
   float offset_value = 0.0F;
   std::memcpy(&offset_value, offset->default_value, sizeof(offset_value));

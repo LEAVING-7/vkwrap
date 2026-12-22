@@ -20,6 +20,8 @@ namespace {
 constexpr const char *kValidationLayerName = "VK_LAYER_KHRONOS_validation";
 constexpr const char *kVertexInputDynamicStateExtension =
     VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+constexpr const char *kShaderModuleIdentifierExtension =
+    VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME;
 
 auto HasExtension(const std::vector<VkExtensionProperties> &available, const char *name) -> bool {
   return std::any_of(available.begin(), available.end(),
@@ -141,9 +143,11 @@ struct FeatureChain {
   VkPhysicalDeviceVulkan13Features v13{};
   VkPhysicalDeviceVulkan14Features v14{};
   VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input_dynamic_state{};
+  VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT shader_module_identifier{};
 };
 
-void InitFeatureChain(FeatureChain &chain, bool enable_vertex_input, void *extra_features) {
+void InitFeatureChain(FeatureChain &chain, bool enable_vertex_input,
+                      bool enable_shader_module_identifier, void *extra_features) {
   chain = {};
   chain.base.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   chain.v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -154,14 +158,20 @@ void InitFeatureChain(FeatureChain &chain, bool enable_vertex_input, void *extra
   chain.v11.pNext = &chain.v12;
   chain.v12.pNext = &chain.v13;
   chain.v13.pNext = &chain.v14;
+  void *pnext = extra_features;
+  if (enable_shader_module_identifier) {
+    chain.shader_module_identifier.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT;
+    chain.shader_module_identifier.pNext = pnext;
+    pnext = &chain.shader_module_identifier;
+  }
   if (enable_vertex_input) {
     chain.vertex_input_dynamic_state.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
-    chain.vertex_input_dynamic_state.pNext = extra_features;
-    chain.v14.pNext = &chain.vertex_input_dynamic_state;
-  } else {
-    chain.v14.pNext = extra_features;
+    chain.vertex_input_dynamic_state.pNext = pnext;
+    pnext = &chain.vertex_input_dynamic_state;
   }
+  chain.v14.pNext = pnext;
 }
 
 // Returns the name of the first missing mandatory Vulkan 1.4 core feature, or
@@ -432,8 +442,9 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
   }
 
   const bool enable_vertex_input = vertex_input_dynamic_state_available_;
+  const bool enable_shader_module_identifier = shader_module_identifier_available_;
   FeatureChain features;
-  InitFeatureChain(features, enable_vertex_input, extra_features_);
+  InitFeatureChain(features, enable_vertex_input, enable_shader_module_identifier, extra_features_);
   vkGetPhysicalDeviceFeatures2(physical_device_, &features.base);
   if (const char *missing_feature = FindMissingRequiredFeature(features);
       missing_feature != nullptr) {
@@ -442,6 +453,9 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
   }
   if (enable_vertex_input && !HasDeviceExtension(kVertexInputDynamicStateExtension)) {
     enabled_extensions_.emplace_back(kVertexInputDynamicStateExtension);
+  }
+  if (enable_shader_module_identifier && !HasDeviceExtension(kShaderModuleIdentifierExtension)) {
+    enabled_extensions_.emplace_back(kShaderModuleIdentifierExtension);
   }
 
   std::vector<VkDeviceQueueCreateInfo> queue_infos;
@@ -485,6 +499,7 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
   SetObjectName(device_, device_, "vkwrap.device");
   host_image_copy_ = features.v14.hostImageCopy == VK_TRUE;
   vertex_input_dynamic_state_ = enable_vertex_input;
+  shader_module_identifier_ = enable_shader_module_identifier;
 
   std::vector<std::uint32_t> family_next_queue(queue_families_.size(), 0);
   queues_.clear();
@@ -702,6 +717,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
   VkPhysicalDeviceProperties chosen_properties{};
   std::vector<QueueFamilyInfo> chosen_families;
   bool chosen_vertex_input_dynamic_state = false;
+  bool chosen_shader_module_identifier = false;
   std::string last_reason = "no suitable physical device";
 
   for (const VkPhysicalDevice device : devices) {
@@ -744,8 +760,11 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
 
     const bool has_vertex_input_extension =
         HasExtension(extensions, kVertexInputDynamicStateExtension);
+    const bool has_shader_module_identifier_extension =
+        HasExtension(extensions, kShaderModuleIdentifierExtension);
     FeatureChain features;
-    InitFeatureChain(features, has_vertex_input_extension, extra_features_);
+    InitFeatureChain(features, has_vertex_input_extension, has_shader_module_identifier_extension,
+                     extra_features_);
     vkGetPhysicalDeviceFeatures2(device, &features.base);
     if (const char *missing_feature = FindMissingRequiredFeature(features);
         missing_feature != nullptr) {
@@ -763,6 +782,9 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       chosen_vertex_input_dynamic_state =
           has_vertex_input_extension
           && features.vertex_input_dynamic_state.vertexInputDynamicState == VK_TRUE;
+      chosen_shader_module_identifier =
+          has_shader_module_identifier_extension
+          && features.shader_module_identifier.shaderModuleIdentifier == VK_TRUE;
     }
   }
 
@@ -770,11 +792,26 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
     ReportError("no suitable Vulkan 1.4 device: {}", last_reason);
     return VK_ERROR_INCOMPATIBLE_DRIVER;
   }
+  std::array<std::uint8_t, VK_UUID_SIZE> chosen_identifier_algorithm_uuid{};
+  if (chosen_shader_module_identifier) {
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT identifier_properties{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceProperties2 identifier_properties2{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &identifier_properties,
+    };
+    vkGetPhysicalDeviceProperties2(chosen, &identifier_properties2);
+    std::memcpy(chosen_identifier_algorithm_uuid.data(),
+                identifier_properties.shaderModuleIdentifierAlgorithmUUID, VK_UUID_SIZE);
+  }
   physical_device_ = chosen;
   properties_ = chosen_properties;
   device_api_version_ = properties_.apiVersion;
   queue_families_ = std::move(chosen_families);
   vertex_input_dynamic_state_available_ = chosen_vertex_input_dynamic_state;
+  shader_module_identifier_available_ = chosen_shader_module_identifier;
+  shader_module_identifier_algorithm_uuid_ = chosen_identifier_algorithm_uuid;
   return VK_SUCCESS;
 }
 
@@ -805,6 +842,9 @@ void Context::Shutdown() {
   host_image_copy_ = false;
   vertex_input_dynamic_state_available_ = false;
   vertex_input_dynamic_state_ = false;
+  shader_module_identifier_available_ = false;
+  shader_module_identifier_ = false;
+  shader_module_identifier_algorithm_uuid_ = {};
   properties_ = {};
 }
 
