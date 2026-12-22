@@ -25,10 +25,12 @@ auto Allocator::Init(const Context &context) -> VkResult {
   info.device = context.Device();
   info.instance = context.Instance();
   info.vulkanApiVersion = context.ApiVersion();
-  const VmaVulkanFunctions functions{
-      .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
-      .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
-  };
+  VmaVulkanFunctions functions{};
+  if (const VkResult result = vmaImportVulkanFunctionsFromVolk(&info, &functions);
+      result != VK_SUCCESS) {
+    ReportError("vmaImportVulkanFunctionsFromVolk failed ({})", VkResultName(result));
+    return result;
+  }
   info.pVulkanFunctions = &functions;
   const VkResult result = vmaCreateAllocator(&info, &allocator_);
   if (result != VK_SUCCESS) {
