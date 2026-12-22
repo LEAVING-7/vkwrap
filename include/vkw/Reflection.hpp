@@ -34,10 +34,10 @@ struct ReflectedVertexInput {
 };
 
 enum class SpecializationConstantType : std::uint8_t {
-  Bool,
-  Int,
-  Uint,
-  Float,
+  kBool,
+  kInt,
+  kUint,
+  kFloat,
 };
 
 // One specialization constant reflected from a shader stage. `default_value`
@@ -45,7 +45,7 @@ enum class SpecializationConstantType : std::uint8_t {
 struct ReflectedSpecializationConstant {
   std::uint32_t constant_id = 0;
   std::uint32_t data_size = 0;
-  SpecializationConstantType type = SpecializationConstantType::Bool;
+  SpecializationConstantType type = SpecializationConstantType::kBool;
   VkShaderStageFlags stage_flags = 0;
   const char *name = nullptr;
   const void *default_value = nullptr;
@@ -87,24 +87,23 @@ class SpirvReflection final {
   // Generated Vulkan layout bindings for `set`, sorted by binding.
   // Runtime-sized descriptor arrays have descriptorCount == 0.
   [[nodiscard]]
-  auto DescriptorSetBindings(std::uint32_t set) const
-      -> std::span<const VkDescriptorSetLayoutBinding>;
+  auto DescriptorSetBindings(std::uint32_t set) const -> std::vector<VkDescriptorSetLayoutBinding>;
 
   // Generated push constant ranges. Each stage uses at most one range and
   // overlapping/touching per-stage ranges are merged with ORed stage flags.
   [[nodiscard]]
-  auto PushConstantRanges() const -> std::span<const VkPushConstantRange>;
+  auto PushConstantRanges() const -> std::vector<VkPushConstantRange>;
 
   // Non-built-in vertex shader inputs sorted by location.
   [[nodiscard]]
   auto VertexInputs() const -> std::span<const ReflectedVertexInput>;
 
   // Generated tightly packed single-binding (binding 0) vertex input layout.
-  // Both spans are empty when the reflected vertex stage has no inputs.
+  // Both vectors are empty when the reflected vertex stage has no inputs.
   [[nodiscard]]
-  auto VertexInputBindings() const -> std::span<const VkVertexInputBindingDescription>;
+  auto VertexInputBindings() const -> std::vector<VkVertexInputBindingDescription>;
   [[nodiscard]]
-  auto VertexInputAttributes() const -> std::span<const VkVertexInputAttributeDescription>;
+  auto VertexInputAttributes() const -> std::vector<VkVertexInputAttributeDescription>;
 
   // Checks that `attributes` cover all reflected vertex inputs with matching
   // location and format, reference an existing binding, and fit within that

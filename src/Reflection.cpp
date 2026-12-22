@@ -145,14 +145,17 @@ auto VertexFormatSize(VkFormat format) -> std::uint32_t {
   }
 }
 
-void BuildPackedVertexInput(const std::vector<ReflectedVertexInput> &inputs,
-                            std::vector<VkVertexInputBindingDescription> &bindings,
-                            std::vector<VkVertexInputAttributeDescription> &attributes) {
-  bindings.clear();
-  attributes.clear();
-  if (inputs.empty()) {
-    return;
+auto VertexInputStride(const std::vector<ReflectedVertexInput> &inputs) -> std::uint32_t {
+  std::uint32_t stride = 0;
+  for (const ReflectedVertexInput &input : inputs) {
+    stride += input.byte_size;
   }
+  return stride;
+}
+
+auto BuildVertexInputAttributes(const std::vector<ReflectedVertexInput> &inputs)
+    -> std::vector<VkVertexInputAttributeDescription> {
+  std::vector<VkVertexInputAttributeDescription> attributes;
   attributes.reserve(inputs.size());
   std::uint32_t offset = 0;
   for (const ReflectedVertexInput &input : inputs) {
@@ -164,11 +167,7 @@ void BuildPackedVertexInput(const std::vector<ReflectedVertexInput> &inputs,
     });
     offset += input.byte_size;
   }
-  bindings.push_back(VkVertexInputBindingDescription{
-      .binding = 0,
-      .stride = offset,
-      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
-  });
+  return attributes;
 }
 
 void CollectPushConstantSpan(const SpvReflectBlockVariable &block, std::uint32_t &min_offset,
@@ -183,15 +182,17 @@ void CollectPushConstantSpan(const SpvReflectBlockVariable &block, std::uint32_t
   }
 }
 
-auto BuildSetBindings(const std::vector<ReflectedBinding> &bindings)
-    -> std::vector<std::vector<VkDescriptorSetLayoutBinding>> {
-  std::uint32_t set_count = 0;
+auto BuildSetBindings(std::span<const ReflectedBinding> bindings, std::uint32_t set)
+    -> std::vector<VkDescriptorSetLayoutBinding> {
+  std::vector<VkDescriptorSetLayoutBinding> result;
   for (const ReflectedBinding &binding : bindings) {
-    set_count = std::max(set_count, binding.set + 1);
-  }
-  std::vector<std::vector<VkDescriptorSetLayoutBinding>> sets(set_count);
-  for (const ReflectedBinding &binding : bindings) {
-    sets[binding.set].push_back(VkDescriptorSetLayoutBinding{
+    if (binding.set < set) {
+      continue;
+    }
+    if (binding.set > set) {
+      break;
+    }
+    result.push_back(VkDescriptorSetLayoutBinding{
         .binding = binding.binding,
         .descriptorType = binding.descriptor_type,
         .descriptorCount = binding.descriptor_count,
@@ -199,7 +200,7 @@ auto BuildSetBindings(const std::vector<ReflectedBinding> &bindings)
         .pImmutableSamplers = nullptr,
     });
   }
-  return sets;
+  return result;
 }
 
 auto BuildPushConstantRanges(std::span<const PushConstantRequirement> requirements)
@@ -214,7 +215,7 @@ auto BuildPushConstantRanges(std::span<const PushConstantRequirement> requiremen
     const std::uint64_t raw_end = static_cast<std::uint64_t>(requirement.offset) + requirement.size;
     const auto end = static_cast<std::uint32_t>((raw_end + 15U) & ~15ULL);
     const auto found =
-        std::find_if(spans.begin(), spans.end(), [&](const PushConstantStageSpan &span) {
+        std::find_if(spans.begin(), spans.end(), [&](const PushConstantStageSpan &span) -> bool {
           return span.stage_flags == requirement.stage_flags;
         });
     if (found == spans.end()) {
@@ -229,7 +230,7 @@ auto BuildPushConstantRanges(std::span<const PushConstantRequirement> requiremen
     }
   }
   std::sort(spans.begin(), spans.end(),
-            [](const PushConstantStageSpan &a, const PushConstantStageSpan &b) {
+            [](const PushConstantStageSpan &a, const PushConstantStageSpan &b) -> bool {
               return a.offset != b.offset ? a.offset < b.offset : a.end < b.end;
             });
 
@@ -386,12 +387,8 @@ struct SpirvReflection::Impl final {
 
   std::vector<Module> modules;
   std::vector<ReflectedBinding> bindings;
-  std::vector<std::vector<VkDescriptorSetLayoutBinding>> set_bindings;
   std::vector<PushConstantRequirement> push_constant_requirements;
-  std::vector<VkPushConstantRange> push_constant_ranges;
   std::vector<ReflectedVertexInput> vertex_inputs;
-  std::vector<VkVertexInputBindingDescription> vertex_bindings;
-  std::vector<VkVertexInputAttributeDescription> vertex_attributes;
   std::vector<ReflectedSpecializationConstant> specialization_constants;
 };
 
@@ -518,7 +515,7 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
       continue;
     }
     const std::uint32_t aligned_offset = min_offset & ~3U;
-    const std::uint32_t aligned_end =
+    const auto aligned_end =
         static_cast<std::uint32_t>((static_cast<std::uint64_t>(max_end) + 3U) & ~3ULL);
     next_push_requirements.push_back(PushConstantRequirement{
         .stage_flags = requested_stage,
@@ -589,16 +586,16 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
                   raw->name != nullptr ? raw->name : "<unnamed>");
       return false;
     }
-    SpecializationConstantType type = SpecializationConstantType::Bool;
+    SpecializationConstantType type = SpecializationConstantType::kBool;
     const auto type_flags = raw->type_description->type_flags;
     if ((type_flags & SPV_REFLECT_TYPE_FLAG_BOOL) != 0) {
-      type = SpecializationConstantType::Bool;
+      type = SpecializationConstantType::kBool;
     } else if ((type_flags & SPV_REFLECT_TYPE_FLAG_FLOAT) != 0) {
-      type = SpecializationConstantType::Float;
+      type = SpecializationConstantType::kFloat;
     } else if ((type_flags & SPV_REFLECT_TYPE_FLAG_INT) != 0) {
       type = raw->type_description->traits.numeric.scalar.signedness != 0
-                 ? SpecializationConstantType::Int
-                 : SpecializationConstantType::Uint;
+                 ? SpecializationConstantType::kInt
+                 : SpecializationConstantType::kUint;
     } else {
       ReportError("SPIR-V reflection: unsupported specialization constant type for '{}'",
                   raw->name != nullptr ? raw->name : "<unnamed>");
@@ -630,20 +627,9 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
                                                     : a.constant_id < b.constant_id;
             });
 
-  std::vector<VkVertexInputBindingDescription> next_vertex_bindings;
-  std::vector<VkVertexInputAttributeDescription> next_vertex_attributes;
-  BuildPackedVertexInput(next_vertex_inputs, next_vertex_bindings, next_vertex_attributes);
-
-  auto next_set_bindings = BuildSetBindings(next_bindings);
-  auto next_push_ranges = BuildPushConstantRanges(next_push_requirements);
-
   impl_->bindings = std::move(next_bindings);
-  impl_->set_bindings = std::move(next_set_bindings);
   impl_->push_constant_requirements = std::move(next_push_requirements);
-  impl_->push_constant_ranges = std::move(next_push_ranges);
   impl_->vertex_inputs = std::move(next_vertex_inputs);
-  impl_->vertex_bindings = std::move(next_vertex_bindings);
-  impl_->vertex_attributes = std::move(next_vertex_attributes);
   impl_->specialization_constants = std::move(next_specialization_constants);
   impl_->modules.push_back(std::move(module));
   return true;
@@ -652,12 +638,8 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
 void SpirvReflection::Reset() {
   VKW_ASSERT(impl_ != nullptr);
   impl_->bindings.clear();
-  impl_->set_bindings.clear();
   impl_->push_constant_requirements.clear();
-  impl_->push_constant_ranges.clear();
   impl_->vertex_inputs.clear();
-  impl_->vertex_bindings.clear();
-  impl_->vertex_attributes.clear();
   impl_->specialization_constants.clear();
   impl_->modules.clear();
 }
@@ -669,21 +651,18 @@ auto SpirvReflection::Bindings() const -> std::span<const ReflectedBinding> {
 
 auto SpirvReflection::DescriptorSetCount() const -> std::uint32_t {
   VKW_ASSERT(impl_ != nullptr);
-  return static_cast<std::uint32_t>(impl_->set_bindings.size());
+  return impl_->bindings.empty() ? 0 : impl_->bindings.back().set + 1;
 }
 
 auto SpirvReflection::DescriptorSetBindings(std::uint32_t set) const
-    -> std::span<const VkDescriptorSetLayoutBinding> {
+    -> std::vector<VkDescriptorSetLayoutBinding> {
   VKW_ASSERT(impl_ != nullptr);
-  if (set >= impl_->set_bindings.size()) {
-    return {};
-  }
-  return impl_->set_bindings[set];
+  return BuildSetBindings(impl_->bindings, set);
 }
 
-auto SpirvReflection::PushConstantRanges() const -> std::span<const VkPushConstantRange> {
+auto SpirvReflection::PushConstantRanges() const -> std::vector<VkPushConstantRange> {
   VKW_ASSERT(impl_ != nullptr);
-  return impl_->push_constant_ranges;
+  return BuildPushConstantRanges(impl_->push_constant_requirements);
 }
 
 auto SpirvReflection::VertexInputs() const -> std::span<const ReflectedVertexInput> {
@@ -691,16 +670,23 @@ auto SpirvReflection::VertexInputs() const -> std::span<const ReflectedVertexInp
   return impl_->vertex_inputs;
 }
 
-auto SpirvReflection::VertexInputBindings() const
-    -> std::span<const VkVertexInputBindingDescription> {
+auto SpirvReflection::VertexInputBindings() const -> std::vector<VkVertexInputBindingDescription> {
   VKW_ASSERT(impl_ != nullptr);
-  return impl_->vertex_bindings;
+  std::vector<VkVertexInputBindingDescription> bindings;
+  if (!impl_->vertex_inputs.empty()) {
+    bindings.push_back(VkVertexInputBindingDescription{
+        .binding = 0,
+        .stride = VertexInputStride(impl_->vertex_inputs),
+        .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+    });
+  }
+  return bindings;
 }
 
 auto SpirvReflection::VertexInputAttributes() const
-    -> std::span<const VkVertexInputAttributeDescription> {
+    -> std::vector<VkVertexInputAttributeDescription> {
   VKW_ASSERT(impl_ != nullptr);
-  return impl_->vertex_attributes;
+  return BuildVertexInputAttributes(impl_->vertex_inputs);
 }
 
 auto SpirvReflection::ValidateVertexInput(
@@ -776,7 +762,7 @@ auto SpirvReflection::SpecializationConstants(VkShaderStageFlagBits stage) const
       [](VkShaderStageFlags value, const ReflectedSpecializationConstant &constant) {
         return value < constant.stage_flags;
       });
-  return std::span<const ReflectedSpecializationConstant>(begin, end);
+  return {begin, end};
 }
 
 auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
@@ -855,8 +841,7 @@ auto SpirvReflection::InitDescriptorSetLayout(
     VkDescriptorSetLayoutCreateFlags flags,
     std::span<const VkDescriptorBindingFlags> binding_flags) const -> VkResult {
   VKW_ASSERT(device != VK_NULL_HANDLE);
-  const auto reflected = DescriptorSetBindings(set);
-  std::vector<VkDescriptorSetLayoutBinding> bindings(reflected.begin(), reflected.end());
+  auto bindings = DescriptorSetBindings(set);
   for (const VkDescriptorSetLayoutBinding &binding : bindings) {
     if (binding.descriptorCount == 0) {
       ReportError(
@@ -897,7 +882,8 @@ auto SpirvReflection::InitPipelineLayout(VkDevice device,
     VKW_ASSERT(layout.Handle() != VK_NULL_HANDLE);
     handles.push_back(layout.Handle());
   }
-  return out.Init(device, handles, PushConstantRanges());
+  const auto push_constant_ranges = PushConstantRanges();
+  return out.Init(device, handles, push_constant_ranges);
 }
 
 auto SpirvReflection::ValidateDescriptorSetBindings(
@@ -1001,7 +987,7 @@ auto SpirvReflection::Validate(std::span<const DescriptorSetLayout> set_layouts,
                                std::span<const VkPushConstantRange> push_constant_ranges) const
     -> bool {
   VKW_ASSERT(impl_ != nullptr);
-  for (std::uint32_t set = 0; set < static_cast<std::uint32_t>(impl_->set_bindings.size()); ++set) {
+  for (std::uint32_t set = 0; set < DescriptorSetCount(); ++set) {
     if (set >= set_layouts.size()) {
       ReportError(
           "shader reflection: layout provides {} descriptor set layouts, but shader reflection "
