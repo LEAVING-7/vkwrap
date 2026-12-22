@@ -25,6 +25,7 @@ layout(set = 1, binding = 0) uniform sampler2D gAlbedo;
 layout(set = 1, binding = 1) uniform sampler2D gNormal;
 layout(set = 1, binding = 2) uniform sampler2D gDepth;
 layout(set = 1, binding = 3) uniform sampler2DShadow gShadow;
+layout(set = 1, binding = 4) uniform sampler2D gEnvironment;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -85,6 +86,14 @@ vec3 ShadeLight(vec3 normal, vec3 view, vec3 light_dir, vec3 radiance, vec3 base
     return (kd * base_color / kPi + spec) * radiance * NoL;
 }
 
+// Equirectangular orientation from the glTF extras: top row +Y, center
+// column +X, three-quarter column +Z.
+vec3 EnvSample(vec3 dir, float lod) {
+    const vec2 uv = vec2(atan(dir.z, dir.x) / 6.2831853 + 0.5,
+                         acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);
+    return textureLod(gEnvironment, uv, lod).rgb;
+}
+
 float ShadowFactor(vec3 world_pos, vec3 normal) {
     const vec4 light_space = lighting.light_view_proj * vec4(world_pos + normal * lighting.shadow_params.y, 1.0);
     const vec3 coords = light_space.xyz / light_space.w;
@@ -134,12 +143,22 @@ void main() {
     const vec3 reflection = reflect(-view, normal);
     const float NoV = max(dot(normal, view), 1e-4);
     const vec3 f_env = FresnelSchlickRoughness(NoV, f0, roughness);
-    const vec3 environment = EnvironmentColor(reflection, roughness);
     const vec3 diffuse_color = base_color * (1.0 - metallic);
-    const float hemisphere = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-    const vec3 ambient_diffuse =
-        diffuse_color * mix(vec3(0.10, 0.12, 0.15), vec3(0.32, 0.36, 0.42), hemisphere);
-    const vec3 ambient_spec = environment * f_env * (1.0 - 0.55 * roughness);
+    vec3 ambient_diffuse;
+    vec3 ambient_spec;
+    if (lighting.shadow_params.z > 0.5) {
+        const float env_max_lod = floor(log2(float(textureSize(gEnvironment, 0).y)));
+        const vec3 irradiance = EnvSample(normal, 6.0);
+        ambient_diffuse = diffuse_color * irradiance * lighting.shadow_params.w;
+        const vec3 env_spec = EnvSample(reflection, roughness * env_max_lod);
+        ambient_spec = env_spec * f_env * (1.0 - 0.55 * roughness) * lighting.shadow_params.w;
+    } else {
+        const vec3 environment = EnvironmentColor(reflection, roughness);
+        const float hemisphere = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+        ambient_diffuse =
+            diffuse_color * mix(vec3(0.10, 0.12, 0.15), vec3(0.32, 0.36, 0.42), hemisphere);
+        ambient_spec = environment * f_env * (1.0 - 0.55 * roughness);
+    }
     color += ambient_diffuse + ambient_spec;
 
     color = color / (color + vec3(1.0));

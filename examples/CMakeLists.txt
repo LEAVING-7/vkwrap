@@ -63,6 +63,10 @@ if(WIN32)
     file(TO_CMAKE_PATH
         "${CMAKE_CURRENT_SOURCE_DIR}/vintage_car/models/vintage_car_extended.gltf"
         vkw_vintage_car_model)
+    file(TO_CMAKE_PATH
+        "${CMAKE_CURRENT_SOURCE_DIR}/vintage_car/models/classroom_extended.gltf"
+        vkw_classroom_model)
     target_compile_definitions(vkw_vintage_car PRIVATE
-        VKW_VINTAGE_CAR_MODEL="${vkw_vintage_car_model}")
+        VKW_VINTAGE_CAR_MODEL="${vkw_vintage_car_model}"
+        VKW_CLASSROOM_MODEL="${vkw_classroom_model}")
 endif()

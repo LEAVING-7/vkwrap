@@ -169,6 +169,31 @@ class Scene final {
     return camera_;
   }
 
+  // Equirectangular environment map from the glTF extras
+  // (`extras.pbrt.light_sources[0].environment_map.uri`, as produced by
+  // pbrt_to_gltf), decoded to float RGBA. Empty when the scene declares none
+  // or the file cannot be loaded (the loader only reports a warning then).
+  [[nodiscard]]
+  auto EnvironmentWidth() const -> std::uint32_t {
+    return environment_width_;
+  }
+
+  [[nodiscard]]
+  auto EnvironmentHeight() const -> std::uint32_t {
+    return environment_height_;
+  }
+
+  [[nodiscard]]
+  auto EnvironmentRgba() const -> std::span<const float> {
+    return environment_rgba_;
+  }
+
+  // Optional `intensity_scale` from the same extras object (1.0 when absent).
+  [[nodiscard]]
+  auto EnvironmentIntensity() const -> float {
+    return environment_intensity_;
+  }
+
   [[nodiscard]]
   auto TriangleCount() const -> std::uint64_t {
     return indices_.size() / 3;
@@ -183,6 +208,10 @@ class Scene final {
   std::vector<SceneTexture> textures_;
   SceneBounds bounds_{};
   SceneCamera camera_{};
+  std::uint32_t environment_width_ = 0;
+  std::uint32_t environment_height_ = 0;
+  float environment_intensity_ = 1.0F;
+  std::vector<float> environment_rgba_;
 };
 
 // GPU-side scene resources: one vertex buffer, one index buffer and one
@@ -215,6 +244,23 @@ class GpuScene final {
   [[nodiscard]]
   auto TextureSampler(std::int32_t texture_index) const -> VkSampler;
 
+  // Equirectangular environment texture (always created; a 1x1 dummy when
+  // the scene has no environment map). HasEnvironment() distinguishes them.
+  [[nodiscard]]
+  auto HasEnvironment() const -> bool {
+    return has_environment_;
+  }
+
+  [[nodiscard]]
+  auto EnvironmentView() const -> VkImageView {
+    return environment_view_.Handle();
+  }
+
+  [[nodiscard]]
+  auto EnvironmentSampler() const -> VkSampler {
+    return environment_sampler_.Handle();
+  }
+
  private:
   struct TextureResource {
     Image image;
@@ -226,6 +272,10 @@ class GpuScene final {
   Buffer index_buffer_;
   TextureResource default_texture_;
   std::vector<TextureResource> textures_;
+  Image environment_image_;
+  ImageView environment_view_;
+  Sampler environment_sampler_;
+  bool has_environment_ = false;
 };
 
 }  // namespace vkw::example

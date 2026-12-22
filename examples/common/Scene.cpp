@@ -3,11 +3,15 @@
 #define CGLTF_IMPLEMENTATION
 #define STB_IMAGE_IMPLEMENTATION
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -148,6 +152,40 @@ auto CopyTextureSampler(const cgltf_texture &texture, SceneTexture &out) -> void
   out.address_v = ToVkAddressMode(texture.sampler->wrap_t);
 }
 
+auto FloatToHalfBits(float value) -> std::uint16_t {
+  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+  const std::uint32_t sign = (bits >> 16) & 0x8000U;
+  const std::uint32_t exponent = (bits >> 23) & 0xFFU;
+  const std::uint32_t mantissa = bits & 0x7FFFFFU;
+  if (exponent == 0xFFU) {
+    return static_cast<std::uint16_t>(sign | 0x7C00U | (mantissa != 0 ? 0x0200U : 0U));
+  }
+  const std::int32_t half_exponent = static_cast<std::int32_t>(exponent) - 127 + 15;
+  if (half_exponent >= 31) {
+    return static_cast<std::uint16_t>(sign | 0x7C00U);
+  }
+  if (half_exponent <= 0) {
+    if (half_exponent < -10) {
+      return static_cast<std::uint16_t>(sign);
+    }
+    const std::uint32_t with_implicit = mantissa | 0x800000U;
+    const std::uint32_t shift = static_cast<std::uint32_t>(14 - half_exponent);
+    std::uint32_t half = with_implicit >> shift;
+    const std::uint32_t remainder = with_implicit & ((1U << shift) - 1U);
+    const std::uint32_t halfway = 1U << (shift - 1U);
+    if (remainder > halfway || (remainder == halfway && (half & 1U) != 0U)) {
+      ++half;
+    }
+    return static_cast<std::uint16_t>(sign | half);
+  }
+  std::uint32_t half = sign | (static_cast<std::uint32_t>(half_exponent) << 10) | (mantissa >> 13);
+  const std::uint32_t remainder = mantissa & 0x1FFFU;
+  if (remainder > 0x1000U || (remainder == 0x1000U && (half & 1U) != 0U)) {
+    ++half;
+  }
+  return static_cast<std::uint16_t>(half);
+}
+
 }  // namespace
 
 auto SceneBounds::Radius() const -> float { return 0.5F * glm::length(Extent()); }
@@ -161,6 +199,10 @@ void Scene::Clear() {
   textures_.clear();
   bounds_ = {};
   camera_ = {};
+  environment_width_ = 0;
+  environment_height_ = 0;
+  environment_intensity_ = 1.0F;
+  environment_rgba_.clear();
 }
 
 auto Scene::Load(const std::filesystem::path &path) -> bool {
@@ -443,6 +485,81 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
     }
   }
 
+  // Optional equirectangular environment map from the root extras
+  // (`extras.pbrt.light_sources[0].environment_map`, pbrt_to_gltf layout).
+  // cgltf exposes extras only as raw JSON, so extract the uri/intensity with
+  // a minimal scan; a missing or unreadable file only warns (the renderer
+  // falls back to procedural environment lighting).
+  {
+    std::ifstream stream(path, std::ios::binary);
+    std::string content;
+    if (stream) {
+      content.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    }
+    const std::size_t env_pos = content.find("\"environment_map\"");
+    if (env_pos != std::string::npos) {
+      const auto find_string_value = [&](std::string_view key,
+                                         std::size_t from) -> std::optional<std::string> {
+        const std::string quoted_key = std::format("\"{}\"", key);
+        const std::size_t key_pos = content.find(quoted_key, from);
+        if (key_pos == std::string::npos) {
+          return std::nullopt;
+        }
+        const std::size_t colon = content.find(':', key_pos + quoted_key.size());
+        if (colon == std::string::npos) {
+          return std::nullopt;
+        }
+        const std::size_t quote = content.find('"', colon + 1);
+        if (quote == std::string::npos) {
+          return std::nullopt;
+        }
+        std::string value;
+        for (std::size_t i = quote + 1; i < content.size(); ++i) {
+          const char c = content[i];
+          if (c == '\\' && i + 1 < content.size()) {
+            value.push_back(content[++i]);
+          } else if (c == '"') {
+            return value;
+          } else {
+            value.push_back(c);
+          }
+        }
+        return std::nullopt;
+      };
+
+      if (const auto uri = find_string_value("uri", env_pos); uri.has_value()) {
+        std::string uri_string = *uri;
+        cgltf_decode_uri(uri_string.data());
+        const auto env_path = base_dir / std::filesystem::path(uri_string);
+        const std::string env_path_string = env_path.string();
+        int env_width = 0;
+        int env_height = 0;
+        int env_channels = 0;
+        float *pixels =
+            stbi_loadf(env_path_string.c_str(), &env_width, &env_height, &env_channels, 4);
+        if (pixels == nullptr) {
+          ReportWarning("Scene: failed to load environment map '{}': {}", env_path_string,
+                        stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown error");
+        } else {
+          environment_width_ = static_cast<std::uint32_t>(env_width);
+          environment_height_ = static_cast<std::uint32_t>(env_height);
+          const std::size_t env_count =
+              static_cast<std::size_t>(env_width) * static_cast<std::size_t>(env_height) * 4U;
+          environment_rgba_.assign(pixels, pixels + env_count);
+          stbi_image_free(pixels);
+          const std::string intensity_key = "\"intensity_scale\"";
+          if (const std::size_t key_pos = content.find(intensity_key, env_pos);
+              key_pos != std::string::npos) {
+            if (const std::size_t colon = content.find(':', key_pos + intensity_key.size());
+                colon != std::string::npos) {
+              environment_intensity_ = std::strtof(content.c_str() + colon + 1, nullptr);
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (vertices_.empty() || indices_.empty()) {
     ReportError("Scene: '{}' contains no renderable triangle geometry", path_string);
     return fail();
@@ -571,6 +688,121 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
     }
   }
 
+  // Environment texture: scene equirect HDR converted to half float (with
+  // mipmaps when the format supports blitting/filtering), or a 1x1 dummy
+  // when the scene has no environment map. Recorded into the same batch.
+  {
+    has_environment_ = scene.EnvironmentWidth() > 0 && scene.EnvironmentHeight() > 0
+                       && !scene.EnvironmentRgba().empty();
+    const std::uint32_t env_width = has_environment_ ? scene.EnvironmentWidth() : 1;
+    const std::uint32_t env_height = has_environment_ ? scene.EnvironmentHeight() : 1;
+    std::uint32_t env_mips = 1;
+    if (has_environment_) {
+      VkFormatProperties3 format_properties{
+          .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+      };
+      VkFormatProperties2 format_properties2{
+          .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+          .pNext = &format_properties,
+      };
+      vkGetPhysicalDeviceFormatProperties2(context.PhysicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT,
+                                           &format_properties2);
+      const VkFormatFeatureFlags2 features = format_properties.optimalTilingFeatures;
+      const VkFormatFeatureFlags2 required =
+          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT
+          | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT
+          | VK_FORMAT_FEATURE_2_BLIT_DST_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT
+          | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+      if ((features & required) == required) {
+        env_mips = MipLevelCount(env_width, env_height);
+      }
+    }
+
+    const VkImageCreateInfo env_image_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent = {.width = env_width, .height = env_height, .depth = 1},
+        .mipLevels = env_mips,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT
+                                                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    environment_image_ = allocator.CreateImage(env_image_info);
+    if (environment_image_.Handle() == VK_NULL_HANDLE) {
+      Shutdown();
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const VkImageViewCreateInfo env_view_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = environment_image_.Handle(),
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .baseMipLevel = 0,
+                             .levelCount = env_mips,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+    };
+    environment_view_ = allocator.CreateImageView(env_view_info);
+    if (environment_view_.Handle() == VK_NULL_HANDLE) {
+      Shutdown();
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const VkSamplerCreateInfo env_sampler_info{
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .mipLodBias = 0.0F,
+        .anisotropyEnable = VK_FALSE,
+        .maxAnisotropy = 1.0F,
+        .compareEnable = VK_FALSE,
+        .minLod = 0.0F,
+        .maxLod = env_mips > 0 ? static_cast<float>(env_mips - 1) : 0.0F,
+        .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+        .unnormalizedCoordinates = VK_FALSE,
+    };
+    environment_sampler_ = allocator.CreateSampler(env_sampler_info);
+    if (environment_sampler_.Handle() == VK_NULL_HANDLE) {
+      Shutdown();
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    std::vector<std::uint16_t> env_half;
+    if (has_environment_) {
+      env_half.reserve(scene.EnvironmentRgba().size());
+      for (const float channel : scene.EnvironmentRgba()) {
+        env_half.push_back(FloatToHalfBits(channel));
+      }
+    } else {
+      env_half = {0x3C00U, 0x3C00U, 0x3C00U, 0x3C00U};
+    }
+    result = uploader.UploadImageData(allocator, environment_image_,
+                                      {.width = env_width, .height = env_height},
+                                      std::as_bytes(std::span<const std::uint16_t>(env_half)));
+    if (result != VK_SUCCESS) {
+      Shutdown();
+      return result;
+    }
+    if (env_mips > 1) {
+      result = GenerateMipmaps(context, uploader, environment_image_, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_FILTER_LINEAR);
+      if (result != VK_SUCCESS) {
+        Shutdown();
+        return result;
+      }
+    }
+  }
+
   std::uint64_t upload_value = 0;
   if (const VkResult flush_result = uploader.Flush(upload_value); flush_result != VK_SUCCESS) {
     Shutdown();
@@ -591,6 +823,10 @@ void GpuScene::Shutdown() {
   index_buffer_.Reset();
   textures_.clear();
   default_texture_ = TextureResource{};
+  environment_image_.Reset();
+  environment_view_.Reset();
+  environment_sampler_.Reset();
+  has_environment_ = false;
 }
 
 auto GpuScene::TextureView(std::int32_t texture_index) const -> VkImageView {

@@ -42,6 +42,9 @@
 #ifndef VKW_VINTAGE_CAR_MODEL
 #define VKW_VINTAGE_CAR_MODEL "examples/vintage_car/models/vintage_car_extended.gltf"
 #endif
+#ifndef VKW_CLASSROOM_MODEL
+#define VKW_CLASSROOM_MODEL "examples/vintage_car/models/classroom_extended.gltf"
+#endif
 
 namespace {
 
@@ -237,7 +240,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       .light_dir = glm::vec4(light_dir, 0.0F),
       .light_color = glm::vec4(2.4F, 2.3F, 2.2F, 1.0F),
       .light_view_proj = light_view_proj,
-      .shadow_params = glm::vec4(0.002F, 0.5F, 0.0F, 0.0F),
+      // z: use the environment map (1) or procedural environment (0);
+      // w: environment intensity scale from the glTF extras.
+      .shadow_params = glm::vec4(0.002F, 0.5F, gpu_scene.HasEnvironment() ? 1.0F : 0.0F,
+                                 scene.EnvironmentIntensity()),
   };
 
   // --- Material SSBO (set 3) uploaded through the Uploader.
@@ -302,11 +308,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
       };
     };
-    const std::array<VkDescriptorSetLayoutBinding, 4> bindings = {{
+    const std::array<VkDescriptorSetLayoutBinding, 5> bindings = {{
         make_sampled(0),  // GBuffer A (albedo / roughness)
         make_sampled(1),  // GBuffer B (normal / metallic)
         make_sampled(2),  // depth buffer
         make_sampled(3),  // shadow map (comparison sampler)
+        make_sampled(4),  // environment map (equirectangular)
     }};
     if (pass_layout.Init(device, bindings) != VK_SUCCESS) {
       return false;
@@ -362,7 +369,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       return false;
     }
     const std::array<VkDescriptorPoolSize, 1> pass_sizes = {{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
     }};
     if (pass_pool.Init(device, pass_sizes, 1) != VK_SUCCESS) {
       return false;
@@ -648,7 +655,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         .imageView = shadow_view.Handle(),
         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
     };
-    const std::array<VkWriteDescriptorSet, 4> writes = {{
+    const VkDescriptorImageInfo environment_info{
+        .sampler = gpu_scene.EnvironmentSampler(),
+        .imageView = gpu_scene.EnvironmentView(),
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    const std::array<VkWriteDescriptorSet, 5> writes = {{
         VkWriteDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = pass_set.Handle(),
@@ -680,6 +692,14 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &shadow_info,
+        },
+        VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = pass_set.Handle(),
+            .dstBinding = 4,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &environment_info,
         },
     }};
     pass_set.Update(writes);
@@ -1121,13 +1141,27 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
 auto main(int argc, char **argv) -> int {
   int max_frames = 0;
-  const char *model_path = VKW_VINTAGE_CAR_MODEL;
+  const char *model_arg = nullptr;
+  bool use_classroom = false;
   vkw::example::ScreenshotConfig screenshot;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
       max_frames = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
-      model_path = argv[++i];
+      model_arg = argv[++i];
+    } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
+      const char *scene_name = argv[++i];
+      if (std::strcmp(scene_name, "classroom") == 0) {
+        use_classroom = true;
+      } else if (std::strcmp(scene_name, "vintage_car") == 0
+                 || std::strcmp(scene_name, "vintage") == 0
+                 || std::strcmp(scene_name, "car") == 0) {
+        use_classroom = false;
+      } else {
+        std::fprintf(stderr, "unknown scene '%s' (expected 'classroom' or 'vintage_car')\n",
+                     scene_name);
+        return 1;
+      }
     } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
       screenshot.frames = argv[++i];
     } else if (std::strcmp(argv[i], "--screenshot-dir") == 0 && i + 1 < argc) {
@@ -1141,6 +1175,10 @@ auto main(int argc, char **argv) -> int {
   if (!window.Init("vkwrap vintage car", 1280, 720)) {
     return 1;
   }
+
+  const char *model_path = model_arg != nullptr
+                               ? model_arg
+                               : (use_classroom ? VKW_CLASSROOM_MODEL : VKW_VINTAGE_CAR_MODEL);
 
   vkw::example::Scene scene;
   if (!scene.Load(model_path)) {
