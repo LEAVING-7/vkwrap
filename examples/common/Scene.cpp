@@ -460,14 +460,21 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 
-  vertex_buffer_ = UploadBuffer(context, allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT,
-                                std::as_bytes(scene.Vertices()));
+  Uploader uploader;
+  if (const VkResult init_result = uploader.Init(context.Device(), context.GraphicsQueue());
+      init_result != VK_SUCCESS) {
+    Shutdown();
+    return init_result;
+  }
+
+  vertex_buffer_ = uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT,
+                                         std::as_bytes(scene.Vertices()));
   if (vertex_buffer_.Handle() == VK_NULL_HANDLE) {
     Shutdown();
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
-  index_buffer_ = UploadBuffer(context, allocator, VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT,
-                               std::as_bytes(scene.Indices()));
+  index_buffer_ = uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT,
+                                        std::as_bytes(scene.Indices()));
   if (index_buffer_.Handle() == VK_NULL_HANDLE) {
     Shutdown();
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -511,8 +518,8 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
     if (view.Handle() == VK_NULL_HANDLE) {
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    const VkResult upload_result = UploadImageData(
-        context, allocator, image, {.width = width, .height = height}, std::as_bytes(rgba8));
+    const VkResult upload_result = uploader.UploadImageData(
+        allocator, image, {.width = width, .height = height}, std::as_bytes(rgba8));
     if (upload_result != VK_SUCCESS) {
       return upload_result;
     }
@@ -562,6 +569,16 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
       Shutdown();
       return result;
     }
+  }
+
+  std::uint64_t upload_value = 0;
+  if (const VkResult flush_result = uploader.Flush(upload_value); flush_result != VK_SUCCESS) {
+    Shutdown();
+    return flush_result;
+  }
+  if (const VkResult wait_result = uploader.Wait(upload_value); wait_result != VK_SUCCESS) {
+    Shutdown();
+    return wait_result;
   }
 
   SetObjectName(context.Device(), vertex_buffer_.Handle(), "scene.vertex_buffer");

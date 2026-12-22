@@ -57,10 +57,16 @@ class CommandPool final {
   VkCommandPool pool_ = VK_NULL_HANDLE;
 };
 
-// Records `record` into a transient command buffer and submits it on `queue`
-// (the graphics queue when null), blocking on a fence until the GPU finishes.
-auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandBuffer)> &record,
-                     const QueueInfo *queue = nullptr) -> VkResult;
+// Records `record` into `cmd` and submits it on `queue`, blocking on `fence`
+// until the GPU finishes. The command pool, command buffer and fence are
+// owned by the caller and reused across calls (no temporaries are created
+// here): `cmd` must be a primary buffer allocated from `pool` (which must be
+// created with VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) and must be
+// idle on entry; `fence` must not be associated with pending work. On success
+// `cmd` is reset before returning so it can be recorded again.
+auto ImmediateSubmit(VkDevice device, const QueueInfo &queue, CommandPool &pool,
+                     VkCommandBuffer cmd, VkFence fence,
+                     const std::function<void(VkCommandBuffer)> &record) -> VkResult;
 
 // ---------------------------------------------------------------------------
 // Dynamic rendering helpers (no render passes / framebuffers).

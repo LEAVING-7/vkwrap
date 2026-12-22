@@ -88,7 +88,11 @@ auto Win32Window::Init(std::string_view title, std::uint32_t width, std::uint32_
   mouse_middle_ = false;
   mouse_right_ = false;
   mouse_position_valid_ = false;
-  ShowWindow(hwnd_, SW_SHOW);
+  // Show without activating and send to the back of the z-order so running
+  // an example does not steal focus from the user's foreground work; the
+  // window becomes active normally once clicked.
+  ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+  SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   UpdateWindow(hwnd_);
   return true;
 }

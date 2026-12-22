@@ -166,11 +166,15 @@ auto TestComputeBda() -> void {
   for (std::uint32_t i = 0; i < kCount; ++i) {
     input[i] = static_cast<float>(i) * 0.5F;
   }
-  vkw::Buffer input_buffer = vkw::UploadBuffer(
-      context, allocator,
-      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+  vkw::Uploader uploader;
+  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  vkw::Buffer input_buffer = uploader.UploadBuffer(
+      allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
       std::as_bytes(std::span<const float>(input.data(), input.size())));
   REQUIRE_TRUE(input_buffer.Handle() != VK_NULL_HANDLE);
+  std::uint64_t upload_value = 0;
+  REQUIRE_OK(uploader.Flush(upload_value));
+  REQUIRE_OK(uploader.Wait(upload_value));
   vkw::Buffer output_buffer = allocator.CreateBuffer(vkw::BufferDesc{
       .size = kCount * sizeof(float),
       .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
@@ -340,9 +344,20 @@ auto TestOffscreenGraphics() -> void {
       context, allocator, texture_image, {.width = kTextureExtent, .height = kTextureExtent},
       std::as_bytes(std::span(kTexels)));
   if (upload_result == VK_ERROR_FEATURE_NOT_PRESENT) {
-    upload_result = vkw::UploadImageData(context, allocator, texture_image,
-                                         {.width = kTextureExtent, .height = kTextureExtent},
-                                         std::as_bytes(std::span(kTexels)));
+    vkw::Uploader uploader;
+    upload_result = uploader.Init(context.Device(), context.GraphicsQueue());
+    if (upload_result == VK_SUCCESS) {
+      upload_result = uploader.UploadImageData(allocator, texture_image,
+                                               {.width = kTextureExtent, .height = kTextureExtent},
+                                               std::as_bytes(std::span(kTexels)));
+    }
+    std::uint64_t staging_value = 0;
+    if (upload_result == VK_SUCCESS) {
+      upload_result = uploader.Flush(staging_value);
+    }
+    if (upload_result == VK_SUCCESS) {
+      upload_result = uploader.Wait(staging_value);
+    }
   }
   REQUIRE_OK(upload_result);
   if (context.HostImageCopySupported()) {
@@ -371,9 +386,14 @@ auto TestOffscreenGraphics() -> void {
   REQUIRE_TRUE(
       (fallback_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       == 0);
-  REQUIRE_OK(vkw::UploadImageData(context, allocator, fallback_image,
-                                  {.width = kTextureExtent, .height = kTextureExtent},
-                                  std::as_bytes(std::span(kTexels))));
+  vkw::Uploader staging_uploader;
+  REQUIRE_OK(staging_uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(staging_uploader.UploadImageData(allocator, fallback_image,
+                                              {.width = kTextureExtent, .height = kTextureExtent},
+                                              std::as_bytes(std::span(kTexels))));
+  std::uint64_t staging_value = 0;
+  REQUIRE_OK(staging_uploader.Flush(staging_value));
+  REQUIRE_OK(staging_uploader.Wait(staging_value));
 
   vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
       .size = kExtent * kExtent * 4,
@@ -593,9 +613,14 @@ auto TestVertexInputModes() -> void {
       {3.0F, -1.0F, 1.0F, 0.0F, 0.0F},
       {-1.0F, 3.0F, 1.0F, 0.0F, 0.0F},
   }};
-  vkw::Buffer vertex_buffer = vkw::UploadBuffer(
-      context, allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT, std::as_bytes(std::span(vertices)));
+  vkw::Uploader uploader;
+  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  vkw::Buffer vertex_buffer = uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT,
+                                                    std::as_bytes(std::span(vertices)));
   REQUIRE_TRUE(vertex_buffer.Handle() != VK_NULL_HANDLE);
+  std::uint64_t upload_value = 0;
+  REQUIRE_OK(uploader.Flush(upload_value));
+  REQUIRE_OK(uploader.Wait(upload_value));
 
   vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
       .size = kExtent * kExtent * 4,
@@ -950,10 +975,12 @@ auto TestGenerateMipmaps() -> void {
     pixels[i + 2] = 200;
     pixels[i + 3] = 255;
   }
-  REQUIRE_OK(vkw::UploadImageData(context, allocator, image, {.width = kWidth, .height = kHeight},
-                                  std::as_bytes(std::span(pixels)), VK_IMAGE_LAYOUT_GENERAL));
-  REQUIRE_OK(
-      vkw::GenerateMipmaps(context, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL));
+  vkw::Uploader uploader;
+  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(uploader.UploadImageData(allocator, image, {.width = kWidth, .height = kHeight},
+                                      std::as_bytes(std::span(pixels)), VK_IMAGE_LAYOUT_GENERAL));
+  REQUIRE_OK(vkw::GenerateMipmaps(context, uploader, image, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_IMAGE_LAYOUT_GENERAL));
 
   vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
       .size = 4,
@@ -963,7 +990,7 @@ auto TestGenerateMipmaps() -> void {
                | static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_MAPPED_BIT),
   });
   REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
-  REQUIRE_OK(vkw::ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+  REQUIRE_OK(uploader.Record([&](VkCommandBuffer cmd) -> void {
     vkw::CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkw::stage::kAllCommands,
                          vkw::access::kMemoryRead | vkw::access::kMemoryWrite,
@@ -982,6 +1009,10 @@ auto TestGenerateMipmaps() -> void {
     vkw::CmdCopyImageToBuffer(cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               readback.Handle(), region);
   }));
+  std::uint64_t upload_value = 0;
+  REQUIRE_OK(uploader.Flush(upload_value));
+  REQUIRE_TRUE(upload_value > 0);
+  REQUIRE_OK(uploader.Wait(upload_value));
   REQUIRE_TRUE(readback.Invalidate());
   const auto *rgba = static_cast<const std::uint8_t *>(readback.Mapped());
   REQUIRE_TRUE(rgba != nullptr);

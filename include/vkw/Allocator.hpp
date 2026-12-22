@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "vkw/Commands.hpp"
+
 #include <volk.h>
 
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
@@ -395,23 +397,6 @@ class Allocator final {
   bool host_copy_identical_memory_types_ = false;
 };
 
-// Creates a device-local buffer with `usage | TRANSFER_DST`, copies `data` into
-// it through a temporary staging buffer and a blocking immediate submit.
-auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFlags2 usage,
-                  std::span<const std::byte> data) -> Buffer;
-
-// Uploads tightly packed texel data into mip 0 of a freshly created 2D color
-// image through a staging buffer and a blocking immediate submit: UNDEFINED ->
-// TRANSFER_DST_OPTIMAL, vkCmdCopyBufferToImage, -> final_layout. This path is
-// synchronized with the GPU. The image must still be in
-// VK_IMAGE_LAYOUT_UNDEFINED and created with TRANSFER_DST usage.
-auto UploadImageData(const Context &context, Allocator &allocator, const Image &image,
-                     VkExtent2D extent, std::span<const std::byte> data,
-                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
-auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
-                     std::span<const std::byte> data,
-                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
-
 // Uploads tightly packed texel data into mip 0 of a freshly created 2D color
 // image directly from host memory via vkTransitionImageLayout +
 // vkCopyMemoryToImage, without a staging buffer or queue submit. Unlike
@@ -429,20 +414,106 @@ auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkIma
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
 
+// Batches staging uploads into a single submission. Upload calls only record
+// copy commands into the pending batch (staging buffers are retained by the
+// Uploader); Flush() submits the batch once and signals the Uploader's own
+// timeline semaphore, returning the signalled value. The uploaded data is
+// ready for use after Wait(value). One command pool and timeline semaphore
+// are created in Init() and reused across batches, instead of a fresh
+// pool/fence and a blocking wait per upload. Each batch gets its own command
+// buffer from the pool, freed once its value is waited on. All queued
+// resource uploads go through Uploader; Allocator itself owns no command
+// pool and performs no immediate submits.
+//
+// The queue is supplied by the caller in Init() and is never selected
+// internally; `device` must be the device the queue and the Allocator uploads
+// belong to. Staging buffers for a batch stay alive until that batch's value
+// has been waited on (or Shutdown()), so flush large loads in several batches
+// rather than recording everything into one batch.
+class Uploader final {
+ public:
+  Uploader() = default;
+  Uploader(const Uploader &) = delete;
+  auto operator=(const Uploader &) -> Uploader & = delete;
+  ~Uploader();
+
+  auto Init(VkDevice device, const QueueInfo &queue) -> VkResult;
+  void Shutdown();
+
+  // Records a staging-buffer copy. Returns an empty Buffer only when a buffer
+  // allocation fails; the copy itself is submitted by Flush().
+  auto UploadBuffer(Allocator &allocator, VkBufferUsageFlags2 usage,
+                    std::span<const std::byte> data) -> Buffer;
+
+  // Records a fresh-image staging upload into the pending batch: UNDEFINED
+  // -> TRANSFER_DST_OPTIMAL, vkCmdCopyBufferToImage, -> final_layout. The
+  // image must still be in VK_IMAGE_LAYOUT_UNDEFINED with TRANSFER_DST
+  // usage.
+  auto UploadImageData(Allocator &allocator, const Image &image, VkExtent2D extent,
+                       std::span<const std::byte> data,
+                       VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
+
+  // Records arbitrary commands into the pending batch (allocating and
+  // beginning its command buffer on first use), e.g. GenerateMipmaps or a
+  // readback copy that must be ordered after the uploads in the same batch.
+  template <typename F>
+  auto Record(F &&record) -> VkResult {
+    if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
+      return result;
+    }
+    record(cmd_);
+    return VK_SUCCESS;
+  }
+
+  // Submits the pending batch (if any) and sets `timeline_value` to the signalled
+  // timeline value (the last submitted value when the batch is empty).
+  auto Flush(std::uint64_t &timeline_value) -> VkResult;
+
+  // Waits until the timeline reaches `value` and releases the staging buffers
+  // of all batches up to it. `value` must not exceed the last flushed value.
+  auto Wait(std::uint64_t value) -> VkResult;
+
+  [[nodiscard]]
+  auto Timeline() const -> VkSemaphore {
+    return timeline_;
+  }
+
+ private:
+  struct PendingBatch {
+    std::uint64_t value = 0;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    std::vector<Buffer> staging_buffers;
+  };
+
+  auto BeginRecording() -> VkResult;
+
+  VkDevice device_ = VK_NULL_HANDLE;
+  QueueInfo queue_{};
+  CommandPool pool_;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  VkSemaphore timeline_ = VK_NULL_HANDLE;
+  std::uint64_t next_value_ = 1;
+  std::uint64_t last_value_ = 0;
+  bool recording_ = false;
+  PendingBatch current_;
+  std::vector<PendingBatch> pending_;
+};
+
 // Full mip chain level count: floor(log2(max(width, height, depth))) + 1.
 [[nodiscard]]
 auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth = 1)
     -> std::uint32_t;
 
-// Generates mip levels 1..N-1 of a color image by blitting each level from the
-// previous one. The image must be single-sampled and created with
+// Records mip generation (blitting each level from the previous one) into
+// the Uploader's pending batch; the work is submitted by Flush() and ready
+// after Wait(). The image must be single-sampled and created with
 // VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT.
 // `initial_layout` is the current layout of mip 0; remaining mip levels are
-// treated as UNDEFINED. On success all levels are left in `final_layout`.
+// treated as UNDEFINED. On completion all levels are left in `final_layout`.
 // For VK_FILTER_LINEAR the format must support linear filtering; unsupported
 // formats return VK_ERROR_FORMAT_NOT_SUPPORTED. Single-level images only
-// perform the layout transition (if any).
-auto GenerateMipmaps(const Context &context, const Image &image,
+// record the layout transition (if any).
+auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &image,
                      VkImageLayout initial_layout = VK_IMAGE_LAYOUT_GENERAL,
                      VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
                      VkFilter filter = VK_FILTER_LINEAR) -> VkResult;

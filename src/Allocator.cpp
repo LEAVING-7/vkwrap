@@ -233,84 +233,50 @@ auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
   return Sampler(device_, sampler);
 }
 
-auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFlags2 usage,
-                  std::span<const std::byte> data) -> Buffer {
-  VKW_ASSERT(!data.empty());
-  Buffer staging = allocator.CreateBuffer(BufferDesc{
-      .size = data.size(),
+namespace {
+
+// Staging buffer for the upload recording helpers below. The caller owns the
+// returned buffer and must keep it alive until the recorded copy completes.
+auto CreateStagingBuffer(Allocator &allocator, VkDeviceSize size) -> Buffer {
+  return allocator.CreateBuffer(BufferDesc{
+      .size = size,
       .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
       .memory_usage = VMA_MEMORY_USAGE_AUTO,
       .flags = static_cast<VmaAllocationCreateFlags>(
                    VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
                | static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_MAPPED_BIT),
   });
-  if (staging.Handle() == VK_NULL_HANDLE) {
-    return Buffer{};
-  }
-  VKW_ASSERT(staging.Write(data.data(), data.size()));
-  Buffer buffer = allocator.CreateBuffer(BufferDesc{
-      .size = data.size(),
-      .usage = usage | static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_DST_BIT),
-  });
-  if (buffer.Handle() == VK_NULL_HANDLE) {
-    return Buffer{};
-  }
-  const VkResult result = ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
-    CmdCopyBuffer(cmd, staging.Handle(), buffer.Handle(), data.size());
-  });
-  if (result != VK_SUCCESS) {
-    return Buffer{};
-  }
-  return buffer;
 }
 
-auto UploadImageData(const Context &context, Allocator &allocator, VkImage image, VkExtent2D extent,
-                     std::span<const std::byte> data, VkImageLayout final_layout) -> VkResult {
-  VKW_ASSERT(image != VK_NULL_HANDLE);
-  VKW_ASSERT(!data.empty());
-
-  // Staging buffer + copy command through ImmediateSubmit (synchronized).
-  Buffer staging = allocator.CreateBuffer(BufferDesc{
-      .size = data.size(),
-      .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
-      .memory_usage = VMA_MEMORY_USAGE_AUTO,
-      .flags = static_cast<VmaAllocationCreateFlags>(
-                   VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
-               | static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_MAPPED_BIT),
-  });
-  if (staging.Handle() == VK_NULL_HANDLE) {
-    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-  }
-  VKW_ASSERT(staging.Write(data.data(), data.size()));
-  return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
-    CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
-                    stage::kTransfer, access::kTransferWrite, 0, 1, 0, 1);
-    const VkBufferImageCopy region{
-        .bufferOffset = 0,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                             .mipLevel = 0,
-                             .baseArrayLayer = 0,
-                             .layerCount = 1},
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
-    };
-    CmdCopyBufferToImage(cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         region);
-    CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    final_layout, stage::kTransfer, access::kTransferWrite,
-                    stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
-                    access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, 1);
-  });
+void RecordBufferUpload(VkCommandBuffer cmd, const Buffer &staging, const Buffer &dst,
+                        VkDeviceSize size) {
+  CmdCopyBuffer(cmd, staging.Handle(), dst.Handle(), size);
 }
 
-auto UploadImageData(const Context &context, Allocator &allocator, const Image &image,
-                     VkExtent2D extent, std::span<const std::byte> data, VkImageLayout final_layout)
-    -> VkResult {
-  return UploadImageData(context, allocator, image.Handle(), extent, data, final_layout);
+void RecordImageUpload(VkCommandBuffer cmd, VkImage image, const Buffer &staging, VkExtent2D extent,
+                       VkImageLayout final_layout) {
+  CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
+                  stage::kTransfer, access::kTransferWrite, 0, 1, 0, 1);
+  const VkBufferImageCopy region{
+      .bufferOffset = 0,
+      .bufferRowLength = 0,
+      .bufferImageHeight = 0,
+      .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+      .imageOffset = {0, 0, 0},
+      .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
+  };
+  CmdCopyBufferToImage(cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+  CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  final_layout, stage::kTransfer, access::kTransferWrite,
+                  stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
+                  access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, 1);
 }
+
+}  // namespace
 
 auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkImage image,
                              VkExtent2D extent, std::span<const std::byte> data,
@@ -379,14 +345,210 @@ auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, const
   return UploadImageDataHostCopy(context, allocator, image.Handle(), extent, data, final_layout);
 }
 
+Uploader::~Uploader() { Shutdown(); }
+
+auto Uploader::Init(VkDevice device, const QueueInfo &queue) -> VkResult {
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  if (queue.queue == VK_NULL_HANDLE) {
+    ReportError("Uploader: no queue supplied");
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  Shutdown();
+  device_ = device;
+  queue_ = queue;
+  if (const VkResult result =
+          pool_.Init(device, queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+      result != VK_SUCCESS) {
+    return result;
+  }
+  const VkSemaphoreTypeCreateInfo type_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+      .initialValue = 0,
+  };
+  const VkSemaphoreCreateInfo create_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &type_info,
+  };
+  VKW_ASSERT(vkCreateSemaphore(device, &create_info, nullptr, &timeline_) == VK_SUCCESS);
+  next_value_ = 1;
+  last_value_ = 0;
+  recording_ = false;
+  return VK_SUCCESS;
+}
+
+void Uploader::Shutdown() {
+  if (timeline_ != VK_NULL_HANDLE && last_value_ > 0) {
+    static_cast<void>(Wait(last_value_));
+  }
+  current_.staging_buffers.clear();
+  if (cmd_ != VK_NULL_HANDLE) {
+    vkFreeCommandBuffers(device_, pool_.Handle(), 1, &cmd_);
+    cmd_ = VK_NULL_HANDLE;
+  }
+  for (PendingBatch &batch : pending_) {
+    if (batch.cmd != VK_NULL_HANDLE) {
+      vkFreeCommandBuffers(device_, pool_.Handle(), 1, &batch.cmd);
+      batch.cmd = VK_NULL_HANDLE;
+    }
+  }
+  pending_.clear();
+  pool_.Shutdown();
+  if (device_ != VK_NULL_HANDLE && timeline_ != VK_NULL_HANDLE) {
+    vkDestroySemaphore(device_, timeline_, nullptr);
+  }
+  device_ = VK_NULL_HANDLE;
+  queue_ = {};
+  cmd_ = VK_NULL_HANDLE;
+  timeline_ = VK_NULL_HANDLE;
+  next_value_ = 1;
+  last_value_ = 0;
+  recording_ = false;
+}
+
+auto Uploader::BeginRecording() -> VkResult {
+  if (recording_) {
+    return VK_SUCCESS;
+  }
+  // One command buffer per batch: a submitted buffer stays pending until its
+  // batch is waited on, so it cannot be reset and reused right after Flush.
+  cmd_ = pool_.Allocate();
+  if (cmd_ == VK_NULL_HANDLE) {
+    ReportError("Uploader: failed to allocate command buffer");
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  }
+  const VkCommandBufferBeginInfo begin_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  VKW_ASSERT(vkBeginCommandBuffer(cmd_, &begin_info) == VK_SUCCESS);
+  recording_ = true;
+  return VK_SUCCESS;
+}
+
+auto Uploader::UploadBuffer(Allocator &allocator, VkBufferUsageFlags2 usage,
+                            std::span<const std::byte> data) -> Buffer {
+  VKW_ASSERT(!data.empty());
+  Buffer staging = CreateStagingBuffer(allocator, data.size());
+  if (staging.Handle() == VK_NULL_HANDLE) {
+    return Buffer{};
+  }
+  VKW_ASSERT(staging.Write(data.data(), data.size()));
+  Buffer buffer = allocator.CreateBuffer(BufferDesc{
+      .size = data.size(),
+      .usage = usage | static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_DST_BIT),
+  });
+  if (buffer.Handle() == VK_NULL_HANDLE) {
+    return Buffer{};
+  }
+  if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
+    return Buffer{};
+  }
+  RecordBufferUpload(cmd_, staging, buffer, data.size());
+  current_.staging_buffers.push_back(std::move(staging));
+  return buffer;
+}
+
+auto Uploader::UploadImageData(Allocator &allocator, const Image &image, VkExtent2D extent,
+                               std::span<const std::byte> data, VkImageLayout final_layout)
+    -> VkResult {
+  VKW_ASSERT(image.Handle() != VK_NULL_HANDLE);
+  VKW_ASSERT(!data.empty());
+  Buffer staging = CreateStagingBuffer(allocator, data.size());
+  if (staging.Handle() == VK_NULL_HANDLE) {
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  }
+  VKW_ASSERT(staging.Write(data.data(), data.size()));
+  if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
+    return result;
+  }
+  RecordImageUpload(cmd_, image.Handle(), staging, extent, final_layout);
+  current_.staging_buffers.push_back(std::move(staging));
+  return VK_SUCCESS;
+}
+
+auto Uploader::Flush(std::uint64_t &timeline_value) -> VkResult {
+  VKW_ASSERT(timeline_ != VK_NULL_HANDLE);
+  timeline_value = last_value_;
+  if (!recording_) {
+    return VK_SUCCESS;
+  }
+  VKW_ASSERT(vkEndCommandBuffer(cmd_) == VK_SUCCESS);
+  recording_ = false;
+  const std::uint64_t value = next_value_++;
+  const VkSemaphoreSubmitInfo signal_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = timeline_,
+      .value = value,
+      .stageMask = stage::kAllCommands,
+      .deviceIndex = 0,
+  };
+  const VkCommandBufferSubmitInfo cmd_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cmd_,
+  };
+  const VkSubmitInfo2 submit_info{
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &cmd_info,
+      .signalSemaphoreInfoCount = 1,
+      .pSignalSemaphoreInfos = &signal_info,
+  };
+  const VkResult result = vkQueueSubmit2(queue_.queue, 1, &submit_info, VK_NULL_HANDLE);
+  if (result != VK_SUCCESS) {
+    ReportError("Uploader::Flush vkQueueSubmit2 failed ({})", VkResultName(result));
+    current_.staging_buffers.clear();
+    vkFreeCommandBuffers(device_, pool_.Handle(), 1, &cmd_);
+    cmd_ = VK_NULL_HANDLE;
+    return result;
+  }
+  timeline_value = value;
+  last_value_ = value;
+  current_.value = value;
+  current_.cmd = cmd_;
+  cmd_ = VK_NULL_HANDLE;
+  pending_.push_back(std::move(current_));
+  current_ = PendingBatch{};
+  return VK_SUCCESS;
+}
+
+auto Uploader::Wait(std::uint64_t value) -> VkResult {
+  if (value == 0) {
+    return VK_SUCCESS;
+  }
+  VKW_ASSERT(timeline_ != VK_NULL_HANDLE);
+  VKW_ASSERT(value <= last_value_);
+  const VkSemaphoreWaitInfo wait_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+      .flags = 0,
+      .semaphoreCount = 1,
+      .pSemaphores = &timeline_,
+      .pValues = &value,
+  };
+  const VkResult result =
+      vkWaitSemaphores(device_, &wait_info, std::numeric_limits<std::uint64_t>::max());
+  if (result != VK_SUCCESS) {
+    ReportError("Uploader::Wait vkWaitSemaphores failed ({})", VkResultName(result));
+    return result;
+  }
+  while (!pending_.empty() && pending_.front().value <= value) {
+    if (pending_.front().cmd != VK_NULL_HANDLE) {
+      vkFreeCommandBuffers(device_, pool_.Handle(), 1, &pending_.front().cmd);
+    }
+    pending_.erase(pending_.begin());
+  }
+  return VK_SUCCESS;
+}
+
 auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth)
     -> std::uint32_t {
   VKW_ASSERT(width > 0 && height > 0 && depth > 0);
   return static_cast<std::uint32_t>(std::bit_width(std::max({width, height, depth})));
 }
 
-auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout initial_layout,
-                     VkImageLayout final_layout, VkFilter filter) -> VkResult {
+auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &image,
+                     VkImageLayout initial_layout, VkImageLayout final_layout, VkFilter filter)
+    -> VkResult {
   VKW_ASSERT(context.Device() != VK_NULL_HANDLE);
   VKW_ASSERT(image.Handle() != VK_NULL_HANDLE);
   VKW_ASSERT(image.MipLevels() > 0);
@@ -399,7 +561,7 @@ auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout i
     if (initial_layout == final_layout) {
       return VK_SUCCESS;
     }
-    return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+    return uploader.Record([&](VkCommandBuffer cmd) -> void {
       CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout, final_layout,
                       stage::kAllCommands, access::kMemoryRead | access::kMemoryWrite,
                       stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
@@ -429,7 +591,7 @@ auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout i
     return VK_ERROR_FORMAT_NOT_SUPPORTED;
   }
 
-  return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+  return uploader.Record([&](VkCommandBuffer cmd) -> void {
     CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage::kAllCommands,
                     access::kMemoryRead | access::kMemoryWrite, stage::kTransfer,

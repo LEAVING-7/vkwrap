@@ -57,20 +57,22 @@ auto CommandPool::Reset(VkCommandPoolResetFlags flags) -> VkResult {
   return VK_SUCCESS;
 }
 
-auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandBuffer)> &record,
-                     const QueueInfo *queue) -> VkResult {
-  VKW_ASSERT(context.Device() != VK_NULL_HANDLE);
-  const QueueInfo selected_queue = queue != nullptr ? *queue : context.GraphicsQueue();
-  if (selected_queue.queue == VK_NULL_HANDLE) {
-    ReportError("ImmediateSubmit: no queue available");
+auto ImmediateSubmit(VkDevice device, const QueueInfo &queue, CommandPool &pool,
+                     VkCommandBuffer cmd, VkFence fence,
+                     const std::function<void(VkCommandBuffer)> &record) -> VkResult {
+  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(pool.Handle() != VK_NULL_HANDLE);
+  VKW_ASSERT(cmd != VK_NULL_HANDLE);
+  VKW_ASSERT(fence != VK_NULL_HANDLE);
+  if (queue.queue == VK_NULL_HANDLE) {
+    ReportError("ImmediateSubmit: no queue supplied");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  const VkDevice device = context.Device();
 
-  CommandPool pool;
-  (void)pool.Init(device, selected_queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
-  const VkCommandBuffer cmd = pool.Allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-  VKW_ASSERT(cmd != VK_NULL_HANDLE);
+  if (const VkResult result = vkResetFences(device, 1, &fence); result != VK_SUCCESS) {
+    ReportError("ImmediateSubmit vkResetFences failed ({})", VkResultName(result));
+    return result;
+  }
 
   const VkCommandBufferBeginInfo begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -79,10 +81,6 @@ auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandB
   VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
   record(cmd);
   VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-
-  const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VkFence fence = VK_NULL_HANDLE;
-  VKW_ASSERT(vkCreateFence(device, &fence_info, nullptr, &fence) == VK_SUCCESS);
 
   const VkCommandBufferSubmitInfo cmd_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -93,15 +91,17 @@ auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandB
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd_info,
   };
-  VkResult result = vkQueueSubmit2(selected_queue.queue, 1, &submit_info, fence);
+  VkResult result = vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
   if (result == VK_SUCCESS) {
     result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
   }
   if (result != VK_SUCCESS) {
     ReportError("ImmediateSubmit failed ({})", VkResultName(result));
+    static_cast<void>(vkResetCommandBuffer(cmd, 0));
+    return result;
   }
-  vkDestroyFence(device, fence, nullptr);
-  return result;
+  VKW_ASSERT(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+  return VK_SUCCESS;
 }
 
 }  // namespace vkw
