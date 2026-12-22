@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(set = 0, binding = 0) uniform CameraData {
     mat4 view_proj;
@@ -10,8 +11,8 @@ layout(set = 0, binding = 1) uniform FrameData {
     uint frame_index;
     float time;
     vec2 viewport_size;
-    float pad0;
-    float pad1;
+    uint light_count;
+    uint pad1;
 } frame_data;
 
 layout(set = 0, binding = 2) uniform LightingData {
@@ -21,14 +22,65 @@ layout(set = 0, binding = 2) uniform LightingData {
     vec4 shadow_params; // x: depth bias, y: normal offset (world units)
 } lighting;
 
-layout(set = 1, binding = 0) uniform sampler2D gAlbedo;
-layout(set = 1, binding = 1) uniform sampler2D gNormal;
-layout(set = 1, binding = 2) uniform sampler2D gDepth;
-layout(set = 1, binding = 3) uniform sampler2DShadow gShadow;
-layout(set = 1, binding = 4) uniform sampler2D gEnvironment;
+struct TileInfo {
+    uint offset;
+    uint count;
+};
 
-layout(location = 0) in vec2 v_uv;
+struct PointLightData {
+    vec4 position;  // xyz: world position, w: range (cutoff distance)
+    vec4 color;     // rgb: radiance, w: 0 = point, 1 = spot
+    vec4 direction; // xyz: spot direction (point lights: unused)
+    vec4 params;    // x: spot inner cosine, y: spot outer cosine
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer TileInfoBuffer {
+    TileInfo tiles[];
+} tile_info;
+
+layout(set = 0, binding = 4, std430) readonly buffer TileLightBuffer {
+    uint light_indices[];
+} tile_lights;
+
+layout(set = 0, binding = 5, std430) readonly buffer PointLightBuffer {
+    PointLightData point_lights[];
+} point_light_ssbo;
+
+layout(set = 1, binding = 0) uniform sampler2DShadow gShadow;
+layout(set = 1, binding = 1) uniform sampler2D gEnvironment;
+
+struct MaterialData {
+    vec4 base_color;
+    vec4 params0; // metallic, roughness, clearcoat, clearcoat_roughness
+    vec4 params1; // transmission, ior, specular, unused
+    vec4 emissive;
+    uvec2 texture_indices; // bindless indices into set 2 (0 = dummy white)
+    uvec2 reserved;
+};
+
+layout(set = 2, binding = 0) uniform texture2D bindlessTextures[];
+layout(set = 2, binding = 1) uniform sampler bindlessSamplers[];
+layout(set = 3, binding = 0, std430) readonly buffer MaterialBuffer {
+    MaterialData materials[];
+} material_ssbo;
+
+layout(push_constant) uniform PushData {
+    mat4 model;
+    uint material_index;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(location = 0) in vec3 v_world_pos;
+layout(location = 1) in vec3 v_normal;
+layout(location = 2) in vec2 v_uv;
+
 layout(location = 0) out vec4 out_color;
+
+// Must match light_cull.comp and the tile buffer allocation in main.cpp.
+const uint kTileSize = 16u;
+const uint kMaxLightsPerTile = 64u;
 
 const float kPi = 3.14159265;
 
@@ -57,17 +109,6 @@ vec3 FresnelSchlickRoughness(float cos_theta, vec3 f0, float roughness) {
     return f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-vec3 EnvironmentColor(vec3 dir, float roughness) {
-    const float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    const vec3 sky = mix(vec3(0.58, 0.63, 0.72), vec3(0.22, 0.27, 0.34), roughness);
-    const vec3 ground = vec3(0.09, 0.085, 0.08);
-    vec3 color = mix(ground, sky, smoothstep(0.32, 0.72, t));
-    const vec3 softbox_dir = normalize(vec3(0.4, 0.85, 0.35));
-    const float softbox = pow(max(dot(dir, softbox_dir), 0.0), mix(48.0, 4.0, roughness));
-    color += vec3(1.0, 0.98, 0.95) * softbox * mix(2.5, 0.35, roughness);
-    return color;
-}
-
 vec3 ShadeLight(vec3 normal, vec3 view, vec3 light_dir, vec3 radiance, vec3 base_color,
                 float metallic, float roughness, vec3 f0) {
     const float NoL = max(dot(normal, light_dir), 0.0);
@@ -94,6 +135,17 @@ vec3 EnvSample(vec3 dir, float lod) {
     return textureLod(gEnvironment, uv, lod).rgb;
 }
 
+vec3 EnvironmentColor(vec3 dir, float roughness) {
+    const float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    const vec3 sky = mix(vec3(0.58, 0.63, 0.72), vec3(0.22, 0.27, 0.34), roughness);
+    const vec3 ground = vec3(0.09, 0.085, 0.08);
+    vec3 color = mix(ground, sky, smoothstep(0.32, 0.72, t));
+    const vec3 softbox_dir = normalize(vec3(0.4, 0.85, 0.35));
+    const float softbox = pow(max(dot(dir, softbox_dir), 0.0), mix(48.0, 4.0, roughness));
+    color += vec3(1.0, 0.98, 0.95) * softbox * mix(2.5, 0.35, roughness);
+    return color;
+}
+
 float ShadowFactor(vec3 world_pos, vec3 normal) {
     const vec4 light_space = lighting.light_view_proj * vec4(world_pos + normal * lighting.shadow_params.y, 1.0);
     const vec3 coords = light_space.xyz / light_space.w;
@@ -114,25 +166,20 @@ float ShadowFactor(vec3 world_pos, vec3 normal) {
     return shadow / 9.0;
 }
 
+vec4 SampleBindless(uint index, vec2 uv) {
+    return texture(nonuniformEXT(sampler2D(bindlessTextures[index], bindlessSamplers[index])), uv);
+}
+
 void main() {
-    const float depth = texture(gDepth, v_uv).r;
-    if (depth >= 1.0) {
-        const vec3 sky = mix(vec3(0.58, 0.63, 0.72), vec3(0.32, 0.36, 0.42), smoothstep(0.0, 1.0, v_uv.y));
-        out_color = vec4(sky, 1.0);
-        return;
-    }
+    const MaterialData material = material_ssbo.materials[pc.material_index];
+    const vec4 base_sample = SampleBindless(material.texture_indices.x, v_uv);
+    const vec3 base_color = base_sample.rgb * material.base_color.rgb;
+    const vec4 mr_sample = SampleBindless(material.texture_indices.y, v_uv);
+    const float metallic = clamp(material.params0.x * mr_sample.b, 0.0, 1.0);
+    const float roughness = clamp(material.params0.y * mr_sample.g, 0.04, 1.0);
 
-    const vec4 albedo_roughness = texture(gAlbedo, v_uv);
-    const vec4 normal_metallic = texture(gNormal, v_uv);
-    const vec3 base_color = albedo_roughness.rgb;
-    const float roughness = albedo_roughness.a;
-    const float metallic = normal_metallic.a;
-    const vec3 normal = normalize(normal_metallic.rgb * 2.0 - 1.0);
-
-    const vec4 ndc = vec4(v_uv.x * 2.0 - 1.0, v_uv.y * 2.0 - 1.0, depth, 1.0);
-    const vec4 world_clip = camera.inv_view_proj * ndc;
-    const vec3 world_pos = world_clip.xyz / world_clip.w;
-
+    const vec3 world_pos = v_world_pos;
+    const vec3 normal = normalize(v_normal);
     const vec3 view = normalize(camera.camera_pos.xyz - world_pos);
     const vec3 f0 = mix(vec3(0.08), base_color, metallic);
 
@@ -148,6 +195,32 @@ void main() {
                         roughness, f0);
     color += ShadeLight(normal, view, rim_dir, vec3(0.45, 0.50, 0.58), base_color, metallic,
                         roughness, f0);
+
+    // Forward+ tile lights: only the punctual lights culled into this
+    // fragment's 16x16 tile by light_cull.comp are evaluated.
+    {
+        const ivec2 tile_coord = ivec2(gl_FragCoord.xy) / int(kTileSize);
+        const uint tiles_x = (uint(frame_data.viewport_size.x) + kTileSize - 1u) / kTileSize;
+        const uint tile_index = uint(tile_coord.y) * tiles_x + uint(tile_coord.x);
+        const TileInfo tile = tile_info.tiles[tile_index];
+        for (uint i = 0u; i < tile.count; ++i) {
+            const PointLightData point_light =
+                point_light_ssbo.point_lights[tile_lights.light_indices[tile.offset + i]];
+            const vec3 to_light = point_light.position.xyz - world_pos;
+            const float distance = length(to_light);
+            const vec3 light_dir = to_light / max(distance, 1e-4);
+            float window = clamp(1.0 - distance / max(point_light.position.w, 1e-4), 0.0, 1.0);
+            window *= window;
+            vec3 radiance = point_light.color.rgb * window;
+            if (point_light.color.w > 0.5) {
+                const float cos_theta =
+                    dot(-light_dir, normalize(point_light.direction.xyz));
+                radiance *= smoothstep(point_light.params.y, point_light.params.x, cos_theta);
+            }
+            color += ShadeLight(normal, view, light_dir, radiance, base_color, metallic,
+                                roughness, f0);
+        }
+    }
 
     const vec3 reflection = reflect(-view, normal);
     const float NoV = max(dot(normal, view), 1e-4);

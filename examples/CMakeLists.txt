@@ -55,12 +55,11 @@ if(WIN32)
     target_link_libraries(vkw_gltf_renderer PRIVATE vkw::vkwrap vkw::examples_common)
     vkwrap_apply_options(vkw_gltf_renderer)
     vkwrap_embed_spirv(vkw_gltf_renderer "${CMAKE_CURRENT_BINARY_DIR}/generated"
-        gltf_renderer/shaders/gbuffer.vert
-        gltf_renderer/shaders/gbuffer.frag
+        gltf_renderer/shaders/forward.vert
+        gltf_renderer/shaders/forward.frag
+        gltf_renderer/shaders/light_cull.comp
         gltf_renderer/shaders/shadow.vert
-        gltf_renderer/shaders/shadow.frag
-        gltf_renderer/shaders/lighting.vert
-        gltf_renderer/shaders/lighting.frag)
+        gltf_renderer/shaders/shadow.frag)
 
     # glTF research scenes are not vendored in this repository. At configure
     # time, download only the selected scenes' extended gltf + bin +

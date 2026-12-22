@@ -17,10 +17,9 @@
 #include "common/Screenshot.hpp"
 #include "common/Win32Surface.hpp"
 #include "common/Win32Window.hpp"
-#include "gbuffer_frag_spv.h"
-#include "gbuffer_vert_spv.h"
-#include "lighting_frag_spv.h"
-#include "lighting_vert_spv.h"
+#include "forward_frag_spv.h"
+#include "forward_vert_spv.h"
+#include "light_cull_comp_spv.h"
 #include "shadow_frag_spv.h"
 #include "shadow_vert_spv.h"
 #include "vkw/Allocator.hpp"
@@ -51,9 +50,13 @@ namespace stage = ::vkw::stage;
 namespace access = ::vkw::access;
 
 constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
-constexpr VkFormat kGBufferFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr std::uint32_t kShadowMapSize = 2048;
 constexpr std::uint32_t kBindlessCapacity = 1024;
+// Forward+ tile geometry: screen tiles of kTileSize x kTileSize pixels, each
+// owning a fixed-size slab of kMaxLightsPerTile light indices. Must match
+// forward.frag and light_cull.comp.
+constexpr std::uint32_t kTileSize = 16;
+constexpr std::uint32_t kMaxLightsPerTile = 64;
 
 // Descriptor set 0 bindings.
 struct CameraData {
@@ -66,8 +69,8 @@ struct FrameData {
   std::uint32_t frame_index = 0;
   float time = 0.0F;
   glm::vec2 viewport_size{0.0F};
-  float pad0 = 0.0F;
-  float pad1 = 0.0F;
+  std::uint32_t light_count = 0;
+  std::uint32_t pad1 = 0;
 };
 
 struct LightingData {
@@ -82,6 +85,28 @@ static_assert(sizeof(FrameData) == 24);
 static_assert(sizeof(LightingData) == 112);
 static_assert(offsetof(LightingData, light_view_proj) == 32);
 
+// Punctual light culled per screen tile by the Forward+ compute pass.
+// Directional lights and ambient/environment terms stay global and are not
+// stored here.
+struct PointLightData {
+  glm::vec4 position{};   // xyz: world position, w: range (cutoff distance)
+  glm::vec4 color{};      // rgb: radiance, w: 0 = point, 1 = spot
+  glm::vec4 direction{};  // xyz: spot direction (point lights: unused)
+  glm::vec4 params{};     // x: spot inner cosine, y: spot outer cosine
+};
+
+static_assert(sizeof(PointLightData) == 64);
+static_assert(offsetof(PointLightData, direction) == 32);
+
+// Per-tile record in the tile info SSBO written by light_cull.comp:
+// `offset` is tile_index * kMaxLightsPerTile, `count` the valid entries.
+struct TileInfo {
+  std::uint32_t offset = 0;
+  std::uint32_t count = 0;
+};
+
+static_assert(sizeof(TileInfo) == 8);
+
 // Descriptor set 3: one entry per SceneMaterial.
 struct MaterialData {
   glm::vec4 base_color{1.0F};
@@ -95,7 +120,7 @@ struct MaterialData {
 static_assert(sizeof(MaterialData) == 80);
 static_assert(offsetof(MaterialData, texture_indices) == 64);
 
-struct GBufferPush {
+struct ForwardPush {
   glm::mat4 model{1.0F};
   std::uint32_t material_index = 0;
   std::uint32_t pad0 = 0;
@@ -103,7 +128,7 @@ struct GBufferPush {
   std::uint32_t pad2 = 0;
 };
 
-static_assert(sizeof(GBufferPush) == 80);
+static_assert(sizeof(ForwardPush) == 80);
 
 struct ShadowPush {
   glm::mat4 model{1.0F};
@@ -216,6 +241,15 @@ auto MakeUBOBuffer(vkw::Allocator &allocator, VkDeviceSize size) -> vkw::Buffer 
   });
 }
 
+// Device-local SSBO for GPU-written data (Forward+ tile tables); never
+// touched from the CPU after creation.
+auto MakeSSBOBuffer(vkw::Allocator &allocator, VkDeviceSize size) -> vkw::Buffer {
+  return allocator.CreateBuffer(vkw::BufferDesc{
+      .size = size,
+      .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
+  });
+}
+
 auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
          vkw::Allocator &allocator, const vkw::example::Scene &scene,
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
@@ -278,6 +312,38 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                                  scene.EnvironmentIntensity()),
   };
 
+  // Synthetic punctual lights exercised by the Forward+ tile culling pass.
+  // Positions and ranges scale with the scene bounds so every scene gets
+  // lights near its subjects; the shading falloff in forward.frag is a
+  // windowed (non-physical) curve over `position.w`, keeping the result
+  // scale-invariant. Directional key/fill/rim and environment IBL remain
+  // global and are shaded for every fragment.
+  const glm::vec3 bounds_center = scene.Bounds().Center();
+  const float bounds_radius = std::max(scene.Bounds().Radius(), 0.001F);
+  const glm::vec3 spot_position = bounds_center + glm::vec3(0.0F, 0.35F, 0.20F) * bounds_radius;
+  const glm::vec3 spot_direction = glm::normalize(bounds_center - spot_position);
+  const std::array<PointLightData, 4> point_lights = {{
+      {.position = glm::vec4(bounds_center + glm::vec3(0.20F, 0.15F, 0.25F) * bounds_radius,
+                             bounds_radius * 1.2F),
+       .color = glm::vec4(3.0F, 1.86F, 0.90F, 0.0F),
+       .direction = glm::vec4(0.0F, -1.0F, 0.0F, 0.0F),
+       .params = glm::vec4(0.0F)},
+      {.position = glm::vec4(bounds_center + glm::vec3(-0.25F, 0.10F, -0.10F) * bounds_radius,
+                             bounds_radius * 1.0F),
+       .color = glm::vec4(0.77F, 1.10F, 2.20F, 0.0F),
+       .direction = glm::vec4(0.0F, -1.0F, 0.0F, 0.0F),
+       .params = glm::vec4(0.0F)},
+      {.position = glm::vec4(spot_position, bounds_radius * 1.6F),
+       .color = glm::vec4(4.0F, 3.80F, 3.60F, 1.0F),
+       .direction = glm::vec4(spot_direction, 0.0F),
+       .params = glm::vec4(0.86F, 0.64F, 0.0F, 0.0F)},
+      {.position = glm::vec4(bounds_center + glm::vec3(0.05F, -0.05F, 0.30F) * bounds_radius,
+                             bounds_radius * 0.9F),
+       .color = glm::vec4(1.62F, 1.35F, 0.90F, 0.0F),
+       .direction = glm::vec4(0.0F, -1.0F, 0.0F, 0.0F),
+       .params = glm::vec4(0.0F)},
+  }};
+
   // --- Material SSBO (set 3) uploaded through the Uploader.
   vkw::Uploader uploader;
   if (uploader.Init(device, context.GraphicsQueue()) != VK_SUCCESS) {
@@ -303,6 +369,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   if (material_buffer.Handle() == VK_NULL_HANDLE) {
     return false;
   }
+  vkw::Buffer point_light_buffer =
+      uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
+                            std::as_bytes(std::span<const PointLightData>(point_lights)));
+  if (point_light_buffer.Handle() == VK_NULL_HANDLE) {
+    return false;
+  }
   {
     std::uint64_t upload_value = 0;
     if (uploader.Flush(upload_value) != VK_SUCCESS || uploader.Wait(upload_value) != VK_SUCCESS) {
@@ -319,12 +391,23 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT,
     };
   };
+  const auto make_ssbo_binding = [](std::uint32_t binding) {
+    return VkDescriptorSetLayoutBinding{
+        .binding = binding,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+  };
   vkw::DescriptorSetLayout frame_layout;
   {
-    const std::array<VkDescriptorSetLayoutBinding, 3> bindings = {{
+    const std::array<VkDescriptorSetLayoutBinding, 6> bindings = {{
         make_ubo_binding(0),
         make_ubo_binding(1),
         make_ubo_binding(2),
+        make_ssbo_binding(3),  // Forward+ tile info (per frame in flight)
+        make_ssbo_binding(4),  // Forward+ tile light indices (per frame in flight)
+        make_ssbo_binding(5),  // punctual lights (shared, read-only)
     }};
     if (frame_layout.Init(device, bindings) != VK_SUCCESS) {
       return false;
@@ -332,20 +415,18 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   }
   vkw::DescriptorSetLayout pass_layout;
   {
-    const auto make_sampled = [](std::uint32_t binding) {
+    const auto make_sampled = [](std::uint32_t binding, VkShaderStageFlags stages) {
       return VkDescriptorSetLayoutBinding{
           .binding = binding,
           .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           .descriptorCount = 1,
-          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .stageFlags = stages,
       };
     };
-    const std::array<VkDescriptorSetLayoutBinding, 5> bindings = {{
-        make_sampled(0),  // GBuffer A (albedo / roughness)
-        make_sampled(1),  // GBuffer B (normal / metallic)
-        make_sampled(2),  // depth buffer
-        make_sampled(3),  // shadow map (comparison sampler)
-        make_sampled(4),  // environment map (equirectangular)
+    const std::array<VkDescriptorSetLayoutBinding, 3> bindings = {{
+        make_sampled(0, VK_SHADER_STAGE_FRAGMENT_BIT),  // shadow map (comparison sampler)
+        make_sampled(1, VK_SHADER_STAGE_FRAGMENT_BIT),  // environment map (equirectangular)
+        make_sampled(2, VK_SHADER_STAGE_COMPUTE_BIT),   // resolved depth for tile culling
     }};
     if (pass_layout.Init(device, bindings) != VK_SUCCESS) {
       return false;
@@ -394,14 +475,15 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   vkw::DescriptorSet pass_set;
   vkw::DescriptorSet material_set;
   {
-    const std::array<VkDescriptorPoolSize, 1> frame_sizes = {{
+    const std::array<VkDescriptorPoolSize, 2> frame_sizes = {{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * swapchain.FramesInFlight()},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * swapchain.FramesInFlight()},
     }};
     if (frame_pool.Init(device, frame_sizes, swapchain.FramesInFlight()) != VK_SUCCESS) {
       return false;
     }
     const std::array<VkDescriptorPoolSize, 1> pass_sizes = {{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
     }};
     if (pass_pool.Init(device, pass_sizes, 1) != VK_SUCCESS) {
       return false;
@@ -439,13 +521,13 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   }
 
   // --- Pipelines.
-  vkw::SpirvReflection gbuffer_reflection;
-  if (!gbuffer_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT,
-                                   std::span<const std::uint32_t>(gbuffer_vert_spv))
-      || !gbuffer_reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT,
-                                      std::span<const std::uint32_t>(gbuffer_frag_spv))
-      || !gbuffer_reflection.ValidateVertexInput(gbuffer_reflection.VertexInputBindings(),
-                                                 gbuffer_reflection.VertexInputAttributes())) {
+  vkw::SpirvReflection forward_reflection;
+  if (!forward_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT,
+                                   std::span<const std::uint32_t>(forward_vert_spv))
+      || !forward_reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT,
+                                      std::span<const std::uint32_t>(forward_frag_spv))
+      || !forward_reflection.ValidateVertexInput(forward_reflection.VertexInputBindings(),
+                                                 forward_reflection.VertexInputAttributes())) {
     return false;
   }
 
@@ -481,34 +563,52 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     }
   }
 
-  vkw::GraphicsPipeline gbuffer_pipeline;
-  {
-    const std::array<VkFormat, 2> color_formats = {kGBufferFormat, kGBufferFormat};
-    if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                     std::span<const std::uint32_t>(gbuffer_vert_spv),
-                                     std::span<const std::uint32_t>(gbuffer_frag_spv))
-            .ColorFormats(color_formats)
-            .DepthFormat(kDepthFormat)
-            .DepthTest(true)
-            .DepthWrite(true)
-            .DepthCompareOp(VK_COMPARE_OP_LESS)
-            .CullMode(VK_CULL_MODE_NONE)
-            .Samples(VK_SAMPLE_COUNT_4_BIT)
-            .VertexInput(gbuffer_reflection.VertexInputBindings(),
-                         gbuffer_reflection.VertexInputAttributes())
-            .Build(context, gbuffer_pipeline)
-        != VK_SUCCESS) {
-      return false;
-    }
+  // Forward+ depth prepass: MSAA depth only (empty fragment shader), later
+  // resolved to the single-sampled depth image the culling pass reads.
+  vkw::GraphicsPipeline depth_pipeline;
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
+                                   std::span<const std::uint32_t>(forward_vert_spv),
+                                   std::span<const std::uint32_t>(shadow_frag_spv))
+          .DepthFormat(kDepthFormat)
+          .DepthTest(true)
+          .DepthWrite(true)
+          .DepthCompareOp(VK_COMPARE_OP_LESS)
+          .CullMode(VK_CULL_MODE_NONE)
+          .Samples(VK_SAMPLE_COUNT_4_BIT)
+          .VertexInput(forward_reflection.VertexInputBindings(),
+                       forward_reflection.VertexInputAttributes())
+          .Build(context, depth_pipeline)
+      != VK_SUCCESS) {
+    return false;
   }
 
-  vkw::GraphicsPipeline lighting_pipeline;
+  // Forward+ shading pass: renders the scene directly into a 4x MSAA color
+  // attachment, resolved to the swapchain image. Depth comes from the
+  // prepass (LOAD_OP_LOAD at record time), so depth writes are disabled and
+  // the comparison is LESS_OR_EQUAL against the stored prepass depth.
+  // (The former fullscreen lighting pass is replaced by the compute
+  // culling pipeline below plus per-fragment tile-light evaluation.)
+  vkw::GraphicsPipeline forward_pipeline;
   if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(lighting_vert_spv),
-                                   std::span<const std::uint32_t>(lighting_frag_spv))
+                                   std::span<const std::uint32_t>(forward_vert_spv),
+                                   std::span<const std::uint32_t>(forward_frag_spv))
           .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
+          .DepthFormat(kDepthFormat)
+          .DepthTest(true)
+          .DepthWrite(false)
+          .DepthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL)
           .CullMode(VK_CULL_MODE_NONE)
-          .Build(context, lighting_pipeline)
+          .Samples(VK_SAMPLE_COUNT_4_BIT)
+          .VertexInput(forward_reflection.VertexInputBindings(),
+                       forward_reflection.VertexInputAttributes())
+          .Build(context, forward_pipeline)
+      != VK_SUCCESS) {
+    return false;
+  }
+
+  vkw::ComputePipeline cull_pipeline;
+  if (cull_pipeline.Init(device, pipeline_layout.Handle(),
+                         std::span<const std::uint32_t>(light_cull_comp_spv))
       != VK_SUCCESS) {
     return false;
   }
@@ -580,7 +680,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     }
   }
 
-  // Nearest sampler shared by the GBuffer/depth combined descriptors.
+  // Nearest sampler for the depth combined descriptor read by tile culling.
   vkw::Sampler nearest_sampler;
   {
     const VkSamplerCreateInfo sampler_info{
@@ -611,22 +711,26 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   std::vector<vkw::Buffer> camera_buffers;
   std::vector<vkw::Buffer> frame_buffers;
   std::vector<vkw::Buffer> lighting_buffers;
+  std::vector<vkw::Buffer> tile_info_buffers;
+  std::vector<vkw::Buffer> tile_light_buffers;
   std::vector<vkw::DescriptorSet> frame_sets;
 
-  // Pass-sized resources recreated with the swapchain extent. Index 0/1 are
-  // the GBuffer color targets, index 2 is the depth buffer.
-  std::vector<vkw::Image> pass_images;
-  std::vector<vkw::ImageView> pass_views;
-  // 4x MSAA counterparts of pass_images (A, B, depth), resolved into them.
-  std::vector<vkw::Image> msaa_images;
-  std::vector<vkw::ImageView> msaa_views;
-  bool gbuffer_initialized = false;
+  // Pass-sized resources recreated with the swapchain extent: the
+  // single-sampled depth resolved from the MSAA depth prepass (read by the
+  // tile culling pass), plus the 4x MSAA depth and color attachments.
+  vkw::Image depth_image;
+  vkw::ImageView depth_view;
+  vkw::Image msaa_depth_image;
+  vkw::ImageView msaa_depth_view;
+  vkw::Image msaa_color_image;
+  vkw::ImageView msaa_color_view;
+  bool forward_initialized = false;
   bool shadow_initialized = false;
 
   const auto create_pass_resources = [&](VkExtent2D extent) -> bool {
-    pass_images.clear();
-    pass_views.clear();
-    const auto make_image = [&](VkFormat format, VkImageUsageFlags usage) -> bool {
+    const auto make_image_view = [&](VkFormat format, VkSampleCountFlagBits samples,
+                                     VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                     vkw::Image &image, vkw::ImageView &view) -> bool {
       const VkImageCreateInfo image_info{
           .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
           .imageType = VK_IMAGE_TYPE_2D,
@@ -634,66 +738,19 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           .extent = {.width = extent.width, .height = extent.height, .depth = 1},
           .mipLevels = 1,
           .arrayLayers = 1,
-          .samples = VK_SAMPLE_COUNT_1_BIT,
+          .samples = samples,
           .tiling = VK_IMAGE_TILING_OPTIMAL,
           .usage = usage,
           .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
           .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
       };
-      pass_images.push_back(allocator.CreateImage(image_info));
-      return pass_images.back().Handle() != VK_NULL_HANDLE;
-    };
-    const auto make_view = [&](VkImageAspectFlags aspect) -> bool {
-      const VkImageViewCreateInfo view_info{
-          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-          .image = pass_images.back().Handle(),
-          .viewType = VK_IMAGE_VIEW_TYPE_2D,
-          .format = pass_images.back().Format(),
-          .subresourceRange = {.aspectMask = aspect,
-                               .baseMipLevel = 0,
-                               .levelCount = 1,
-                               .baseArrayLayer = 0,
-                               .layerCount = 1},
-      };
-      pass_views.push_back(allocator.CreateImageView(view_info));
-      return pass_views.back().Handle() != VK_NULL_HANDLE;
-    };
-
-    const VkImageUsageFlags color_usage = static_cast<VkImageUsageFlags>(
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    if (!make_image(kGBufferFormat, color_usage) || !make_view(VK_IMAGE_ASPECT_COLOR_BIT)
-        || !make_image(kGBufferFormat, color_usage) || !make_view(VK_IMAGE_ASPECT_COLOR_BIT)
-        || !make_image(kDepthFormat,
-                       static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                                                      | VK_IMAGE_USAGE_SAMPLED_BIT))
-        || !make_view(VK_IMAGE_ASPECT_DEPTH_BIT)) {
-      return false;
-    }
-
-    msaa_images.clear();
-    msaa_views.clear();
-    const auto make_msaa = [&](VkFormat format, VkImageUsageFlags usage,
-                               VkImageAspectFlags aspect) -> bool {
-      const VkImageCreateInfo image_info{
-          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-          .imageType = VK_IMAGE_TYPE_2D,
-          .format = format,
-          .extent = {.width = extent.width, .height = extent.height, .depth = 1},
-          .mipLevels = 1,
-          .arrayLayers = 1,
-          .samples = VK_SAMPLE_COUNT_4_BIT,
-          .tiling = VK_IMAGE_TILING_OPTIMAL,
-          .usage = usage,
-          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-      };
-      msaa_images.push_back(allocator.CreateImage(image_info));
-      if (msaa_images.back().Handle() == VK_NULL_HANDLE) {
+      image = allocator.CreateImage(image_info);
+      if (image.Handle() == VK_NULL_HANDLE) {
         return false;
       }
       const VkImageViewCreateInfo view_info{
           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-          .image = msaa_images.back().Handle(),
+          .image = image.Handle(),
           .viewType = VK_IMAGE_VIEW_TYPE_2D,
           .format = format,
           .subresourceRange = {.aspectMask = aspect,
@@ -702,33 +759,24 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                                .baseArrayLayer = 0,
                                .layerCount = 1},
       };
-      msaa_views.push_back(allocator.CreateImageView(view_info));
-      return msaa_views.back().Handle() != VK_NULL_HANDLE;
+      view = allocator.CreateImageView(view_info);
+      return view.Handle() != VK_NULL_HANDLE;
     };
-    if (!make_msaa(kGBufferFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
-        || !make_msaa(kGBufferFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                      VK_IMAGE_ASPECT_COLOR_BIT)
-        || !make_msaa(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
+
+    const VkImageUsageFlags depth_usage = static_cast<VkImageUsageFlags>(
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (!make_image_view(kDepthFormat, VK_SAMPLE_COUNT_1_BIT, depth_usage,
+                         VK_IMAGE_ASPECT_DEPTH_BIT, depth_image, depth_view)
+        || !make_image_view(kDepthFormat, VK_SAMPLE_COUNT_4_BIT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                            msaa_depth_image, msaa_depth_view)
+        || !make_image_view(swapchain.Format(), VK_SAMPLE_COUNT_4_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                            msaa_color_image, msaa_color_view)) {
       return false;
     }
-    gbuffer_initialized = false;
+    forward_initialized = false;
 
-    const VkDescriptorImageInfo gbuffer_a_info{
-        .sampler = nearest_sampler.Handle(),
-        .imageView = pass_views[0].Handle(),
-        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-    };
-    const VkDescriptorImageInfo gbuffer_b_info{
-        .sampler = nearest_sampler.Handle(),
-        .imageView = pass_views[1].Handle(),
-        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-    };
-    const VkDescriptorImageInfo depth_info{
-        .sampler = nearest_sampler.Handle(),
-        .imageView = pass_views[2].Handle(),
-        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-    };
     const VkDescriptorImageInfo shadow_info{
         .sampler = shadow_sampler.Handle(),
         .imageView = shadow_view.Handle(),
@@ -739,14 +787,19 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         .imageView = gpu_scene.EnvironmentView(),
         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
     };
-    const std::array<VkWriteDescriptorSet, 5> writes = {{
+    const VkDescriptorImageInfo depth_info{
+        .sampler = nearest_sampler.Handle(),
+        .imageView = depth_view.Handle(),
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    const std::array<VkWriteDescriptorSet, 3> writes = {{
         VkWriteDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = pass_set.Handle(),
             .dstBinding = 0,
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &gbuffer_a_info,
+            .pImageInfo = &shadow_info,
         },
         VkWriteDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -754,7 +807,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
             .dstBinding = 1,
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &gbuffer_b_info,
+            .pImageInfo = &environment_info,
         },
         VkWriteDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -764,38 +817,25 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &depth_info,
         },
-        VkWriteDescriptorSet{
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = pass_set.Handle(),
-            .dstBinding = 3,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &shadow_info,
-        },
-        VkWriteDescriptorSet{
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = pass_set.Handle(),
-            .dstBinding = 4,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &environment_info,
-        },
     }};
     pass_set.Update(writes);
     return true;
   };
 
-  const auto create_frame_resources = [&](std::uint32_t count) -> bool {
+  const auto create_frame_resources = [&](std::uint32_t count, VkExtent2D extent) -> bool {
     pools.clear();
     command_buffers.clear();
     camera_buffers.clear();
     frame_buffers.clear();
     lighting_buffers.clear();
+    tile_info_buffers.clear();
+    tile_light_buffers.clear();
     frame_sets.clear();
     frame_pool.Reset();
     {
-      const std::array<VkDescriptorPoolSize, 1> frame_sizes = {{
+      const std::array<VkDescriptorPoolSize, 2> frame_sizes = {{
           VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * count},
+          VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * count},
       }};
       if (frame_pool.Init(device, frame_sizes, count) != VK_SUCCESS) {
         return false;
@@ -815,9 +855,18 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       camera_buffers.push_back(MakeUBOBuffer(allocator, sizeof(CameraData)));
       frame_buffers.push_back(MakeUBOBuffer(allocator, sizeof(FrameData)));
       lighting_buffers.push_back(MakeUBOBuffer(allocator, sizeof(LightingData)));
+      const std::uint32_t tile_count = ((extent.width + kTileSize - 1) / kTileSize)
+                                       * ((extent.height + kTileSize - 1) / kTileSize);
+      tile_info_buffers.push_back(
+          MakeSSBOBuffer(allocator, static_cast<VkDeviceSize>(tile_count) * sizeof(TileInfo)));
+      tile_light_buffers.push_back(MakeSSBOBuffer(
+          allocator,
+          static_cast<VkDeviceSize>(tile_count) * kMaxLightsPerTile * sizeof(std::uint32_t)));
       if (camera_buffers.back().Handle() == VK_NULL_HANDLE
           || frame_buffers.back().Handle() == VK_NULL_HANDLE
-          || lighting_buffers.back().Handle() == VK_NULL_HANDLE) {
+          || lighting_buffers.back().Handle() == VK_NULL_HANDLE
+          || tile_info_buffers.back().Handle() == VK_NULL_HANDLE
+          || tile_light_buffers.back().Handle() == VK_NULL_HANDLE) {
         return false;
       }
       VKW_ASSERT(lighting_buffers.back().Write(&lighting_data, sizeof(LightingData)));
@@ -841,8 +890,23 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           .offset = 0,
           .range = sizeof(LightingData),
       };
+      const VkDescriptorBufferInfo tile_info_info{
+          .buffer = tile_info_buffers.back().Handle(),
+          .offset = 0,
+          .range = VK_WHOLE_SIZE,
+      };
+      const VkDescriptorBufferInfo tile_lights_info{
+          .buffer = tile_light_buffers.back().Handle(),
+          .offset = 0,
+          .range = VK_WHOLE_SIZE,
+      };
+      const VkDescriptorBufferInfo point_lights_info{
+          .buffer = point_light_buffer.Handle(),
+          .offset = 0,
+          .range = VK_WHOLE_SIZE,
+      };
       const VkDescriptorSet set_handle = frame_sets.back().Handle();
-      const std::array<VkWriteDescriptorSet, 3> writes = {{
+      const std::array<VkWriteDescriptorSet, 6> writes = {{
           VkWriteDescriptorSet{
               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
               .dstSet = set_handle,
@@ -867,13 +931,37 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
               .pBufferInfo = &lighting_info,
           },
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = set_handle,
+              .dstBinding = 3,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              .pBufferInfo = &tile_info_info,
+          },
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = set_handle,
+              .dstBinding = 4,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              .pBufferInfo = &tile_lights_info,
+          },
+          VkWriteDescriptorSet{
+              .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              .dstSet = set_handle,
+              .dstBinding = 5,
+              .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              .pBufferInfo = &point_lights_info,
+          },
       }};
       frame_sets.back().Update(writes);
     }
     return true;
   };
 
-  if (!create_frame_resources(swapchain.FramesInFlight())
+  if (!create_frame_resources(swapchain.FramesInFlight(), swapchain.Extent())
       || !create_pass_resources(swapchain.Extent())) {
     return false;
   }
@@ -900,7 +988,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           vkw::CmdPushConstants(cmd, pipeline_layout.Handle(),
                                 VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
         } else {
-          const GBufferPush push{
+          const ForwardPush push{
               .model = instance.world_matrix,
               .material_index = primitive.material,
           };
@@ -939,7 +1027,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         ok = false;
         break;
       }
-      if (!create_frame_resources(swapchain.FramesInFlight())
+      if (!create_frame_resources(swapchain.FramesInFlight(), swapchain.Extent())
           || !create_pass_resources(swapchain.Extent())) {
         ok = false;
         break;
@@ -1032,6 +1120,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         .time = static_cast<float>(frames_presented) / 60.0F,
         .viewport_size =
             glm::vec2(static_cast<float>(extent.width), static_cast<float>(extent.height)),
+        .light_count = static_cast<std::uint32_t>(point_lights.size()),
     };
     VKW_ASSERT(frame_buffers[slot].Write(&frame_data, sizeof(FrameData)));
 
@@ -1070,93 +1159,46 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                          stage::kFragmentShader, access::kShaderSampledRead, 0, 1, 0, 1);
     shadow_initialized = true;
 
-    // --- GBuffer pass (4x MSAA, resolved into the single-sampled targets).
-    if (!gbuffer_initialized) {
-      vkw::CmdInitImageGeneral(cmd, msaa_images[0].Handle());
-      vkw::CmdInitImageGeneral(cmd, msaa_images[1].Handle());
-      vkw::CmdInitImageGeneral(cmd, pass_images[0].Handle());
-      vkw::CmdInitImageGeneral(cmd, pass_images[1].Handle());
-      vkw::CmdImageBarrier(cmd, pass_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                           stage::kTopOfPipe, access::kNone, stage::kColorAttachmentOutput,
-                           access::kNone, 0, 1, 0, 1);
+    // --- Forward+: depth prepass, tile light culling, forward shading.
+    if (!forward_initialized) {
+      vkw::CmdInitImageGeneral(cmd, msaa_color_image.Handle());
+      vkw::CmdInitImageGeneral(cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT);
+      vkw::CmdImageBarrier(
+          cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kTopOfPipe, access::kNone,
+          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
+          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
     } else {
-      const std::array<VkImageMemoryBarrier2, 2> barriers = {{
-          VkImageMemoryBarrier2{
-              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-              .srcStageMask = stage::kFragmentShader | stage::kColorAttachmentOutput,
-              .srcAccessMask = access::kShaderSampledRead | access::kColorAttachmentWrite,
-              .dstStageMask = stage::kColorAttachmentOutput,
-              .dstAccessMask = access::kColorAttachmentWrite,
-              .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .image = pass_images[0].Handle(),
-              .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                   .baseMipLevel = 0,
-                                   .levelCount = 1,
-                                   .baseArrayLayer = 0,
-                                   .layerCount = 1},
-          },
-          VkImageMemoryBarrier2{
-              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-              .srcStageMask = stage::kFragmentShader | stage::kColorAttachmentOutput,
-              .srcAccessMask = access::kShaderSampledRead | access::kColorAttachmentWrite,
-              .dstStageMask = stage::kColorAttachmentOutput,
-              .dstAccessMask = access::kColorAttachmentWrite,
-              .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .image = pass_images[1].Handle(),
-              .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                   .baseMipLevel = 0,
-                                   .levelCount = 1,
-                                   .baseArrayLayer = 0,
-                                   .layerCount = 1},
-          },
-      }};
-      vkw::CmdPipelineBarrier2(cmd, {}, {}, barriers);
       vkw::CmdImageBarrier(
-          cmd, msaa_images[0].Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+          cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
           VK_IMAGE_LAYOUT_GENERAL, stage::kFragmentShader | stage::kColorAttachmentOutput,
           access::kShaderSampledRead | access::kColorAttachmentWrite, stage::kColorAttachmentOutput,
           access::kColorAttachmentWrite, 0, 1, 0, 1);
       vkw::CmdImageBarrier(
-          cmd, msaa_images[1].Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-          VK_IMAGE_LAYOUT_GENERAL, stage::kFragmentShader | stage::kColorAttachmentOutput,
-          access::kShaderSampledRead | access::kColorAttachmentWrite, stage::kColorAttachmentOutput,
-          access::kColorAttachmentWrite, 0, 1, 0, 1);
-      vkw::CmdImageBarrier(cmd, pass_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                           stage::kFragmentShader, access::kShaderSampledRead,
-                           stage::kColorAttachmentOutput, access::kNone, 0, 1, 0, 1);
+          cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
+          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite,
+          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
+          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
+      vkw::CmdImageBarrier(
+          cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_GENERAL,
+          VK_IMAGE_LAYOUT_GENERAL, stage::kComputeShader, access::kShaderRead,
+          stage::kColorAttachmentOutput | stage::kLateFragmentTests,
+          access::kColorAttachmentWrite | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
     }
-    vkw::CmdImageBarrier(
-        cmd, msaa_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kTopOfPipe, access::kNone,
-        stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-        access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
+
+    // Depth prepass into the MSAA depth attachment, resolved (average) to
+    // the single-sampled depth image sampled by the culling pass.
     {
-      VkRenderingAttachmentInfo color_a =
-          vkw::MakeColorAttachment(msaa_views[0].Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 0.0F));
-      color_a.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      color_a.resolveImageView = pass_views[0].Handle();
-      color_a.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-      VkRenderingAttachmentInfo color_b =
-          vkw::MakeColorAttachment(msaa_views[1].Handle(), vkw::ClearColor(0.5F, 0.5F, 0.5F, 0.0F));
-      color_b.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      color_b.resolveImageView = pass_views[1].Handle();
-      color_b.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-      VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-          msaa_views[2].Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+      VkRenderingAttachmentInfo depth_attachment =
+          vkw::MakeDepthAttachment(msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   VK_ATTACHMENT_STORE_OP_STORE);
       depth_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      depth_attachment.resolveImageView = pass_views[2].Handle();
-      depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-      const std::array<VkRenderingAttachmentInfo, 2> color_attachments = {color_a, color_b};
-      vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
-      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbuffer_pipeline.Handle());
+      depth_attachment.resolveImageView = depth_view.Handle();
+      depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      vkw::CmdBeginRendering(cmd, extent, {}, &depth_attachment);
+      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipeline.Handle());
       vkw::CmdSetViewportScissor(cmd, extent);
       bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
       vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
@@ -1165,80 +1207,62 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       draw_scene(cmd, false);
       vkw::CmdEndRendering(cmd);
     }
-    gbuffer_initialized = true;
 
-    // GBuffer/depth/shadow are sampled by the lighting pass below.
+    // The resolved depth is readable by the culling compute pass.
+    vkw::CmdImageBarrier(cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         stage::kColorAttachmentOutput | stage::kLateFragmentTests,
+                         access::kColorAttachmentWrite | access::kDepthStencilAttachmentWrite,
+                         stage::kComputeShader, access::kShaderRead, 0, 1, 0, 1);
+
+    // Forward+ tile culling: one workgroup per kTileSize x kTileSize tile.
     {
-      const std::array<VkImageMemoryBarrier2, 3> barriers = {{
-          VkImageMemoryBarrier2{
-              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-              .srcStageMask = stage::kColorAttachmentOutput,
-              .srcAccessMask = access::kColorAttachmentWrite,
-              .dstStageMask = stage::kFragmentShader,
-              .dstAccessMask = access::kShaderSampledRead,
-              .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .image = pass_images[0].Handle(),
-              .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                   .baseMipLevel = 0,
-                                   .levelCount = 1,
-                                   .baseArrayLayer = 0,
-                                   .layerCount = 1},
-          },
-          VkImageMemoryBarrier2{
-              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-              .srcStageMask = stage::kColorAttachmentOutput,
-              .srcAccessMask = access::kColorAttachmentWrite,
-              .dstStageMask = stage::kFragmentShader,
-              .dstAccessMask = access::kShaderSampledRead,
-              .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .image = pass_images[1].Handle(),
-              .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                   .baseMipLevel = 0,
-                                   .levelCount = 1,
-                                   .baseArrayLayer = 0,
-                                   .layerCount = 1},
-          },
-          VkImageMemoryBarrier2{
-              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-              .srcStageMask = stage::kLateFragmentTests,
-              .srcAccessMask = access::kDepthStencilAttachmentWrite,
-              .dstStageMask = stage::kFragmentShader,
-              .dstAccessMask = access::kShaderSampledRead,
-              .oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .image = pass_images[2].Handle(),
-              .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
-                                   .baseMipLevel = 0,
-                                   .levelCount = 1,
-                                   .baseArrayLayer = 0,
-                                   .layerCount = 1},
-          },
-      }};
-      vkw::CmdPipelineBarrier2(cmd, {}, {}, barriers);
+      const std::uint32_t tiles_x = (extent.width + kTileSize - 1) / kTileSize;
+      const std::uint32_t tiles_y = (extent.height + kTileSize - 1) / kTileSize;
+      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline.Handle());
+      vkw::CmdBindDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout.Handle(), 0,
+                                frame_sets[slot]);
+      vkw::CmdBindDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout.Handle(), 1,
+                                pass_set);
+      vkw::CmdDispatch(cmd, tiles_x, tiles_y);
     }
+    vkw::CmdBufferBarrier(cmd, tile_info_buffers[slot].Handle(), stage::kComputeShader,
+                          access::kShaderWrite, stage::kFragmentShader, access::kShaderRead);
+    vkw::CmdBufferBarrier(cmd, tile_light_buffers[slot].Handle(), stage::kComputeShader,
+                          access::kShaderWrite, stage::kFragmentShader, access::kShaderRead);
 
-    // --- Lighting pass to the swapchain.
+    // Forward shading directly into the MSAA color attachment (resolved to
+    // the swapchain image), testing against the prepass depth loaded from
+    // the same MSAA depth image.
+    vkw::CmdImageBarrier(cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kLateFragmentTests,
+                         access::kDepthStencilAttachmentWrite,
+                         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
+                         access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
     vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
     {
-      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {
-          vkw::MakeColorAttachment(swapchain.ImageView(), vkw::ClearColor(0.11F, 0.13F, 0.17F)),
-      };
-      vkw::CmdBeginRendering(cmd, extent, color_attachments);
-      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lighting_pipeline.Handle());
+      VkRenderingAttachmentInfo color_attachment =
+          vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F));
+      color_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      color_attachment.resolveImageView = swapchain.ImageView();
+      color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
+          msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
+      vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
+      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, forward_pipeline.Handle());
       vkw::CmdSetViewportScissor(cmd, extent);
       bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdDraw(cmd, 3, 1, 0, 0);
+      vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
+      vkw::CmdBindIndexBuffer(cmd, gpu_scene.IndexBuffer(), 0,
+                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
+      draw_scene(cmd, false);
       vkw::CmdEndRendering(cmd);
     }
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
+    forward_initialized = true;
+
     VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
     const VkSemaphoreSubmitInfo wait_info{
