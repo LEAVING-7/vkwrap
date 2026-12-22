@@ -493,6 +493,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
             .DepthWrite(true)
             .DepthCompareOp(VK_COMPARE_OP_LESS)
             .CullMode(VK_CULL_MODE_NONE)
+            .Samples(VK_SAMPLE_COUNT_4_BIT)
             .VertexInput(gbuffer_reflection.VertexInputBindings(),
                          gbuffer_reflection.VertexInputAttributes())
             .Build(context, gbuffer_pipeline)
@@ -616,6 +617,9 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   // the GBuffer color targets, index 2 is the depth buffer.
   std::vector<vkw::Image> pass_images;
   std::vector<vkw::ImageView> pass_views;
+  // 4x MSAA counterparts of pass_images (A, B, depth), resolved into them.
+  std::vector<vkw::Image> msaa_images;
+  std::vector<vkw::ImageView> msaa_views;
   bool gbuffer_initialized = false;
   bool shadow_initialized = false;
 
@@ -663,6 +667,49 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                        static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                                       | VK_IMAGE_USAGE_SAMPLED_BIT))
         || !make_view(VK_IMAGE_ASPECT_DEPTH_BIT)) {
+      return false;
+    }
+
+    msaa_images.clear();
+    msaa_views.clear();
+    const auto make_msaa = [&](VkFormat format, VkImageUsageFlags usage,
+                               VkImageAspectFlags aspect) -> bool {
+      const VkImageCreateInfo image_info{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+          .imageType = VK_IMAGE_TYPE_2D,
+          .format = format,
+          .extent = {.width = extent.width, .height = extent.height, .depth = 1},
+          .mipLevels = 1,
+          .arrayLayers = 1,
+          .samples = VK_SAMPLE_COUNT_4_BIT,
+          .tiling = VK_IMAGE_TILING_OPTIMAL,
+          .usage = usage,
+          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      msaa_images.push_back(allocator.CreateImage(image_info));
+      if (msaa_images.back().Handle() == VK_NULL_HANDLE) {
+        return false;
+      }
+      const VkImageViewCreateInfo view_info{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+          .image = msaa_images.back().Handle(),
+          .viewType = VK_IMAGE_VIEW_TYPE_2D,
+          .format = format,
+          .subresourceRange = {.aspectMask = aspect,
+                               .baseMipLevel = 0,
+                               .levelCount = 1,
+                               .baseArrayLayer = 0,
+                               .layerCount = 1},
+      };
+      msaa_views.push_back(allocator.CreateImageView(view_info));
+      return msaa_views.back().Handle() != VK_NULL_HANDLE;
+    };
+    if (!make_msaa(kGBufferFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)
+        || !make_msaa(kGBufferFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT)
+        || !make_msaa(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
       return false;
     }
     gbuffer_initialized = false;
@@ -1023,10 +1070,16 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                          stage::kFragmentShader, access::kShaderSampledRead, 0, 1, 0, 1);
     shadow_initialized = true;
 
-    // --- GBuffer pass.
+    // --- GBuffer pass (4x MSAA, resolved into the single-sampled targets).
     if (!gbuffer_initialized) {
+      vkw::CmdInitImageGeneral(cmd, msaa_images[0].Handle());
+      vkw::CmdInitImageGeneral(cmd, msaa_images[1].Handle());
       vkw::CmdInitImageGeneral(cmd, pass_images[0].Handle());
       vkw::CmdInitImageGeneral(cmd, pass_images[1].Handle());
+      vkw::CmdImageBarrier(cmd, pass_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                           stage::kTopOfPipe, access::kNone, stage::kColorAttachmentOutput,
+                           access::kNone, 0, 1, 0, 1);
     } else {
       const std::array<VkImageMemoryBarrier2, 2> barriers = {{
           VkImageMemoryBarrier2{
@@ -1065,19 +1118,43 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           },
       }};
       vkw::CmdPipelineBarrier2(cmd, {}, {}, barriers);
+      vkw::CmdImageBarrier(
+          cmd, msaa_images[0].Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+          VK_IMAGE_LAYOUT_GENERAL, stage::kFragmentShader | stage::kColorAttachmentOutput,
+          access::kShaderSampledRead | access::kColorAttachmentWrite, stage::kColorAttachmentOutput,
+          access::kColorAttachmentWrite, 0, 1, 0, 1);
+      vkw::CmdImageBarrier(
+          cmd, msaa_images[1].Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+          VK_IMAGE_LAYOUT_GENERAL, stage::kFragmentShader | stage::kColorAttachmentOutput,
+          access::kShaderSampledRead | access::kColorAttachmentWrite, stage::kColorAttachmentOutput,
+          access::kColorAttachmentWrite, 0, 1, 0, 1);
+      vkw::CmdImageBarrier(cmd, pass_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                           stage::kFragmentShader, access::kShaderSampledRead,
+                           stage::kColorAttachmentOutput, access::kNone, 0, 1, 0, 1);
     }
     vkw::CmdImageBarrier(
-        cmd, pass_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        cmd, msaa_images[2].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kTopOfPipe, access::kNone,
         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
         access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
     {
-      const std::array<VkRenderingAttachmentInfo, 2> color_attachments = {
-          vkw::MakeColorAttachment(pass_views[0].Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 0.0F)),
-          vkw::MakeColorAttachment(pass_views[1].Handle(), vkw::ClearColor(0.5F, 0.5F, 0.5F, 0.0F)),
-      };
-      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-          pass_views[2].Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+      VkRenderingAttachmentInfo color_a =
+          vkw::MakeColorAttachment(msaa_views[0].Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 0.0F));
+      color_a.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      color_a.resolveImageView = pass_views[0].Handle();
+      color_a.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      VkRenderingAttachmentInfo color_b =
+          vkw::MakeColorAttachment(msaa_views[1].Handle(), vkw::ClearColor(0.5F, 0.5F, 0.5F, 0.0F));
+      color_b.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      color_b.resolveImageView = pass_views[1].Handle();
+      color_b.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
+          msaa_views[2].Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+      depth_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      depth_attachment.resolveImageView = pass_views[2].Handle();
+      depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+      const std::array<VkRenderingAttachmentInfo, 2> color_attachments = {color_a, color_b};
       vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
       vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbuffer_pipeline.Handle());
       vkw::CmdSetViewportScissor(cmd, extent);

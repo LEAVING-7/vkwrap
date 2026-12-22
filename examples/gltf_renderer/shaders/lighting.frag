@@ -102,7 +102,16 @@ float ShadowFactor(vec3 world_pos, vec3 normal) {
         || coords.z < 0.0 || coords.z > 1.0) {
         return 1.0;
     }
-    return texture(gShadow, vec3(shadow_uv, coords.z - lighting.shadow_params.x));
+    const vec2 texel_size = 1.0 / vec2(textureSize(gShadow, 0));
+    float shadow = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            shadow += texture(gShadow,
+                              vec3(shadow_uv + vec2(float(x), float(y)) * texel_size,
+                                   coords.z - lighting.shadow_params.x));
+        }
+    }
+    return shadow / 9.0;
 }
 
 void main() {
