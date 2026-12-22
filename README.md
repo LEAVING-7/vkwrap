@@ -95,6 +95,14 @@
   与 `Validate(set_layouts, ranges / pipeline_layout)`；检查缺失绑定、类型/数量/stageFlags
   不匹配以及 push constant 区间覆盖和重复 stage 范围，问题通过 `ReportError` 报告并返回
   `false`；布局中多余的绑定或有效范围允许存在。
+- 顶点输入：`VertexInputs()` 返回按 location 排序的非内建顶点输入；`VertexInputBindings()` /
+  `VertexInputAttributes()` 生成紧凑单 binding（binding 0）布局（偏移按格式大小顺序累加）；
+  `ValidateVertexInput(bindings, attributes)` 校验所有反射 location/format 存在、binding
+  有效且属性区间不超过 stride。
+- 特化常量：`SpecializationConstants()` / `SpecializationConstants(stage)` 返回常量 ID、
+  类型（`bool/int/uint/float`）、字节大小、名称、所属 stage 和默认值指针；
+  `ValidateSpecialization(stage, info / entries+data)` 校验 map entry ID 属于该 stage、
+  无重复、大小匹配且 data 区间不越界；空指针/空 entry 视为使用默认值通过。
 
 ```cpp
 vkw::ShaderReflection reflection;
@@ -192,7 +200,7 @@ include/vkw/
   Context.hpp       Context：instance / physical device / device / queues
   Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector<vkFn>(out, ...)
   Allocator.hpp     Allocator、Buffer、Image、ImageView、Sampler、
-                    UploadBuffer、UploadImageData
+                    UploadBuffer、UploadImageData、MipLevelCount、GenerateMipmaps
   Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
                     viewport/scissor、动态顶点输入、push constants / push descriptors
   Stages.hpp        VK_PIPELINE_STAGE_2_* 常量别名（vkw::stage）
@@ -207,7 +215,8 @@ include/vkw/
 src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
 tests/              vkw_tests：计算（BDA+push constants）、离屏图形
                     （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
-                    FrameSync、Context 两阶段队列选择、SPIR-V 反射布局生成与校验
+                    FrameSync、Context 两阶段队列选择、SPIR-V 反射布局/顶点输入/
+                    特化常量生成与校验、mipmap 生成
 examples/
   common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭、鼠标输入捕获）+
                     CreateWin32Surface；Scene / GpuScene（cgltf 解析 glTF、
@@ -331,11 +340,11 @@ const VkCommandBuffer cmd = pool.Allocate();
 | --- | --- |
 | `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state 等）支持时自动启用；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；支持额外 `instance_layers` 与经 `VK_EXT_layer_settings` 传入 `layer_settings`；验证层设置、`extra_features` 扩展特性链；队列命名。 |
 | `Enumerate` | 两阶段 vector 枚举模板 `EnumerateVector<vkFn>(out, prefix_args...)`：`vkFn` 是 volk 函数指针变量名（`template <auto &Fn>` 非类型模板实参），元素类型 `T` 从 `std::vector<T> &out` 推导，自动查询 count、resize、填充并处理 `VK_INCOMPLETE`，兼容返回 `VkResult` 或 `void` 的枚举接口（如 queue family properties）。 |
-| `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
-| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment`；`CmdBeginRendering` / `CmdEndRendering`；`CmdPipelineBarrier2` / `CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdBindPipeline`、`CmdDraw` / `CmdDrawIndexed` / `CmdDispatch`、`CmdCopyBuffer` / `CmdCopyBufferToImage` / `CmdCopyImageToBuffer`（数组参数用 `std::span`）；`CmdBindVertexBuffers` / `CmdBindVertexBuffers2`（`std::span`）、`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`、`CmdBindIndexBuffer`；`CmdSetViewport` / `CmdSetScissor` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount`（`std::span`）、`CmdSetViewportScissor`；动态状态 `CmdSet*` 封装（开关用 `bool`）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdPushConstants`（类型化值或 `std::span<const std::byte>`）；`CmdPushDescriptors`。 |
+| `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Image` 记录 imageType / tiling / samples 元数据；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径；`MipLevelCount` 计算完整 mip 链层数，`GenerateMipmaps` 通过逐级 blit 生成 mip 并对全部层做最终布局转换。 |
+| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment`；`CmdBeginRendering` / `CmdEndRendering`；`CmdPipelineBarrier2` / `CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdBindPipeline`、`CmdDraw` / `CmdDrawIndexed` / `CmdDispatch`、`CmdCopyBuffer` / `CmdCopyBufferToImage` / `CmdCopyImageToBuffer` / `CmdBlitImage`（数组参数用 `std::span`）；`CmdBindVertexBuffers` / `CmdBindVertexBuffers2`（`std::span`）、`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`、`CmdBindIndexBuffer`；`CmdSetViewport` / `CmdSetScissor` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount`（`std::span`）、`CmdSetViewportScissor`；动态状态 `CmdSet*` 封装（开关用 `bool`）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdPushConstants`（类型化值或 `std::span<const std::byte>`）；`CmdPushDescriptors`。 |
 | `Stages` / `Access` | `vkw::stage::k...`：`VK_PIPELINE_STAGE_2_*` 的 `VkPipelineStageFlags2` 常量别名；`vkw::access::k...`：`VK_ACCESS_2_*` 的 `VkAccessFlags2` 常量别名，均可直接用 `|` 组合。 |
 | `Pipeline` | `PipelineLayout`（保留 `PushConstantRanges()` 供校验）；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
-| `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `ShaderReflection`：`AddStage` 合并多阶段绑定与 push constant；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` 校验绑定类型、数量、stageFlags 与 push constant 覆盖。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
+| `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `ShaderReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
 | `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |
@@ -354,6 +363,12 @@ const VkCommandBuffer cmd = pool.Allocate();
 - `vintage_car` 使用 `examples/common/ArcballCamera` 围绕场景包围盒中心观察：
   yaw/pitch 球面轨道、`Pan` 按距离和垂直 FOV 换算世界位移、`Zoom` 指数缩放并限制
   距离范围；投影矩阵直接适配 Vulkan 裁剪空间（Y 翻转、深度 `[0, 1]`）。
+- 生成 mipmap 时，在 `Allocator::CreateImage` 中用 `MipLevelCount(width, height)`
+  设置 `mipLevels`，并确保 `usage` 含 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+  VK_IMAGE_USAGE_TRANSFER_DST_BIT` 且为单采样；`UploadImageData` 上传 mip 0 后调用
+  `GenerateMipmaps(context, image, initial_layout, final_layout, filter)` 逐级 blit
+  生成其余层并把全部层转换到 `final_layout`。格式必须支持 blit 目标/源，`VK_FILTER_LINEAR`
+  还要求线性过滤支持，否则返回 `VK_ERROR_FORMAT_NOT_SUPPORTED`。
 - 示例的 glTF 场景管理在 `examples/common/Scene`：`Scene` 通过 cgltf 解析 glTF/GLB、
   加载外部缓冲区、展开节点层级/相机/材质，并通过 stb_image 将内嵌或外部纹理解码为
   RGBA8；`GpuScene` 负责上传顶点/索引缓冲、纹理与采样器并提供默认白色纹理。

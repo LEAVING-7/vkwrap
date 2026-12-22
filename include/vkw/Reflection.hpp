@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -23,6 +24,33 @@ struct ReflectedBinding {
   const char *name = nullptr;
 };
 
+// One non-built-in vertex shader input, sorted by location.
+struct ReflectedVertexInput {
+  std::uint32_t location = 0;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  // Bytes occupied by one vertex attribute of `format`.
+  std::uint32_t byte_size = 0;
+  const char *name = nullptr;
+};
+
+enum class SpecializationConstantType : std::uint8_t {
+  Bool,
+  Int,
+  Uint,
+  Float,
+};
+
+// One specialization constant reflected from a shader stage. `default_value`
+// points to `data_size` bytes of reflection-owned SPIR-V default data.
+struct ReflectedSpecializationConstant {
+  std::uint32_t constant_id = 0;
+  std::uint32_t data_size = 0;
+  SpecializationConstantType type = SpecializationConstantType::Bool;
+  VkShaderStageFlags stage_flags = 0;
+  const char *name = nullptr;
+  const void *default_value = nullptr;
+};
+
 // SPIR-V reflection built on the Vulkan SDK's SPIRV-Reflect. Add one entry
 // point per shader stage, then either query the merged resources directly,
 // generate Vulkan layouts from them, or validate hand-written layouts.
@@ -37,10 +65,11 @@ class ShaderReflection final {
   auto operator=(ShaderReflection &&other) noexcept -> ShaderReflection &;
 
   // Parses one SPIR-V module at `entry_point`, verifies that its execution
-  // model matches `stage`, and merges its descriptor bindings and push
-  // constant blocks with previously added stages. `name` fields in Bindings()
-  // point into reflection-owned storage. On failure an error is reported and
-  // the reflected state is left unchanged.
+  // model matches `stage`, and merges its descriptor bindings, push constant
+  // blocks, vertex inputs (vertex stage only), and specialization constants
+  // with previously added stages. `name` and `default_value` fields in the
+  // reflected results point into reflection-owned storage. On failure an error
+  // is reported and the reflected state is left unchanged.
   auto AddStage(VkShaderStageFlagBits stage, std::span<const std::uint32_t> spirv,
                 const char *entry_point = "main") -> bool;
 
@@ -65,6 +94,40 @@ class ShaderReflection final {
   // overlapping/touching per-stage ranges are merged with ORed stage flags.
   [[nodiscard]]
   auto PushConstantRanges() const -> std::span<const VkPushConstantRange>;
+
+  // Non-built-in vertex shader inputs sorted by location.
+  [[nodiscard]]
+  auto VertexInputs() const -> std::span<const ReflectedVertexInput>;
+
+  // Generated tightly packed single-binding (binding 0) vertex input layout.
+  // Both spans are empty when the reflected vertex stage has no inputs.
+  [[nodiscard]]
+  auto VertexInputBindings() const -> std::span<const VkVertexInputBindingDescription>;
+  [[nodiscard]]
+  auto VertexInputAttributes() const -> std::span<const VkVertexInputAttributeDescription>;
+
+  // Checks that `attributes` cover all reflected vertex inputs with matching
+  // location and format, reference an existing binding, and fit within that
+  // binding's stride. Extra attributes or bindings are allowed.
+  auto ValidateVertexInput(std::span<const VkVertexInputBindingDescription> bindings,
+                           std::span<const VkVertexInputAttributeDescription> attributes) const
+      -> bool;
+
+  // Reflected specialization constants sorted by (stage_flags, constant_id).
+  [[nodiscard]]
+  auto SpecializationConstants() const -> std::span<const ReflectedSpecializationConstant>;
+  [[nodiscard]]
+  auto SpecializationConstants(VkShaderStageFlagBits stage) const
+      -> std::span<const ReflectedSpecializationConstant>;
+
+  // Validates specialization map entries/data for `stage`: every constant ID
+  // must exist in that stage, sizes must match and entries must be unique and
+  // lie within the data range. nullptr / empty entries use defaults and pass.
+  auto ValidateSpecialization(VkShaderStageFlagBits stage,
+                              const VkSpecializationInfo *specialization) const -> bool;
+  auto ValidateSpecialization(VkShaderStageFlagBits stage,
+                              std::span<const VkSpecializationMapEntry> entries,
+                              std::span<const std::byte> data) const -> bool;
 
   // Creates a descriptor set layout from the reflected bindings of `set`.
   // `flags` and `binding_flags` are forwarded to DescriptorSetLayout::Init.

@@ -1,6 +1,7 @@
 #include "vkw/Allocator.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <format>
 #include <utility>
 #include <vector>
@@ -214,6 +215,7 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
     return Image{};
   }
   return Image(allocator_, image, allocation, create_info.format, create_info.extent,
+               create_info.imageType, create_info.tiling, create_info.samples,
                create_info.mipLevels, create_info.arrayLayers, create_info.usage);
 }
 
@@ -363,6 +365,119 @@ auto UploadImageData(const Context &context, Allocator &allocator, const Image &
       (image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) != 0;
   return UploadImageData(context, allocator, image.Handle(), extent, data, final_layout,
                          allow_host_copy && has_host_transfer);
+}
+
+auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth)
+    -> std::uint32_t {
+  VKW_ASSERT(width > 0 && height > 0 && depth > 0);
+  return static_cast<std::uint32_t>(std::bit_width(std::max({width, height, depth})));
+}
+
+auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout initial_layout,
+                     VkImageLayout final_layout, VkFilter filter) -> VkResult {
+  VKW_ASSERT(context.Device() != VK_NULL_HANDLE);
+  VKW_ASSERT(image.Handle() != VK_NULL_HANDLE);
+  VKW_ASSERT(image.MipLevels() > 0);
+  VKW_ASSERT(image.ArrayLayers() > 0);
+  VKW_ASSERT(filter == VK_FILTER_NEAREST || filter == VK_FILTER_LINEAR);
+
+  const std::uint32_t mip_levels = image.MipLevels();
+  const std::uint32_t array_layers = image.ArrayLayers();
+  if (mip_levels == 1) {
+    if (initial_layout == final_layout) {
+      return VK_SUCCESS;
+    }
+    return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout, final_layout,
+                      stage::kAllCommands, access::kMemoryRead | access::kMemoryWrite,
+                      stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
+                      access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, array_layers);
+    });
+  }
+
+  VKW_ASSERT(initial_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+  const VkImageUsageFlags required_usage =
+      static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+      | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  VKW_ASSERT((image.Usage() & required_usage) == required_usage);
+  VKW_ASSERT(image.Samples() == VK_SAMPLE_COUNT_1_BIT);
+
+  VkFormatProperties properties{};
+  vkGetPhysicalDeviceFormatProperties(context.PhysicalDevice(), image.Format(), &properties);
+  const VkFormatFeatureFlags features = image.Tiling() == VK_IMAGE_TILING_LINEAR
+                                            ? properties.linearTilingFeatures
+                                            : properties.optimalTilingFeatures;
+  VkFormatFeatureFlags required_features =
+      static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+      | static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_DST_BIT);
+  if (filter == VK_FILTER_LINEAR) {
+    required_features |=
+        static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+  }
+  if ((features & required_features) != required_features) {
+    ReportError("GenerateMipmaps: image format {} does not support required blit features",
+                static_cast<std::uint32_t>(image.Format()));
+    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+  }
+
+  return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+    CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage::kAllCommands,
+                    access::kMemoryRead | access::kMemoryWrite, stage::kTransfer,
+                    access::kTransferRead, 0, 1, 0, array_layers);
+    CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
+                    stage::kTransfer, access::kTransferWrite, 1, mip_levels - 1, 0, array_layers);
+
+    VkExtent3D src_extent = image.Extent();
+    for (std::uint32_t level = 1; level < mip_levels; ++level) {
+      const VkExtent3D dst_extent{
+          .width = std::max(1U, src_extent.width / 2U),
+          .height = std::max(1U, src_extent.height / 2U),
+          .depth = std::max(1U, src_extent.depth / 2U),
+      };
+      for (std::uint32_t layer = 0; layer < array_layers; ++layer) {
+        const VkImageBlit region{
+            .srcSubresource =
+                {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = level - 1,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                },
+            .srcOffsets = {{0, 0, 0},
+                           {static_cast<std::int32_t>(src_extent.width),
+                            static_cast<std::int32_t>(src_extent.height),
+                            static_cast<std::int32_t>(src_extent.depth)}},
+            .dstSubresource =
+                {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = level,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                },
+            .dstOffsets = {{0, 0, 0},
+                           {static_cast<std::int32_t>(dst_extent.width),
+                            static_cast<std::int32_t>(dst_extent.height),
+                            static_cast<std::int32_t>(dst_extent.depth)}},
+        };
+        CmdBlitImage(cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.Handle(),
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, filter);
+      }
+      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      stage::kTransfer, access::kTransferWrite, stage::kTransfer,
+                      access::kTransferRead, level, 1, 0, array_layers);
+      src_extent = dst_extent;
+    }
+    if (final_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, final_layout, stage::kTransfer,
+                      access::kTransferRead | access::kTransferWrite,
+                      stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
+                      access::kMemoryRead | access::kMemoryWrite, 0, mip_levels, 0, array_layers);
+    }
+  });
 }
 
 }  // namespace vkw

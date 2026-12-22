@@ -137,6 +137,9 @@ class Image final {
       allocation_ = std::exchange(other.allocation_, nullptr);
       format_ = std::exchange(other.format_, VK_FORMAT_UNDEFINED);
       extent_ = std::exchange(other.extent_, VkExtent3D{});
+      image_type_ = std::exchange(other.image_type_, VK_IMAGE_TYPE_2D);
+      tiling_ = std::exchange(other.tiling_, VK_IMAGE_TILING_OPTIMAL);
+      samples_ = std::exchange(other.samples_, VK_SAMPLE_COUNT_1_BIT);
       mip_levels_ = std::exchange(other.mip_levels_, 0);
       array_layers_ = std::exchange(other.array_layers_, 0);
       usage_ = std::exchange(other.usage_, 0);
@@ -155,6 +158,9 @@ class Image final {
     allocation_ = nullptr;
     format_ = VK_FORMAT_UNDEFINED;
     extent_ = {};
+    image_type_ = VK_IMAGE_TYPE_2D;
+    tiling_ = VK_IMAGE_TILING_OPTIMAL;
+    samples_ = VK_SAMPLE_COUNT_1_BIT;
     mip_levels_ = 0;
     array_layers_ = 0;
     usage_ = 0;
@@ -173,6 +179,21 @@ class Image final {
   [[nodiscard]]
   auto Extent() const -> VkExtent3D {
     return extent_;
+  }
+
+  [[nodiscard]]
+  auto ImageType() const -> VkImageType {
+    return image_type_;
+  }
+
+  [[nodiscard]]
+  auto Tiling() const -> VkImageTiling {
+    return tiling_;
+  }
+
+  [[nodiscard]]
+  auto Samples() const -> VkSampleCountFlagBits {
+    return samples_;
   }
 
   [[nodiscard]]
@@ -197,13 +218,17 @@ class Image final {
   friend class Allocator;
 
   Image(VmaAllocator allocator, VkImage image, VmaAllocation allocation, VkFormat format,
-        VkExtent3D extent, std::uint32_t mip_levels, std::uint32_t array_layers,
+        VkExtent3D extent, VkImageType image_type, VkImageTiling tiling,
+        VkSampleCountFlagBits samples, std::uint32_t mip_levels, std::uint32_t array_layers,
         VkImageUsageFlags usage) noexcept
       : allocator_(allocator),
         image_(image),
         allocation_(allocation),
         format_(format),
         extent_(extent),
+        image_type_(image_type),
+        tiling_(tiling),
+        samples_(samples),
         mip_levels_(mip_levels),
         array_layers_(array_layers),
         usage_(usage) {}
@@ -213,6 +238,9 @@ class Image final {
   VmaAllocation allocation_ = nullptr;
   VkFormat format_ = VK_FORMAT_UNDEFINED;
   VkExtent3D extent_{};
+  VkImageType image_type_ = VK_IMAGE_TYPE_2D;
+  VkImageTiling tiling_ = VK_IMAGE_TILING_OPTIMAL;
+  VkSampleCountFlagBits samples_ = VK_SAMPLE_COUNT_1_BIT;
   std::uint32_t mip_levels_ = 0;
   std::uint32_t array_layers_ = 0;
   VkImageUsageFlags usage_ = 0;
@@ -395,5 +423,23 @@ auto UploadImageData(const Context &context, Allocator &allocator, VkImage image
                      std::span<const std::byte> data,
                      VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
                      bool allow_host_copy = false) -> VkResult;
+
+// Full mip chain level count: floor(log2(max(width, height, depth))) + 1.
+[[nodiscard]]
+auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth = 1)
+    -> std::uint32_t;
+
+// Generates mip levels 1..N-1 of a color image by blitting each level from the
+// previous one. The image must be single-sampled and created with
+// VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT.
+// `initial_layout` is the current layout of mip 0; remaining mip levels are
+// treated as UNDEFINED. On success all levels are left in `final_layout`.
+// For VK_FILTER_LINEAR the format must support linear filtering; unsupported
+// formats return VK_ERROR_FORMAT_NOT_SUPPORTED. Single-level images only
+// perform the layout transition (if any).
+auto GenerateMipmaps(const Context &context, const Image &image,
+                     VkImageLayout initial_layout = VK_IMAGE_LAYOUT_GENERAL,
+                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
+                     VkFilter filter = VK_FILTER_LINEAR) -> VkResult;
 
 }  // namespace vkw

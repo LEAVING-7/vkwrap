@@ -143,26 +143,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   if (!reflection.Validate(set_layouts, pipeline_layout)) {
     return false;
   }
-
-  const VkVertexInputBindingDescription vertex_binding{
-      .binding = 0,
-      .stride = sizeof(vkw::example::SceneVertex),
-      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
-  };
-  const std::array<VkVertexInputAttributeDescription, 3> vertex_attributes = {{
-      {.location = 0,
-       .binding = 0,
-       .format = VK_FORMAT_R32G32B32_SFLOAT,
-       .offset = static_cast<std::uint32_t>(offsetof(vkw::example::SceneVertex, position))},
-      {.location = 1,
-       .binding = 0,
-       .format = VK_FORMAT_R32G32B32_SFLOAT,
-       .offset = static_cast<std::uint32_t>(offsetof(vkw::example::SceneVertex, normal))},
-      {.location = 2,
-       .binding = 0,
-       .format = VK_FORMAT_R32G32_SFLOAT,
-       .offset = static_cast<std::uint32_t>(offsetof(vkw::example::SceneVertex, uv))},
-  }};
+  if (!reflection.ValidateVertexInput(reflection.VertexInputBindings(),
+                                      reflection.VertexInputAttributes())) {
+    return false;
+  }
 
   const std::array<VkFormat, 1> color_formats = {swapchain.Format()};
   vkw::GraphicsPipeline pipeline;
@@ -176,8 +160,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           .DepthCompareOp(VK_COMPARE_OP_LESS)
           .CullMode(VK_CULL_MODE_NONE)
           .AlphaBlend(true)
-          .VertexInput(std::span<const VkVertexInputBindingDescription>(&vertex_binding, 1),
-                       std::span<const VkVertexInputAttributeDescription>(vertex_attributes))
+          .VertexInput(reflection.VertexInputBindings(), reflection.VertexInputAttributes())
           .DynamicState(VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE)
           .Build(context, pipeline)
       != VK_SUCCESS) {

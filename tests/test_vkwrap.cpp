@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <source_location>
@@ -561,23 +562,48 @@ auto TestVertexInputModes() -> void {
   REQUIRE_OK(layout.Init(context.Device()));
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
 
-  const VkVertexInputBindingDescription binding{
+  vkw::ShaderReflection vert_reflection;
+  REQUIRE_TRUE(vert_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv));
+  REQUIRE_TRUE(vert_reflection.VertexInputs().size() == 2);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[0].location == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[0].format == VK_FORMAT_R32G32_SFLOAT);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[0].byte_size == 8);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[1].location == 1);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[1].format == VK_FORMAT_R32G32B32_SFLOAT);
+  REQUIRE_TRUE(vert_reflection.VertexInputs()[1].byte_size == 12);
+  REQUIRE_TRUE(vert_reflection.VertexInputBindings().size() == 1);
+  REQUIRE_TRUE(vert_reflection.VertexInputBindings()[0].binding == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputBindings()[0].stride == sizeof(VertexColor));
+  REQUIRE_TRUE(vert_reflection.VertexInputBindings()[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes().size() == 2);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[0].location == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[0].binding == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[0].format == VK_FORMAT_R32G32_SFLOAT);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[0].offset == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[1].location == 1);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[1].binding == 0);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[1].format == VK_FORMAT_R32G32B32_SFLOAT);
+  REQUIRE_TRUE(vert_reflection.VertexInputAttributes()[1].offset == 8);
+  REQUIRE_TRUE(vert_reflection.ValidateVertexInput(vert_reflection.VertexInputBindings(),
+                                                   vert_reflection.VertexInputAttributes()));
+
+  const VkVertexInputAttributeDescription wrong_format_attribute{
+      .location = 0,
       .binding = 0,
-      .stride = sizeof(VertexColor),
-      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      .format = VK_FORMAT_R32_SFLOAT,
+      .offset = 0,
   };
-  const std::array<VkVertexInputAttributeDescription, 2> attributes = {{
-      {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0},
-      {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 8},
-  }};
+  REQUIRE_TRUE(!vert_reflection.ValidateVertexInput(
+      vert_reflection.VertexInputBindings(),
+      std::span<const VkVertexInputAttributeDescription>(&wrong_format_attribute, 1)));
 
   vkw::GraphicsPipeline static_pipeline;
-  REQUIRE_OK(
-      (vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
-           .ColorFormats(color_formats)
-           .VertexInput(std::span<const VkVertexInputBindingDescription>(&binding, 1), attributes)
-           .DynamicState(VK_DYNAMIC_STATE_CULL_MODE)
-           .Build(context, static_pipeline)));
+  REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
+                  .ColorFormats(color_formats)
+                  .VertexInput(vert_reflection.VertexInputBindings(),
+                               vert_reflection.VertexInputAttributes())
+                  .DynamicState(VK_DYNAMIC_STATE_CULL_MODE)
+                  .Build(context, static_pipeline)));
   REQUIRE_TRUE(!static_pipeline.UsesDynamicVertexInput());
 
   vkw::GraphicsPipeline dynamic_pipeline;
@@ -824,6 +850,188 @@ auto TestEnumerateVector() -> void {
   REQUIRE_TRUE(queue_families.size() == context.QueueFamilies().size());
 }
 
+auto TestGenerateMipmaps() -> void {
+  PrintLine("test: mipmap generation");
+  REQUIRE_TRUE(vkw::MipLevelCount(1, 1) == 1);
+  REQUIRE_TRUE(vkw::MipLevelCount(4, 4) == 3);
+  REQUIRE_TRUE(vkw::MipLevelCount(5, 3) == 3);
+
+  vkw::Context context;
+  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(context));
+
+  constexpr std::uint32_t kWidth = 4;
+  constexpr std::uint32_t kHeight = 4;
+  constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  const std::uint32_t mip_levels = vkw::MipLevelCount(kWidth, kHeight);
+  REQUIRE_TRUE(mip_levels == 3);
+
+  const VkImageCreateInfo image_info{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = kFormat,
+      .extent = {.width = kWidth, .height = kHeight, .depth = 1},
+      .mipLevels = mip_levels,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT)
+               | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+               | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  vkw::Image image = allocator.CreateImage(image_info);
+  REQUIRE_TRUE(image.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(image.MipLevels() == mip_levels);
+  REQUIRE_TRUE(image.ImageType() == VK_IMAGE_TYPE_2D);
+  REQUIRE_TRUE(image.Tiling() == VK_IMAGE_TILING_OPTIMAL);
+  REQUIRE_TRUE(image.Samples() == VK_SAMPLE_COUNT_1_BIT);
+
+  std::array<std::uint8_t, kWidth * kHeight * 4> pixels{};
+  for (std::size_t i = 0; i < pixels.size(); i += 4) {
+    pixels[i + 0] = 80;
+    pixels[i + 1] = 120;
+    pixels[i + 2] = 200;
+    pixels[i + 3] = 255;
+  }
+  REQUIRE_OK(vkw::UploadImageData(context, allocator, image, {.width = kWidth, .height = kHeight},
+                                  std::as_bytes(std::span(pixels)), VK_IMAGE_LAYOUT_GENERAL));
+  REQUIRE_OK(
+      vkw::GenerateMipmaps(context, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL));
+
+  vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = 4,
+      .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO,
+      .flags = static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT)
+               | static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_MAPPED_BIT),
+  });
+  REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
+  REQUIRE_OK(vkw::ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
+    vkw::CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkw::stage::kAllCommands,
+                         vkw::access::kMemoryRead | vkw::access::kMemoryWrite,
+                         vkw::stage::kTransfer, vkw::access::kTransferRead, 2, 1, 0, 1);
+    const VkBufferImageCopy region{
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .mipLevel = 2,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {.width = 1, .height = 1, .depth = 1},
+    };
+    vkw::CmdCopyImageToBuffer(cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              readback.Handle(), region);
+  }));
+  REQUIRE_TRUE(readback.Invalidate());
+  const auto *rgba = static_cast<const std::uint8_t *>(readback.Mapped());
+  REQUIRE_TRUE(rgba != nullptr);
+  REQUIRE_TRUE(rgba[0] >= 79 && rgba[0] <= 81);
+  REQUIRE_TRUE(rgba[1] >= 119 && rgba[1] <= 121);
+  REQUIRE_TRUE(rgba[2] >= 199 && rgba[2] <= 201);
+  REQUIRE_TRUE(rgba[3] >= 254);
+}
+
+auto TestSpecializationConstants() -> void {
+  PrintLine("test: specialization constants reflection");
+  const std::vector<std::uint32_t> spirv =
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "spec_constants.vert.spv");
+  REQUIRE_TRUE(!spirv.empty());
+  vkw::ShaderReflection reflection;
+  REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, spirv));
+  const std::span<const vkw::ReflectedSpecializationConstant> constants =
+      reflection.SpecializationConstants();
+  REQUIRE_TRUE(constants.size() == 4);
+  REQUIRE_TRUE(constants[0].constant_id == 0);
+  REQUIRE_TRUE(constants[1].constant_id == 5);
+  REQUIRE_TRUE(constants[2].constant_id == 7);
+  REQUIRE_TRUE(constants[3].constant_id == 9);
+  REQUIRE_TRUE(reflection.SpecializationConstants(VK_SHADER_STAGE_VERTEX_BIT).size() == 4);
+  REQUIRE_TRUE(reflection.SpecializationConstants(VK_SHADER_STAGE_FRAGMENT_BIT).empty());
+
+  const auto find = [&](std::uint32_t constant_id) -> const vkw::ReflectedSpecializationConstant * {
+    for (const vkw::ReflectedSpecializationConstant &constant : constants) {
+      if (constant.constant_id == constant_id) {
+        return &constant;
+      }
+    }
+    return nullptr;
+  };
+
+  const auto *enabled = find(0);
+  REQUIRE_TRUE(enabled != nullptr);
+  REQUIRE_TRUE(enabled->type == vkw::SpecializationConstantType::Bool);
+  REQUIRE_TRUE(enabled->data_size == 4);
+  REQUIRE_TRUE(enabled->stage_flags == VK_SHADER_STAGE_VERTEX_BIT);
+  REQUIRE_TRUE(enabled->default_value != nullptr);
+  REQUIRE_TRUE(enabled->name != nullptr && std::strcmp(enabled->name, "kEnabled") == 0);
+  std::uint32_t enabled_value = 0;
+  std::memcpy(&enabled_value, enabled->default_value, sizeof(enabled_value));
+  REQUIRE_TRUE(enabled_value != 0);
+
+  const auto *flags = find(5);
+  REQUIRE_TRUE(flags != nullptr);
+  REQUIRE_TRUE(flags->type == vkw::SpecializationConstantType::Uint);
+  REQUIRE_TRUE(flags->data_size == 4);
+  std::uint32_t flags_value = 0;
+  std::memcpy(&flags_value, flags->default_value, sizeof(flags_value));
+  REQUIRE_TRUE(flags_value == 3);
+
+  const auto *scale = find(7);
+  REQUIRE_TRUE(scale != nullptr);
+  REQUIRE_TRUE(scale->type == vkw::SpecializationConstantType::Int);
+  REQUIRE_TRUE(scale->data_size == 4);
+  std::int32_t scale_value = 0;
+  std::memcpy(&scale_value, scale->default_value, sizeof(scale_value));
+  REQUIRE_TRUE(scale_value == 2);
+
+  const auto *offset = find(9);
+  REQUIRE_TRUE(offset != nullptr);
+  REQUIRE_TRUE(offset->type == vkw::SpecializationConstantType::Float);
+  REQUIRE_TRUE(offset->data_size == 4);
+  float offset_value = 0.0F;
+  std::memcpy(&offset_value, offset->default_value, sizeof(offset_value));
+  REQUIRE_TRUE(offset_value == 0.25F);
+
+  REQUIRE_TRUE(reflection.ValidateSpecialization(VK_SHADER_STAGE_VERTEX_BIT, nullptr));
+
+  const float override_offset = 0.75F;
+  const std::array<VkSpecializationMapEntry, 1> entries = {{
+      {.constantID = 9, .offset = 0, .size = sizeof(float)},
+  }};
+  const VkSpecializationInfo info{
+      .mapEntryCount = static_cast<std::uint32_t>(entries.size()),
+      .pMapEntries = entries.data(),
+      .dataSize = sizeof(override_offset),
+      .pData = &override_offset,
+  };
+  REQUIRE_TRUE(reflection.ValidateSpecialization(VK_SHADER_STAGE_VERTEX_BIT, &info));
+
+  const VkSpecializationMapEntry wrong_size{
+      .constantID = 9,
+      .offset = 0,
+      .size = 2,
+  };
+  REQUIRE_TRUE(!reflection.ValidateSpecialization(
+      VK_SHADER_STAGE_VERTEX_BIT, std::span<const VkSpecializationMapEntry>(&wrong_size, 1),
+      std::as_bytes(std::span(&override_offset, 1))));
+
+  const std::uint32_t unknown_value = 1;
+  const VkSpecializationMapEntry unknown_constant{
+      .constantID = 42,
+      .offset = 0,
+      .size = 4,
+  };
+  REQUIRE_TRUE(!reflection.ValidateSpecialization(
+      VK_SHADER_STAGE_VERTEX_BIT, std::span<const VkSpecializationMapEntry>(&unknown_constant, 1),
+      std::as_bytes(std::span(&unknown_value, 1))));
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -834,6 +1042,8 @@ auto main() -> int {
   TestFrameSync();
   TestContextQueueSelection();
   TestEnumerateVector();
+  TestGenerateMipmaps();
+  TestSpecializationConstants();
   if (g_failures != 0) {
     PrintError("{} check(s) failed", g_failures);
     return 1;

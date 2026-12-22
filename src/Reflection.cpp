@@ -90,6 +90,87 @@ auto IsSupportedDescriptorType(SpvReflectDescriptorType type) -> bool {
                     SPV_REFLECT_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
 }
 
+auto VertexFormatSize(VkFormat format) -> std::uint32_t {
+  switch (format) {
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16_SFLOAT:
+      return 2;
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16_SFLOAT:
+      return 4;
+    case VK_FORMAT_R16G16B16_UINT:
+    case VK_FORMAT_R16G16B16_SINT:
+    case VK_FORMAT_R16G16B16_SFLOAT:
+      return 6;
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return 8;
+    case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32_SFLOAT:
+      return 4;
+    case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R32G32_SFLOAT:
+      return 8;
+    case VK_FORMAT_R32G32B32_UINT:
+    case VK_FORMAT_R32G32B32_SINT:
+    case VK_FORMAT_R32G32B32_SFLOAT:
+      return 12;
+    case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_R32G32B32A32_SINT:
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return 16;
+    case VK_FORMAT_R64_UINT:
+    case VK_FORMAT_R64_SINT:
+    case VK_FORMAT_R64_SFLOAT:
+      return 8;
+    case VK_FORMAT_R64G64_UINT:
+    case VK_FORMAT_R64G64_SINT:
+    case VK_FORMAT_R64G64_SFLOAT:
+      return 16;
+    case VK_FORMAT_R64G64B64_UINT:
+    case VK_FORMAT_R64G64B64_SINT:
+    case VK_FORMAT_R64G64B64_SFLOAT:
+      return 24;
+    case VK_FORMAT_R64G64B64A64_UINT:
+    case VK_FORMAT_R64G64B64A64_SINT:
+    case VK_FORMAT_R64G64B64A64_SFLOAT:
+      return 32;
+    default:
+      return 0;
+  }
+}
+
+void BuildPackedVertexInput(const std::vector<ReflectedVertexInput> &inputs,
+                            std::vector<VkVertexInputBindingDescription> &bindings,
+                            std::vector<VkVertexInputAttributeDescription> &attributes) {
+  bindings.clear();
+  attributes.clear();
+  if (inputs.empty()) {
+    return;
+  }
+  attributes.reserve(inputs.size());
+  std::uint32_t offset = 0;
+  for (const ReflectedVertexInput &input : inputs) {
+    attributes.push_back(VkVertexInputAttributeDescription{
+        .location = input.location,
+        .binding = 0,
+        .format = input.format,
+        .offset = offset,
+    });
+    offset += input.byte_size;
+  }
+  bindings.push_back(VkVertexInputBindingDescription{
+      .binding = 0,
+      .stride = offset,
+      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+  });
+}
+
 void CollectPushConstantSpan(const SpvReflectBlockVariable &block, std::uint32_t &min_offset,
                              std::uint32_t &max_end) {
   if (block.member_count == 0) {
@@ -226,6 +307,53 @@ auto EnumerateEntryPointPushConstants(const SpvReflectShaderModule &module, cons
   return true;
 }
 
+auto EnumerateEntryPointInputVariables(const SpvReflectShaderModule &module,
+                                       const char *entry_point,
+                                       std::vector<SpvReflectInterfaceVariable *> &out) -> bool {
+  std::uint32_t count = 0;
+  SpvReflectResult result =
+      spvReflectEnumerateEntryPointInputVariables(&module, entry_point, &count, nullptr);
+  if (result != SPV_REFLECT_RESULT_SUCCESS) {
+    ReportError("spvReflectEnumerateEntryPointInputVariables failed ({})",
+                ReflectResultName(result));
+    return false;
+  }
+  out.resize(count);
+  if (count == 0) {
+    return true;
+  }
+  result = spvReflectEnumerateEntryPointInputVariables(&module, entry_point, &count, out.data());
+  if (result != SPV_REFLECT_RESULT_SUCCESS) {
+    ReportError("spvReflectEnumerateEntryPointInputVariables failed ({})",
+                ReflectResultName(result));
+    return false;
+  }
+  return true;
+}
+
+auto EnumerateSpecializationConstants(const SpvReflectShaderModule &module,
+                                      std::vector<SpvReflectSpecializationConstant *> &out)
+    -> bool {
+  std::uint32_t count = 0;
+  SpvReflectResult result = spvReflectEnumerateSpecializationConstants(&module, &count, nullptr);
+  if (result != SPV_REFLECT_RESULT_SUCCESS) {
+    ReportError("spvReflectEnumerateSpecializationConstants failed ({})",
+                ReflectResultName(result));
+    return false;
+  }
+  out.resize(count);
+  if (count == 0) {
+    return true;
+  }
+  result = spvReflectEnumerateSpecializationConstants(&module, &count, out.data());
+  if (result != SPV_REFLECT_RESULT_SUCCESS) {
+    ReportError("spvReflectEnumerateSpecializationConstants failed ({})",
+                ReflectResultName(result));
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 struct ShaderReflection::Impl final {
@@ -261,6 +389,10 @@ struct ShaderReflection::Impl final {
   std::vector<std::vector<VkDescriptorSetLayoutBinding>> set_bindings;
   std::vector<PushConstantRequirement> push_constant_requirements;
   std::vector<VkPushConstantRange> push_constant_ranges;
+  std::vector<ReflectedVertexInput> vertex_inputs;
+  std::vector<VkVertexInputBindingDescription> vertex_bindings;
+  std::vector<VkVertexInputAttributeDescription> vertex_attributes;
+  std::vector<ReflectedSpecializationConstant> specialization_constants;
 };
 
 ShaderReflection::ShaderReflection() : impl_(new Impl()) {}
@@ -397,6 +529,114 @@ auto ShaderReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std
     });
   }
 
+  std::vector<ReflectedVertexInput> next_vertex_inputs = impl_->vertex_inputs;
+  if ((requested_stage & static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT)) != 0) {
+    std::vector<SpvReflectInterfaceVariable *> raw_inputs;
+    if (!EnumerateEntryPointInputVariables(module.value, entry_point, raw_inputs)) {
+      return false;
+    }
+    for (const SpvReflectInterfaceVariable *raw : raw_inputs) {
+      if (raw == nullptr) {
+        continue;
+      }
+      if ((raw->decoration_flags & SPV_REFLECT_DECORATION_BUILT_IN) != 0 || raw->built_in >= 0) {
+        continue;
+      }
+      if (raw->location == kInvalidBinding) {
+        ReportError("SPIR-V reflection: vertex input '{}' has no location",
+                    raw->name != nullptr ? raw->name : "<unnamed>");
+        return false;
+      }
+      const auto format = static_cast<VkFormat>(raw->format);
+      const std::uint32_t byte_size = VertexFormatSize(format);
+      if (format == VK_FORMAT_UNDEFINED || byte_size == 0) {
+        ReportError(
+            "SPIR-V reflection: unsupported vertex input format at location {} for stage "
+            "0x{:X}",
+            raw->location, static_cast<unsigned>(requested_stage));
+        return false;
+      }
+      const auto existing = std::find_if(
+          next_vertex_inputs.begin(), next_vertex_inputs.end(),
+          [&](const ReflectedVertexInput &input) { return input.location == raw->location; });
+      if (existing != next_vertex_inputs.end()) {
+        ReportError("SPIR-V reflection: duplicate vertex input location {}", raw->location);
+        return false;
+      }
+      next_vertex_inputs.push_back(ReflectedVertexInput{
+          .location = raw->location,
+          .format = format,
+          .byte_size = byte_size,
+          .name = raw->name,
+      });
+    }
+    std::sort(next_vertex_inputs.begin(), next_vertex_inputs.end(),
+              [](const ReflectedVertexInput &a, const ReflectedVertexInput &b) {
+                return a.location < b.location;
+              });
+  }
+
+  std::vector<ReflectedSpecializationConstant> next_specialization_constants =
+      impl_->specialization_constants;
+  std::vector<SpvReflectSpecializationConstant *> raw_specialization_constants;
+  if (!EnumerateSpecializationConstants(module.value, raw_specialization_constants)) {
+    return false;
+  }
+  for (const SpvReflectSpecializationConstant *raw : raw_specialization_constants) {
+    if (raw == nullptr) {
+      continue;
+    }
+    if (raw->type_description == nullptr || raw->default_value == nullptr
+        || raw->default_value_size == 0) {
+      ReportError("SPIR-V reflection: unsupported specialization constant '{}'",
+                  raw->name != nullptr ? raw->name : "<unnamed>");
+      return false;
+    }
+    SpecializationConstantType type = SpecializationConstantType::Bool;
+    const SpvReflectTypeFlags type_flags = raw->type_description->type_flags;
+    if ((type_flags & SPV_REFLECT_TYPE_FLAG_BOOL) != 0) {
+      type = SpecializationConstantType::Bool;
+    } else if ((type_flags & SPV_REFLECT_TYPE_FLAG_FLOAT) != 0) {
+      type = SpecializationConstantType::Float;
+    } else if ((type_flags & SPV_REFLECT_TYPE_FLAG_INT) != 0) {
+      type = raw->type_description->traits.numeric.scalar.signedness != 0
+                 ? SpecializationConstantType::Int
+                 : SpecializationConstantType::Uint;
+    } else {
+      ReportError("SPIR-V reflection: unsupported specialization constant type for '{}'",
+                  raw->name != nullptr ? raw->name : "<unnamed>");
+      return false;
+    }
+    const auto duplicate =
+        std::find_if(next_specialization_constants.begin(), next_specialization_constants.end(),
+                     [&](const ReflectedSpecializationConstant &constant) {
+                       return constant.constant_id == raw->constant_id
+                              && (constant.stage_flags & requested_stage) != 0;
+                     });
+    if (duplicate != next_specialization_constants.end()) {
+      ReportError("SPIR-V reflection: duplicate specialization constant ID {} for stage 0x{:X}",
+                  raw->constant_id, static_cast<unsigned>(requested_stage));
+      return false;
+    }
+    next_specialization_constants.push_back(ReflectedSpecializationConstant{
+        .constant_id = raw->constant_id,
+        .data_size = raw->default_value_size,
+        .type = type,
+        .stage_flags = requested_stage,
+        .name = raw->name,
+        .default_value = raw->default_value,
+    });
+  }
+  std::sort(next_specialization_constants.begin(), next_specialization_constants.end(),
+            [](const ReflectedSpecializationConstant &a, const ReflectedSpecializationConstant &b) {
+              return a.stage_flags != b.stage_flags ? a.stage_flags < b.stage_flags
+                                                    : a.constant_id < b.constant_id;
+            });
+
+  std::vector<VkVertexInputBindingDescription> next_vertex_bindings;
+  std::vector<VkVertexInputAttributeDescription> next_vertex_attributes;
+  BuildPackedVertexInput(next_vertex_inputs, next_vertex_bindings, next_vertex_attributes);
+
   std::vector<std::vector<VkDescriptorSetLayoutBinding>> next_set_bindings =
       BuildSetBindings(next_bindings);
   std::vector<VkPushConstantRange> next_push_ranges =
@@ -406,6 +646,10 @@ auto ShaderReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std
   impl_->set_bindings = std::move(next_set_bindings);
   impl_->push_constant_requirements = std::move(next_push_requirements);
   impl_->push_constant_ranges = std::move(next_push_ranges);
+  impl_->vertex_inputs = std::move(next_vertex_inputs);
+  impl_->vertex_bindings = std::move(next_vertex_bindings);
+  impl_->vertex_attributes = std::move(next_vertex_attributes);
+  impl_->specialization_constants = std::move(next_specialization_constants);
   impl_->modules.push_back(std::move(module));
   return true;
 }
@@ -418,6 +662,10 @@ void ShaderReflection::Reset() {
   impl_->set_bindings.clear();
   impl_->push_constant_requirements.clear();
   impl_->push_constant_ranges.clear();
+  impl_->vertex_inputs.clear();
+  impl_->vertex_bindings.clear();
+  impl_->vertex_attributes.clear();
+  impl_->specialization_constants.clear();
   impl_->modules.clear();
 }
 
@@ -441,6 +689,177 @@ auto ShaderReflection::DescriptorSetBindings(std::uint32_t set) const
 auto ShaderReflection::PushConstantRanges() const -> std::span<const VkPushConstantRange> {
   return impl_ != nullptr ? std::span<const VkPushConstantRange>(impl_->push_constant_ranges)
                           : std::span<const VkPushConstantRange>{};
+}
+
+auto ShaderReflection::VertexInputs() const -> std::span<const ReflectedVertexInput> {
+  return impl_ != nullptr ? std::span<const ReflectedVertexInput>(impl_->vertex_inputs)
+                          : std::span<const ReflectedVertexInput>{};
+}
+
+auto ShaderReflection::VertexInputBindings() const
+    -> std::span<const VkVertexInputBindingDescription> {
+  return impl_ != nullptr ? std::span<const VkVertexInputBindingDescription>(impl_->vertex_bindings)
+                          : std::span<const VkVertexInputBindingDescription>{};
+}
+
+auto ShaderReflection::VertexInputAttributes() const
+    -> std::span<const VkVertexInputAttributeDescription> {
+  return impl_ != nullptr
+             ? std::span<const VkVertexInputAttributeDescription>(impl_->vertex_attributes)
+             : std::span<const VkVertexInputAttributeDescription>{};
+}
+
+auto ShaderReflection::ValidateVertexInput(
+    std::span<const VkVertexInputBindingDescription> bindings,
+    std::span<const VkVertexInputAttributeDescription> attributes) const -> bool {
+  if (impl_ == nullptr) {
+    return true;
+  }
+  for (const ReflectedVertexInput &required : impl_->vertex_inputs) {
+    const VkVertexInputAttributeDescription *attribute = nullptr;
+    for (const VkVertexInputAttributeDescription &candidate : attributes) {
+      if (candidate.location == required.location) {
+        attribute = &candidate;
+        break;
+      }
+    }
+    if (attribute == nullptr) {
+      ReportError("shader reflection: vertex input location {} ({}) is missing from attributes",
+                  required.location, string_VkFormat(required.format));
+      return false;
+    }
+    if (attribute->format != required.format) {
+      ReportError(
+          "shader reflection: vertex input location {} format mismatch (shader {}, layout {})",
+          required.location, string_VkFormat(required.format), string_VkFormat(attribute->format));
+      return false;
+    }
+    const VkVertexInputBindingDescription *binding = nullptr;
+    for (const VkVertexInputBindingDescription &candidate : bindings) {
+      if (candidate.binding == attribute->binding) {
+        binding = &candidate;
+        break;
+      }
+    }
+    if (binding == nullptr) {
+      ReportError("shader reflection: vertex input location {} references missing binding {}",
+                  required.location, attribute->binding);
+      return false;
+    }
+    if (binding->stride == 0) {
+      ReportError("shader reflection: vertex binding {} has zero stride", binding->binding);
+      return false;
+    }
+    const std::uint64_t attribute_end =
+        static_cast<std::uint64_t>(attribute->offset) + required.byte_size;
+    if (attribute_end > binding->stride) {
+      ReportError(
+          "shader reflection: vertex input location {} range [offset={}, size={}) exceeds "
+          "binding {} stride {}",
+          required.location, attribute->offset, required.byte_size, binding->binding,
+          binding->stride);
+      return false;
+    }
+  }
+  return true;
+}
+
+auto ShaderReflection::SpecializationConstants() const
+    -> std::span<const ReflectedSpecializationConstant> {
+  return impl_ != nullptr
+             ? std::span<const ReflectedSpecializationConstant>(impl_->specialization_constants)
+             : std::span<const ReflectedSpecializationConstant>{};
+}
+
+auto ShaderReflection::SpecializationConstants(VkShaderStageFlagBits stage) const
+    -> std::span<const ReflectedSpecializationConstant> {
+  if (impl_ == nullptr) {
+    return {};
+  }
+  const auto stage_flags = static_cast<VkShaderStageFlags>(stage);
+  const auto begin = std::lower_bound(
+      impl_->specialization_constants.begin(), impl_->specialization_constants.end(), stage_flags,
+      [](const ReflectedSpecializationConstant &constant, VkShaderStageFlags value) {
+        return constant.stage_flags < value;
+      });
+  const auto end = std::upper_bound(
+      begin, impl_->specialization_constants.end(), stage_flags,
+      [](VkShaderStageFlags value, const ReflectedSpecializationConstant &constant) {
+        return value < constant.stage_flags;
+      });
+  return std::span<const ReflectedSpecializationConstant>(begin, end);
+}
+
+auto ShaderReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
+                                              const VkSpecializationInfo *specialization) const
+    -> bool {
+  if (specialization == nullptr) {
+    return true;
+  }
+  if (specialization->mapEntryCount > 0 && specialization->pMapEntries == nullptr) {
+    ReportError("shader reflection: specialization info has entries but no map entries");
+    return false;
+  }
+  if (specialization->dataSize > 0 && specialization->pData == nullptr) {
+    ReportError("shader reflection: specialization info has dataSize but no data pointer");
+    return false;
+  }
+  const std::span<const VkSpecializationMapEntry> entries =
+      specialization->mapEntryCount == 0
+          ? std::span<const VkSpecializationMapEntry>{}
+          : std::span<const VkSpecializationMapEntry>(specialization->pMapEntries,
+                                                      specialization->mapEntryCount);
+  const std::span<const std::byte> data =
+      specialization->dataSize == 0
+          ? std::span<const std::byte>{}
+          : std::span<const std::byte>(static_cast<const std::byte *>(specialization->pData),
+                                       specialization->dataSize);
+  return ValidateSpecialization(stage, entries, data);
+}
+
+auto ShaderReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
+                                              std::span<const VkSpecializationMapEntry> entries,
+                                              std::span<const std::byte> data) const -> bool {
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    const VkSpecializationMapEntry &entry = entries[i];
+    for (std::size_t j = 0; j < i; ++j) {
+      if (entries[j].constantID == entry.constantID) {
+        ReportError("shader reflection: duplicate specialization constant ID {} for stage 0x{:X}",
+                    entry.constantID, static_cast<unsigned>(stage));
+        return false;
+      }
+    }
+    const std::uint64_t entry_end = static_cast<std::uint64_t>(entry.offset) + entry.size;
+    if (entry_end > data.size()) {
+      ReportError(
+          "shader reflection: specialization constant {} range [offset={}, size={}) exceeds "
+          "data size {}",
+          entry.constantID, entry.offset, entry.size, data.size());
+      return false;
+    }
+    const ReflectedSpecializationConstant *found = nullptr;
+    if (impl_ != nullptr) {
+      const auto stage_flags = static_cast<VkShaderStageFlags>(stage);
+      for (const ReflectedSpecializationConstant &constant : impl_->specialization_constants) {
+        if (constant.constant_id == entry.constantID && (constant.stage_flags & stage_flags) != 0) {
+          found = &constant;
+          break;
+        }
+      }
+    }
+    if (found == nullptr) {
+      ReportError("shader reflection: stage 0x{:X} has no specialization constant {}",
+                  static_cast<unsigned>(stage), entry.constantID);
+      return false;
+    }
+    if (entry.size != found->data_size) {
+      ReportError(
+          "shader reflection: specialization constant {} size mismatch (layout {}, shader {})",
+          entry.constantID, entry.size, found->data_size);
+      return false;
+    }
+  }
+  return true;
 }
 
 auto ShaderReflection::InitDescriptorSetLayout(

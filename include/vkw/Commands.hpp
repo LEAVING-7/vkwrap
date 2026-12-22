@@ -285,6 +285,19 @@ inline void CmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout
   CmdCopyImageToBuffer(cmd, src, src_layout, dst, regions);
 }
 
+inline void CmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+                         VkImageLayout dst_layout, std::span<const VkImageBlit> regions,
+                         VkFilter filter) {
+  vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout, static_cast<std::uint32_t>(regions.size()),
+                 regions.data(), filter);
+}
+
+inline void CmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+                         VkImageLayout dst_layout, const VkImageBlit &region, VkFilter filter) {
+  const std::array<VkImageBlit, 1> regions = {region};
+  CmdBlitImage(cmd, src, src_layout, dst, dst_layout, regions, filter);
+}
+
 inline void CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
                             VkPipeline pipeline) {
   vkCmdBindPipeline(cmd, bind_point, pipeline);
