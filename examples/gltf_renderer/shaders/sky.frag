@@ -26,11 +26,11 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 // Equirectangular orientation from the glTF extras: top row +Y, center
-// column +X, three-quarter column +Z. Mirrors EnvSample in forward.frag.
-vec3 EnvSample(vec3 dir) {
-    const vec2 uv = vec2(atan(dir.z, dir.x) / 6.2831853 + 0.5,
-                         acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);
-    return texture(gEnvironment, uv).rgb;
+// column +X, three-quarter column +Z. Mirrors EnvSample in forward.frag,
+// except the caller supplies an explicit mip level (see main) and this
+// uses textureLod instead of implicit-derivative texture().
+vec3 EnvSample(vec2 uv, float lod) {
+    return textureLod(gEnvironment, uv, lod).rgb;
 }
 
 vec3 ProceduralSky(vec3 dir) {
@@ -51,9 +51,36 @@ void main() {
     const vec4 far_clip = camera.inv_view_proj * vec4(ndc, 1.0, 1.0);
     const vec3 dir = normalize(far_clip.xyz / far_clip.w - camera.camera_pos.xyz);
 
-    vec3 color = lighting.shadow_params.z > 0.5
-                     ? EnvSample(dir) * lighting.shadow_params.w
-                     : ProceduralSky(dir);
+    vec3 color;
+    if (lighting.shadow_params.z > 0.5) {
+        // Seam-safe mip level: across the u=0/1 wrap the raw u derivative
+        // jumps by 1.0 between neighbouring pixels, which sends the
+        // implicit texture() lod to the blurriest mip along one screen
+        // column (a dashed seam). Fold the u derivatives back into
+        // [-0.5, 0.5] before deriving lod from them. Derivatives are taken
+        // here on the uv expression, not on a function parameter.
+        const vec2 uv = vec2(atan(dir.z, dir.x) / 6.2831853 + 0.5,
+                             acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);
+        vec2 duv_dx = vec2(dFdx(uv.x), dFdx(uv.y));
+        vec2 duv_dy = vec2(dFdy(uv.x), dFdy(uv.y));
+        if (duv_dx.x > 0.5) {
+            duv_dx.x -= 1.0;
+        } else if (duv_dx.x < -0.5) {
+            duv_dx.x += 1.0;
+        }
+        if (duv_dy.x > 0.5) {
+            duv_dy.x -= 1.0;
+        } else if (duv_dy.x < -0.5) {
+            duv_dy.x += 1.0;
+        }
+        const vec2 tex_size = vec2(textureSize(gEnvironment, 0));
+        const float lod = clamp(0.5 * log2(max(dot(duv_dx * tex_size, duv_dx * tex_size),
+                                               dot(duv_dy * tex_size, duv_dy * tex_size))),
+                                0.0, floor(log2(tex_size.y)));
+        color = EnvSample(uv, lod) * lighting.shadow_params.w;
+    } else {
+        color = ProceduralSky(dir);
+    }
 
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
