@@ -15,6 +15,7 @@ target_compile_definitions(vkw_examples_glm INTERFACE
     GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
 add_library(vkw_examples_common STATIC
+    common/ArcballCamera.cpp
     common/Scene.cpp
     common/Screenshot.cpp)
 add_library(vkw::examples_common ALIAS vkw_examples_common)

@@ -209,17 +209,19 @@ tests/              vkw_tests：计算（BDA+push constants）、离屏图形
                     （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
                     FrameSync、Context 两阶段队列选择、SPIR-V 反射布局生成与校验
 examples/
-  common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭）+
+  common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭、鼠标输入捕获）+
                     CreateWin32Surface；Scene / GpuScene（cgltf 解析 glTF、
                     stb_image 解码纹理、GPU 顶点/索引/纹理上传，公共数据结构
-                    使用 glm::vec3 / glm::vec4 / glm::mat4）；Screenshot
-                    （通过 VK_LAYER_LUNARG_screenshot 抓帧），供示例复用
+                    使用 glm::vec3 / glm::vec4 / glm::mat4）；ArcballCamera
+                    （围绕目标点的轨道相机：左键拖动旋转、右键/中键平移、滚轮缩放）；
+                    Screenshot（通过 VK_LAYER_LUNARG_screenshot 抓帧），供示例复用
   queue_coop/       vkw_queue_coop：transfer + compute 队列协同（两阶段选队列、
                     跨队列信号量同步、可自动回退同队列）
   triangle_win32/   vkw_triangle：复用 common/Win32Window + swapchain + 三角形，
                     支持 --frames N、--screenshot frames
   vintage_car/      vkw_vintage_car：加载 vintage_car_extended.gltf，使用 glTF
-                    相机 + 深度缓冲 + PBR shader 渲染，支持 --frames N、
+                    相机 + 深度缓冲 + PBR shader 渲染，支持鼠标 Arcball 相机
+                    （左键旋转 / 右键或中键平移 / 滚轮缩放）、--frames N、
                     --model path、--screenshot frames
 cmake/              ShaderCompiler.cmake（GLSL -> SPIR-V / 嵌入头文件）
 third_party/        示例专用 git submodule：cgltf、stb（stb_image）、glm
@@ -347,6 +349,11 @@ const VkCommandBuffer cmd = pool.Allocate();
 - Win32 示例共用 `examples/common/Win32Window`（窗口与消息循环封装）和
   `CreateWin32Surface`；后者内部直接调用 `vkCreateWin32SurfaceKHR`（`vkwrap_volk`
   在 Windows 下公开定义 `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
+  `Win32Window::TakeMouseInput()` 返回上一帧以来累计的鼠标位移、滚轮步数与按键状态
+  并清零累计值；按住鼠标键时自动捕获鼠标，释放全部按键后归还捕获。
+- `vintage_car` 使用 `examples/common/ArcballCamera` 围绕场景包围盒中心观察：
+  yaw/pitch 球面轨道、`Pan` 按距离和垂直 FOV 换算世界位移、`Zoom` 指数缩放并限制
+  距离范围；投影矩阵直接适配 Vulkan 裁剪空间（Y 翻转、深度 `[0, 1]`）。
 - 示例的 glTF 场景管理在 `examples/common/Scene`：`Scene` 通过 cgltf 解析 glTF/GLB、
   加载外部缓冲区、展开节点层级/相机/材质，并通过 stb_image 将内嵌或外部纹理解码为
   RGBA8；`GpuScene` 负责上传顶点/索引缓冲、纹理与采样器并提供默认白色纹理。

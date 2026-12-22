@@ -10,6 +10,15 @@ namespace {
 
 constexpr wchar_t kWindowClassName[] = L"VkwExampleWindow";
 
+auto MouseX(LPARAM lparam) -> std::int32_t { return static_cast<std::int16_t>(LOWORD(lparam)); }
+
+auto MouseY(LPARAM lparam) -> std::int32_t { return static_cast<std::int16_t>(HIWORD(lparam)); }
+
+auto WheelDelta(WPARAM wparam) -> float {
+  return static_cast<float>(static_cast<std::int16_t>(HIWORD(wparam)))
+         / static_cast<float>(WHEEL_DELTA);
+}
+
 auto Utf8ToWide(std::string_view text) -> std::wstring {
   if (text.empty()) {
     return {};
@@ -72,6 +81,13 @@ auto Win32Window::Init(std::string_view title, std::uint32_t width, std::uint32_
     return false;
   }
   closed_ = false;
+  mouse_delta_x_ = 0;
+  mouse_delta_y_ = 0;
+  wheel_delta_ = 0.0F;
+  mouse_left_ = false;
+  mouse_middle_ = false;
+  mouse_right_ = false;
+  mouse_position_valid_ = false;
   ShowWindow(hwnd_, SW_SHOW);
   UpdateWindow(hwnd_);
   return true;
@@ -79,10 +95,20 @@ auto Win32Window::Init(std::string_view title, std::uint32_t width, std::uint32_
 
 void Win32Window::Shutdown() {
   if (hwnd_ != nullptr) {
+    if (GetCapture() == hwnd_) {
+      ReleaseCapture();
+    }
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
   }
   closed_ = true;
+  mouse_left_ = false;
+  mouse_middle_ = false;
+  mouse_right_ = false;
+  mouse_delta_x_ = 0;
+  mouse_delta_y_ = 0;
+  wheel_delta_ = 0.0F;
+  mouse_position_valid_ = false;
 }
 
 auto Win32Window::ProcessMessages() -> bool {
@@ -99,6 +125,23 @@ auto Win32Window::ProcessMessages() -> bool {
     }
   }
   return !closed_;
+}
+
+auto Win32Window::TakeMouseInput() -> MouseInput {
+  const MouseInput input{
+      .x = mouse_x_,
+      .y = mouse_y_,
+      .delta_x = mouse_delta_x_,
+      .delta_y = mouse_delta_y_,
+      .wheel_steps = wheel_delta_,
+      .left = mouse_left_,
+      .middle = mouse_middle_,
+      .right = mouse_right_,
+  };
+  mouse_delta_x_ = 0;
+  mouse_delta_y_ = 0;
+  wheel_delta_ = 0.0F;
+  return input;
 }
 
 auto Win32Window::ClientSize() const -> WindowSize {
@@ -129,6 +172,9 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
       if (window != nullptr) {
         window->hwnd_ = nullptr;
         window->closed_ = true;
+        window->mouse_left_ = false;
+        window->mouse_middle_ = false;
+        window->mouse_right_ = false;
       }
       PostQuitMessage(0);
       return 0;
@@ -136,6 +182,79 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
       if (wparam == VK_ESCAPE) {
         DestroyWindow(hwnd);
         return 0;
+      }
+      break;
+    case WM_MOUSEMOVE:
+      if (window != nullptr) {
+        const std::int32_t x = MouseX(lparam);
+        const std::int32_t y = MouseY(lparam);
+        if (window->mouse_position_valid_
+            && (window->mouse_left_ || window->mouse_middle_ || window->mouse_right_)) {
+          window->mouse_delta_x_ += x - window->mouse_x_;
+          window->mouse_delta_y_ += y - window->mouse_y_;
+        }
+        window->mouse_x_ = x;
+        window->mouse_y_ = y;
+        window->mouse_position_valid_ = true;
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+      if (window != nullptr) {
+        const std::int32_t x = MouseX(lparam);
+        const std::int32_t y = MouseY(lparam);
+        window->mouse_x_ = x;
+        window->mouse_y_ = y;
+        window->mouse_position_valid_ = true;
+        if (message == WM_LBUTTONDOWN) {
+          window->mouse_left_ = true;
+        } else if (message == WM_RBUTTONDOWN) {
+          window->mouse_right_ = true;
+        } else {
+          window->mouse_middle_ = true;
+        }
+        if (GetCapture() != hwnd) {
+          SetCapture(hwnd);
+        }
+      }
+      return 0;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
+      if (window != nullptr) {
+        if (message == WM_LBUTTONUP) {
+          window->mouse_left_ = false;
+        } else if (message == WM_RBUTTONUP) {
+          window->mouse_right_ = false;
+        } else {
+          window->mouse_middle_ = false;
+        }
+        if (!window->mouse_left_ && !window->mouse_middle_ && !window->mouse_right_) {
+          ReleaseCapture();
+        }
+      }
+      return 0;
+    case WM_MOUSEWHEEL:
+      if (window != nullptr) {
+        window->wheel_delta_ += WheelDelta(wparam);
+      }
+      return 0;
+    case WM_CAPTURECHANGED:
+      if (window != nullptr) {
+        window->mouse_left_ = false;
+        window->mouse_middle_ = false;
+        window->mouse_right_ = false;
+      }
+      return 0;
+    case WM_KILLFOCUS:
+      if (window != nullptr) {
+        window->mouse_left_ = false;
+        window->mouse_middle_ = false;
+        window->mouse_right_ = false;
+        if (GetCapture() == hwnd) {
+          ReleaseCapture();
+        }
       }
       break;
     case WM_ERASEBKGND:

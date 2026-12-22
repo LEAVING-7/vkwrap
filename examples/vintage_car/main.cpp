@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/ArcballCamera.hpp"
 #include "common/Scene.hpp"
 #include "common/Screenshot.hpp"
 #include "common/Win32Surface.hpp"
@@ -30,7 +32,6 @@
 #include <volk.h>
 
 #include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 
 #ifndef VKW_VINTAGE_CAR_MODEL
 #define VKW_VINTAGE_CAR_MODEL "examples/vintage_car/models/vintage_car_extended.gltf"
@@ -56,15 +57,6 @@ struct FrameUniforms {
 
 static_assert(sizeof(FrameUniforms) == 80);
 
-struct CameraView {
-  glm::vec3 position{0.0F, 0.0F, 0.0F};
-  glm::vec3 forward{0.0F, 0.0F, -1.0F};
-  glm::vec3 up{0.0F, 1.0F, 0.0F};
-  float yfov = 0.8F;
-  float znear = 0.01F;
-  float zfar = 1000.0F;
-};
-
 struct SurfaceHolder {
   VkInstance instance = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -76,34 +68,37 @@ struct SurfaceHolder {
   }
 };
 
-auto MakeCameraView(const vkw::example::Scene &scene) -> CameraView {
-  CameraView camera;
-  if (scene.Camera().valid) {
-    const glm::mat4 &world = scene.Camera().world_matrix;
-    camera.position = glm::vec3(world[3]);
-    const glm::vec3 forward = -glm::vec3(world[2]);
-    const glm::vec3 up = glm::vec3(world[1]);
-    const auto normalize_or = [](const glm::vec3 &value, const glm::vec3 &fallback) {
-      const float length = glm::length(value);
-      return length > 0.0F ? value / length : fallback;
-    };
-    camera.forward = normalize_or(forward, glm::vec3(0.0F, 0.0F, -1.0F));
-    camera.up = normalize_or(up, glm::vec3(0.0F, 1.0F, 0.0F));
-    camera.yfov = scene.Camera().yfov;
-    camera.znear = scene.Camera().znear;
-    camera.zfar = scene.Camera().zfar;
-    return camera;
-  }
-
+auto MakeArcballCamera(const vkw::example::Scene &scene) -> vkw::example::ArcballCamera {
   const glm::vec3 center = scene.Bounds().Center();
   const float radius = std::max(scene.Bounds().Radius(), 0.001F);
-  const glm::vec3 direction = glm::normalize(glm::vec3(0.55F, 0.35F, 0.75F));
-  camera.position = center + direction * radius * 2.4F;
-  camera.forward = -direction;
-  camera.up = glm::vec3(0.0F, 1.0F, 0.0F);
-  camera.yfov = 0.8F;
-  camera.znear = std::max(radius * 0.01F, 0.001F);
-  camera.zfar = radius * 30.0F;
+  const glm::vec3 default_direction = glm::normalize(glm::vec3(0.55F, 0.35F, 0.75F));
+
+  glm::vec3 position = center + default_direction * radius * 2.4F;
+  float yfov = 0.8F;
+  float znear = std::max(radius * 0.01F, 0.001F);
+  float zfar = radius * 30.0F;
+  if (scene.Camera().valid) {
+    const glm::mat4 &world = scene.Camera().world_matrix;
+    position = glm::vec3(world[3]);
+    yfov = scene.Camera().yfov;
+    znear = scene.Camera().znear;
+    zfar = scene.Camera().zfar;
+  }
+
+  glm::vec3 offset = position - center;
+  float distance = glm::length(offset);
+  if (distance <= 1.0e-4F) {
+    offset = default_direction;
+    distance = radius * 2.4F;
+  } else {
+    offset /= distance;
+  }
+  const float yaw = std::atan2(offset.x, offset.z);
+  const float pitch = std::asin(std::clamp(offset.y, -1.0F, 1.0F));
+
+  vkw::example::ArcballCamera camera;
+  camera.Init(center, distance, yaw, pitch, yfov, znear, zfar);
+  camera.SetDistanceLimits(std::max(radius * 0.1F, 0.01F), std::max(radius * 20.0F, 1.0F));
   return camera;
 }
 
@@ -114,8 +109,8 @@ auto IsTransparent(const vkw::example::SceneMaterial &material) -> bool {
 
 auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
          vkw::Allocator &allocator, const vkw::example::Scene &scene,
-         const vkw::example::GpuScene &gpu_scene, const CameraView &camera, int max_frames)
-    -> bool {
+         const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
+         int max_frames) -> bool {
   const vkw::example::WindowSize initial_size = window.ClientSize();
   const VkExtent2D initial_extent{
       .width = initial_size.width,
@@ -272,6 +267,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
   while (ok && window.ProcessMessages()) {
     const vkw::example::WindowSize client_size = window.ClientSize();
+    const vkw::example::MouseInput mouse = window.TakeMouseInput();
     const std::uint32_t width = client_size.width;
     const std::uint32_t height = client_size.height;
     if (width == 0 || height == 0) {
@@ -297,6 +293,18 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       }
     }
 
+    const VkExtent2D extent = swapchain.Extent();
+    if (mouse.left) {
+      camera.Orbit(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y));
+    }
+    if (mouse.right || mouse.middle) {
+      camera.Pan(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y),
+                 static_cast<float>(extent.width), static_cast<float>(extent.height));
+    }
+    if (mouse.wheel_steps != 0.0F) {
+      camera.Zoom(mouse.wheel_steps);
+    }
+
     const std::uint32_t slot = swapchain.FrameResourceIndex();
     const std::uint64_t signal_value = frame_sync.BeginFrame(slot);
     if (signal_value == 0) {
@@ -314,17 +322,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       break;
     }
 
-    const VkExtent2D extent = swapchain.Extent();
     const float aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
     FrameUniforms uniforms;
-    // GLM uses OpenGL NDC Y-up; flip Y for Vulkan's Y-down framebuffer
-    // coordinates. GLM_FORCE_DEPTH_ZERO_TO_ONE gives the Vulkan [0, 1] depth
-    // range for perspectiveRH_ZO.
-    glm::mat4 projection = glm::perspectiveRH_ZO(camera.yfov, aspect, camera.znear, camera.zfar);
-    projection[1][1] *= -1.0F;
-    uniforms.view_proj =
-        projection * glm::lookAtRH(camera.position, camera.position + camera.forward, camera.up);
-    uniforms.camera_pos = glm::vec4(camera.position, 1.0F);
+    uniforms.view_proj = camera.ViewProjection(aspect);
+    uniforms.camera_pos = glm::vec4(camera.Position(), 1.0F);
     VKW_ASSERT(frame_uniform_buffers[slot].Write(&uniforms, sizeof(FrameUniforms)));
 
     const VkCommandBuffer cmd = command_buffers[slot];
@@ -514,10 +515,14 @@ auto main(int argc, char **argv) -> int {
               scene.Materials().size(), scene.Textures().size());
   std::printf("bounds: min=(%.2f, %.2f, %.2f) max=(%.2f, %.2f, %.2f)\n", bounds.min.x, bounds.min.y,
               bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z);
-  const CameraView camera = MakeCameraView(scene);
+  vkw::example::ArcballCamera camera = MakeArcballCamera(scene);
+  const glm::vec3 camera_position = camera.Position();
+  const glm::vec3 camera_forward = camera.Forward();
   std::printf("camera: %s pos=(%.2f, %.2f, %.2f) forward=(%.2f, %.2f, %.2f) yfov=%.3f\n",
-              scene.Camera().valid ? "gltf" : "auto", camera.position.x, camera.position.y,
-              camera.position.z, camera.forward.x, camera.forward.y, camera.forward.z, camera.yfov);
+              scene.Camera().valid ? "gltf" : "auto", camera_position.x, camera_position.y,
+              camera_position.z, camera_forward.x, camera_forward.y, camera_forward.z,
+              camera.YFov());
+  std::printf("controls: left drag orbit, right/middle drag pan, wheel zoom\n");
 
   constexpr std::array<const char *, 2> kInstanceExtensions = {
       VK_KHR_SURFACE_EXTENSION_NAME,
