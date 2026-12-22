@@ -174,6 +174,11 @@ void main() {
     const MaterialData material = material_ssbo.materials[pc.material_index];
     const vec4 base_sample = SampleBindless(material.texture_indices.x, v_uv);
     const vec3 base_color = base_sample.rgb * material.base_color.rgb;
+    // Transmission materials have no diffuse response: suppress the diffuse
+    // term so the surface is shaded mainly by specular/environment
+    // reflection and reads as a tinted panel over bright interiors instead
+    // of blending into them at the same brightness.
+    const vec3 diffuse_base_color = base_color * (1.0 - 0.85 * material.params1.x);
     const vec4 mr_sample = SampleBindless(material.texture_indices.y, v_uv);
     const float metallic = clamp(material.params0.x * mr_sample.b, 0.0, 1.0);
     const float roughness = clamp(material.params0.y * mr_sample.g, 0.04, 1.0);
@@ -189,11 +194,11 @@ void main() {
     const vec3 rim_dir = normalize(vec3(0.10, 0.35, -0.90));
 
     vec3 color = vec3(0.0);
-    color += ShadeLight(normal, view, key_dir, lighting.light_color.rgb * shadow, base_color,
-                        metallic, roughness, f0);
-    color += ShadeLight(normal, view, fill_dir, vec3(0.65, 0.75, 0.95), base_color, metallic,
+    color += ShadeLight(normal, view, key_dir, lighting.light_color.rgb * shadow,
+                        diffuse_base_color, metallic, roughness, f0);
+    color += ShadeLight(normal, view, fill_dir, vec3(0.65, 0.75, 0.95), diffuse_base_color, metallic,
                         roughness, f0);
-    color += ShadeLight(normal, view, rim_dir, vec3(0.45, 0.50, 0.58), base_color, metallic,
+    color += ShadeLight(normal, view, rim_dir, vec3(0.45, 0.50, 0.58), diffuse_base_color, metallic,
                         roughness, f0);
 
     // Forward+ tile lights: only the punctual lights culled into this
@@ -217,7 +222,7 @@ void main() {
                     dot(-light_dir, normalize(point_light.direction.xyz));
                 radiance *= smoothstep(point_light.params.y, point_light.params.x, cos_theta);
             }
-            color += ShadeLight(normal, view, light_dir, radiance, base_color, metallic,
+            color += ShadeLight(normal, view, light_dir, radiance, diffuse_base_color, metallic,
                                 roughness, f0);
         }
     }
@@ -225,7 +230,7 @@ void main() {
     const vec3 reflection = reflect(-view, normal);
     const float NoV = max(dot(normal, view), 1e-4);
     const vec3 f_env = FresnelSchlickRoughness(NoV, f0, roughness);
-    const vec3 diffuse_color = base_color * (1.0 - metallic);
+    const vec3 diffuse_color = diffuse_base_color * (1.0 - metallic);
     vec3 ambient_diffuse;
     vec3 ambient_spec;
     if (lighting.shadow_params.z > 0.5) {
@@ -251,13 +256,16 @@ void main() {
     // a reflectance approximation: the transmitted fraction shows whatever
     // the opaque pass already shaded behind the surface, while the
     // reflected fraction (Schlick F0 from the IOR, e.g. ~0.04 for glass at
-    // ior 1.5) rises to opaque at grazing angles.
+    // ior 1.5) rises to opaque at grazing angles. A 0.15 floor keeps the
+    // surface present at face-on angles, where the pure Fresnel term
+    // (~0.04) would blend the glass away almost entirely.
     float opacity = base_sample.a * material.base_color.a;
     if (material.params1.x > 0.0) {
         const float ior = max(material.params1.y, 1.0);
         const float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
         const float fresnel = f0 + (1.0 - f0) * pow(1.0 - NoV, 5.0);
-        opacity = mix(opacity, fresnel, material.params1.x);
+        const float glass_opacity = clamp(0.25 + 0.75 * fresnel, 0.0, 1.0);
+        opacity = mix(opacity, glass_opacity, material.params1.x);
     }
     out_color = vec4(color, opacity);
 }
