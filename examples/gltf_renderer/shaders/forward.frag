@@ -184,8 +184,15 @@ void main() {
     const float roughness = clamp(material.params0.y * mr_sample.g, 0.04, 1.0);
 
     const vec3 world_pos = v_world_pos;
-    const vec3 normal = normalize(v_normal);
+    vec3 normal = normalize(v_normal);
     const vec3 view = normalize(camera.camera_pos.xyz - world_pos);
+    // Two-sided shading: some panels (e.g. the vintage car's rear side
+    // windows) store inward normals, so without this the same glass reads
+    // opaque-with-environment-reflection from one side and see-through
+    // from the other. Always shade with the viewer-facing hemisphere.
+    if (dot(normal, view) < 0.0) {
+        normal = -normal;
+    }
     const vec3 f0 = mix(vec3(0.08), base_color, metallic);
 
     const vec3 key_dir = normalize(lighting.light_dir.xyz);
