@@ -126,20 +126,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     }
 
     const VkCommandBuffer cmd = command_buffers[slot];
-    if (const VkResult result = vkResetCommandBuffer(cmd, 0); result != VK_SUCCESS) {
-      vkw::ReportError("vkResetCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (const VkResult result = vkBeginCommandBuffer(cmd, &begin_info); result != VK_SUCCESS) {
-      vkw::ReportError("vkBeginCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
 
     vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
     const std::array<VkRenderingAttachmentInfo, 1> attachments = {
@@ -151,11 +143,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     vkw::CmdDraw(cmd, 3, 1, 0, 0);
     vkw::CmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
-    if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
-      vkw::ReportError("vkEndCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
     const VkSemaphoreSubmitInfo wait_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,

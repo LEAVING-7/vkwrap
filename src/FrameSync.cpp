@@ -25,12 +25,7 @@ auto FrameSync::Init(VkDevice device, std::uint32_t frames_in_flight) -> VkResul
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
       .pNext = &type_info,
   };
-  const VkResult result = vkCreateSemaphore(device, &create_info, nullptr, &timeline_);
-  if (result != VK_SUCCESS) {
-    timeline_ = VK_NULL_HANDLE;
-    ReportError("vkCreateSemaphore (timeline) failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkCreateSemaphore(device, &create_info, nullptr, &timeline_) == VK_SUCCESS);
   device_ = device;
   slot_values_.assign(frames_in_flight, 0);
   next_value_ = 1;

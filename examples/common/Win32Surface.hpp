@@ -6,8 +6,7 @@
 
 namespace vkw::example {
 
-// Creates a VkSurfaceKHR for the window, reporting failures through
-// vkw::ReportError. Returns VK_NULL_HANDLE on failure.
+// Creates a VkSurfaceKHR for the window. Asserts on failure.
 auto CreateWin32Surface(VkInstance instance, const Win32Window &window) -> VkSurfaceKHR;
 
 }  // namespace vkw::example

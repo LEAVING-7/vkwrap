@@ -24,6 +24,7 @@
 #include "vkw/Descriptors.hpp"
 #include "vkw/FrameSync.hpp"
 #include "vkw/Pipeline.hpp"
+#include "vkw/Reflection.hpp"
 #include "vkw/Swapchain.hpp"
 
 #include <volk.h>
@@ -128,32 +129,23 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     return false;
   }
 
-  const std::array<VkDescriptorSetLayoutBinding, 3> descriptor_bindings = {{
-      {.binding = 0,
-       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-       .descriptorCount = 1,
-       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT},
-      {.binding = 1,
-       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-       .descriptorCount = 1,
-       .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
-      {.binding = 2,
-       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-       .descriptorCount = 1,
-       .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
-  }};
-  vkw::DescriptorSetLayout set_layout;
-  if (set_layout.Init(context.Device(), descriptor_bindings,
-                      VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)
+  vkw::ShaderReflection reflection;
+  if (!reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, std::span<const std::uint32_t>(pbr_vert_spv))
+      || !reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT,
+                              std::span<const std::uint32_t>(pbr_frag_spv))) {
+    return false;
+  }
+  std::vector<vkw::DescriptorSetLayout> set_layouts;
+  if (reflection.InitDescriptorSetLayouts(context.Device(), set_layouts,
+                                          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)
       != VK_SUCCESS) {
     return false;
   }
-  const std::array<VkDescriptorSetLayout, 1> set_layouts = {set_layout.Handle()};
   vkw::PipelineLayout pipeline_layout;
-  if (pipeline_layout.Init(context.Device(), set_layouts,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           sizeof(MaterialPush))
-      != VK_SUCCESS) {
+  if (reflection.InitPipelineLayout(context.Device(), set_layouts, pipeline_layout) != VK_SUCCESS) {
+    return false;
+  }
+  if (!reflection.Validate(set_layouts, pipeline_layout)) {
     return false;
   }
 
@@ -336,20 +328,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     VKW_ASSERT(frame_uniform_buffers[slot].Write(&uniforms, sizeof(FrameUniforms)));
 
     const VkCommandBuffer cmd = command_buffers[slot];
-    if (const VkResult result = vkResetCommandBuffer(cmd, 0); result != VK_SUCCESS) {
-      vkw::ReportError("vkResetCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (const VkResult result = vkBeginCommandBuffer(cmd, &begin_info); result != VK_SUCCESS) {
-      vkw::ReportError("vkBeginCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
 
     // Depth uses DEPTH_ATTACHMENT_OPTIMAL instead of the GENERAL convention
     // used for color images: clearing/testing depth in GENERAL was unreliable
@@ -442,11 +426,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
     vkw::CmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
-    if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
-      vkw::ReportError("vkEndCommandBuffer failed ({})", vkw::VkResultName(result));
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
     const VkSemaphoreSubmitInfo wait_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,

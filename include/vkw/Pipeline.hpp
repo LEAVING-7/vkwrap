@@ -26,6 +26,7 @@ class PipelineLayout final {
       Reset();
       device_ = std::exchange(other.device_, VK_NULL_HANDLE);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
+      push_constant_ranges_ = std::move(other.push_constant_ranges_);
     }
     return *this;
   }
@@ -44,9 +45,16 @@ class PipelineLayout final {
     return layout_;
   }
 
+  // Push constant ranges passed to the last successful Init().
+  [[nodiscard]]
+  auto PushConstantRanges() const -> std::span<const VkPushConstantRange> {
+    return push_constant_ranges_;
+  }
+
  private:
   VkDevice device_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
+  std::vector<VkPushConstantRange> push_constant_ranges_;
 };
 
 struct ShaderStage {

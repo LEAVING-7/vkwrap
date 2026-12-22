@@ -19,6 +19,7 @@
 #include "vkw/Enumerate.hpp"
 #include "vkw/FrameSync.hpp"
 #include "vkw/Pipeline.hpp"
+#include "vkw/Reflection.hpp"
 
 namespace {
 
@@ -185,6 +186,16 @@ auto TestComputeBda() -> void {
 
   vkw::PipelineLayout layout;
   REQUIRE_OK(layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)));
+  vkw::ShaderReflection reflection;
+  REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_COMPUTE_BIT, spirv));
+  REQUIRE_TRUE(reflection.Bindings().empty());
+  REQUIRE_TRUE(reflection.DescriptorSetCount() == 0);
+  REQUIRE_TRUE(reflection.PushConstantRanges().size() == 1);
+  REQUIRE_TRUE(reflection.Validate(std::span<const vkw::DescriptorSetLayout>{}, layout));
+  vkw::PipelineLayout reflected_layout;
+  REQUIRE_OK(reflection.InitPipelineLayout(
+      context.Device(), std::span<const vkw::DescriptorSetLayout>{}, reflected_layout));
+  REQUIRE_TRUE(reflection.Validate(std::span<const vkw::DescriptorSetLayout>{}, reflected_layout));
   vkw::ComputePipeline pipeline;
   REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), spirv));
   vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.compute_bda");
@@ -351,21 +362,36 @@ auto TestOffscreenGraphics() -> void {
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "textured.frag.spv");
   REQUIRE_TRUE(!frag_spirv.empty());
 
-  const VkDescriptorSetLayoutBinding texture_binding{
+  vkw::ShaderReflection reflection;
+  REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv));
+  REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT, frag_spirv));
+  REQUIRE_TRUE(reflection.Bindings().size() == 1);
+  REQUIRE_TRUE(reflection.Bindings()[0].set == 0);
+  REQUIRE_TRUE(reflection.Bindings()[0].binding == 0);
+  REQUIRE_TRUE(reflection.Bindings()[0].descriptor_type
+               == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  REQUIRE_TRUE(reflection.Bindings()[0].stage_flags == VK_SHADER_STAGE_FRAGMENT_BIT);
+  REQUIRE_TRUE(reflection.PushConstantRanges().size() == 1);
+  REQUIRE_TRUE(reflection.PushConstantRanges()[0].offset == 0);
+  REQUIRE_TRUE(reflection.PushConstantRanges()[0].size == sizeof(TintPush));
+  REQUIRE_TRUE(reflection.PushConstantRanges()[0].stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT);
+
+  std::vector<vkw::DescriptorSetLayout> set_layouts;
+  REQUIRE_OK(reflection.InitDescriptorSetLayouts(
+      context.Device(), set_layouts, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
+  REQUIRE_TRUE(set_layouts.size() == 1);
+  vkw::PipelineLayout layout;
+  REQUIRE_OK(reflection.InitPipelineLayout(context.Device(), set_layouts, layout));
+  REQUIRE_TRUE(reflection.Validate(set_layouts, layout));
+
+  const VkDescriptorSetLayoutBinding wrong_binding{
       .binding = 0,
-      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
       .descriptorCount = 1,
       .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
   };
-  vkw::DescriptorSetLayout set_layout;
-  REQUIRE_OK(set_layout.Init(context.Device(),
-                             std::span<const VkDescriptorSetLayoutBinding>(&texture_binding, 1),
-                             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
-
-  const std::array<VkDescriptorSetLayout, 1> set_layouts = {set_layout.Handle()};
-  vkw::PipelineLayout layout;
-  REQUIRE_OK(
-      layout.Init(context.Device(), set_layouts, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(TintPush)));
+  REQUIRE_TRUE(!reflection.ValidateDescriptorSetBindings(
+      0, std::span<const VkDescriptorSetLayoutBinding>(&wrong_binding, 1)));
 
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
   vkw::GraphicsPipeline pipeline;

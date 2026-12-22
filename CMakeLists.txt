@@ -41,6 +41,13 @@ if(NOT EXISTS "${VKWRAP_VMA_INCLUDE_DIR}/vk_mem_alloc.h")
     message(FATAL_ERROR
         "Vulkan SDK VMA header (vk_mem_alloc.h) not found under ${VKWRAP_VMA_INCLUDE_DIR}")
 endif()
+set(VKWRAP_SPIRV_REFLECT_DIR "$ENV{VULKAN_SDK}/Source/SPIRV-Reflect" CACHE PATH
+    "Vulkan SDK SPIRV-Reflect source directory")
+if(NOT EXISTS "${VKWRAP_SPIRV_REFLECT_DIR}/spirv_reflect.h"
+   OR NOT EXISTS "${VKWRAP_SPIRV_REFLECT_DIR}/spirv_reflect.c")
+    message(FATAL_ERROR
+        "Vulkan SDK SPIRV-Reflect sources (spirv_reflect.h and spirv_reflect.c) not found under ${VKWRAP_SPIRV_REFLECT_DIR}")
+endif()
 
 find_program(VKWRAP_GLSLANG_VALIDATOR glslangValidator
     HINTS "$ENV{VULKAN_SDK}/Bin"
@@ -64,6 +71,10 @@ if(WIN32)
     target_compile_definitions(vkwrap_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
 endif()
 target_compile_options(vkwrap_volk PRIVATE -w)
+
+add_library(vkwrap_spirv_reflect STATIC "${VKWRAP_SPIRV_REFLECT_DIR}/spirv_reflect.c")
+target_include_directories(vkwrap_spirv_reflect SYSTEM PUBLIC "${VKWRAP_SPIRV_REFLECT_DIR}")
+target_compile_options(vkwrap_spirv_reflect PRIVATE -w)
 
 # --- vkwrap -----------------------------------------------------------------
 
@@ -89,6 +100,7 @@ add_library(vkwrap STATIC
     src/Allocator.cpp
     src/Commands.cpp
     src/Descriptors.cpp
+    src/Reflection.cpp
     src/Swapchain.cpp
     src/FrameSync.cpp
     src/Pipeline.cpp
@@ -97,7 +109,7 @@ add_library(vkwrap STATIC
 add_library(vkw::vkwrap ALIAS vkwrap)
 target_include_directories(vkwrap PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(vkwrap SYSTEM PUBLIC "${VKWRAP_VMA_INCLUDE_DIR}")
-target_link_libraries(vkwrap PUBLIC vkwrap_volk)
+target_link_libraries(vkwrap PUBLIC vkwrap_volk PRIVATE vkwrap_spirv_reflect)
 vkwrap_apply_options(vkwrap)
 
 if(VKWRAP_BUILD_TESTS)

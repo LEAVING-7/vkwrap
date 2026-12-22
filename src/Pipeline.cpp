@@ -23,13 +23,9 @@ auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout
       .pushConstantRangeCount = static_cast<std::uint32_t>(push_constant_ranges.size()),
       .pPushConstantRanges = push_constant_ranges.data(),
   };
-  const VkResult result = vkCreatePipelineLayout(device, &info, nullptr, &layout_);
-  if (result != VK_SUCCESS) {
-    layout_ = VK_NULL_HANDLE;
-    ReportError("vkCreatePipelineLayout failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkCreatePipelineLayout(device, &info, nullptr, &layout_) == VK_SUCCESS);
   device_ = device;
+  push_constant_ranges_.assign(push_constant_ranges.begin(), push_constant_ranges.end());
   return VK_SUCCESS;
 }
 
@@ -52,6 +48,7 @@ void PipelineLayout::Reset() {
   }
   device_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
+  push_constant_ranges_.clear();
 }
 
 GraphicsPipelineBuilder::GraphicsPipelineBuilder(VkPipelineLayout layout,

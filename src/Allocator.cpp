@@ -220,22 +220,14 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
 auto Allocator::CreateImageView(const VkImageViewCreateInfo &info) -> ImageView {
   VKW_ASSERT(device_ != VK_NULL_HANDLE);
   VkImageView view = VK_NULL_HANDLE;
-  if (const VkResult result = vkCreateImageView(device_, &info, nullptr, &view);
-      result != VK_SUCCESS) {
-    ReportError("vkCreateImageView failed ({})", VkResultName(result));
-    return ImageView{};
-  }
+  VKW_ASSERT(vkCreateImageView(device_, &info, nullptr, &view) == VK_SUCCESS);
   return ImageView(device_, view);
 }
 
 auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
   VKW_ASSERT(device_ != VK_NULL_HANDLE);
   VkSampler sampler = VK_NULL_HANDLE;
-  if (const VkResult result = vkCreateSampler(device_, &info, nullptr, &sampler);
-      result != VK_SUCCESS) {
-    ReportError("vkCreateSampler failed ({})", VkResultName(result));
-    return Sampler{};
-  }
+  VKW_ASSERT(vkCreateSampler(device_, &info, nullptr, &sampler) == VK_SUCCESS);
   return Sampler(device_, sampler);
 }
 

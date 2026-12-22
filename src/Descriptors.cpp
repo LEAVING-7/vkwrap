@@ -1,11 +1,6 @@
 #include "vkw/Descriptors.hpp"
 
-#include <format>
-#include <utility>
-
 #include "vkw/Assert.hpp"
-#include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 
 namespace vkw {
 
@@ -29,13 +24,10 @@ auto DescriptorSetLayout::Init(VkDevice device,
       .bindingCount = static_cast<std::uint32_t>(bindings.size()),
       .pBindings = bindings.data(),
   };
-  const VkResult result = vkCreateDescriptorSetLayout(device, &info, nullptr, &layout_);
-  if (result != VK_SUCCESS) {
-    layout_ = VK_NULL_HANDLE;
-    ReportError("vkCreateDescriptorSetLayout failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkCreateDescriptorSetLayout(device, &info, nullptr, &layout_) == VK_SUCCESS);
   device_ = device;
+  bindings_.assign(bindings.begin(), bindings.end());
+  binding_flags_.assign(binding_flags.begin(), binding_flags.end());
   return VK_SUCCESS;
 }
 
@@ -45,6 +37,8 @@ void DescriptorSetLayout::Reset() {
   }
   device_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
+  bindings_.clear();
+  binding_flags_.clear();
 }
 
 }  // namespace vkw

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <volk.h>
 
@@ -24,6 +25,8 @@ class DescriptorSetLayout final {
       Reset();
       device_ = std::exchange(other.device_, VK_NULL_HANDLE);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
+      bindings_ = std::move(other.bindings_);
+      binding_flags_ = std::move(other.binding_flags_);
     }
     return *this;
   }
@@ -40,9 +43,22 @@ class DescriptorSetLayout final {
     return layout_;
   }
 
+  // Binding descriptions passed to the last successful Init().
+  [[nodiscard]]
+  auto Bindings() const -> std::span<const VkDescriptorSetLayoutBinding> {
+    return bindings_;
+  }
+
+  [[nodiscard]]
+  auto BindingFlags() const -> std::span<const VkDescriptorBindingFlags> {
+    return binding_flags_;
+  }
+
  private:
   VkDevice device_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorSetLayoutBinding> bindings_;
+  std::vector<VkDescriptorBindingFlags> binding_flags_;
 };
 
 }  // namespace vkw

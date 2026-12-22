@@ -227,31 +227,23 @@ auto main() -> int {
   }
 
   const auto record_copy = [](VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
-                              VkDeviceSize size) -> bool {
+                              VkDeviceSize size) -> void {
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
-      return false;
-    }
+    VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
     vkw::CmdCopyBuffer(cmd, src, dst, size);
-    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
+    VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   };
-  if (!record_copy(cmd_transfer_in, staging_in.Handle(), input_buffer.Handle(), kBufferSize)
-      || !record_copy(cmd_transfer_out, output_buffer.Handle(), readback.Handle(), kBufferSize)) {
-    vkw::ReportError("failed to record transfer command buffers");
-    return 1;
-  }
+  record_copy(cmd_transfer_in, staging_in.Handle(), input_buffer.Handle(), kBufferSize);
+  record_copy(cmd_transfer_out, output_buffer.Handle(), readback.Handle(), kBufferSize);
   {
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(cmd_compute, &begin_info) != VK_SUCCESS) {
-      vkw::ReportError("vkBeginCommandBuffer failed");
-      return 1;
-    }
+    VKW_ASSERT(vkBeginCommandBuffer(cmd_compute, &begin_info) == VK_SUCCESS);
     vkw::CmdBindPipeline(cmd_compute, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
     const ComputePush push{
         .in_address = input_buffer.Address(),
@@ -260,28 +252,20 @@ auto main() -> int {
     };
     vkw::CmdPushConstants(cmd_compute, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
     vkw::CmdDispatch(cmd_compute, (kCount + 63) / 64);
-    if (vkEndCommandBuffer(cmd_compute) != VK_SUCCESS) {
-      vkw::ReportError("vkEndCommandBuffer failed");
-      return 1;
-    }
+    VKW_ASSERT(vkEndCommandBuffer(cmd_compute) == VK_SUCCESS);
   }
 
   SemaphoreHolder input_ready{.device = context.Device()};
   SemaphoreHolder output_ready{.device = context.Device()};
   FenceHolder done_fence{.device = context.Device()};
   const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-  if (vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &input_ready.handle)
-          != VK_SUCCESS
-      || vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &output_ready.handle)
-             != VK_SUCCESS) {
-    vkw::ReportError("failed to create semaphores");
-    return 1;
-  }
+  VKW_ASSERT(vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &input_ready.handle)
+             == VK_SUCCESS);
+  VKW_ASSERT(vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &output_ready.handle)
+             == VK_SUCCESS);
   const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  if (vkCreateFence(context.Device(), &fence_info, nullptr, &done_fence.handle) != VK_SUCCESS) {
-    vkw::ReportError("failed to create fence");
-    return 1;
-  }
+  VKW_ASSERT(vkCreateFence(context.Device(), &fence_info, nullptr, &done_fence.handle)
+             == VK_SUCCESS);
 
   // 1. Transfer queue: staging -> input_buffer, signal input_ready.
   const VkSemaphoreSubmitInfo transfer_in_signal{

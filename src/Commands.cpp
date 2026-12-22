@@ -18,12 +18,7 @@ auto CommandPool::Init(VkDevice device, std::uint32_t queue_family_index,
       .flags = flags,
       .queueFamilyIndex = queue_family_index,
   };
-  const VkResult result = vkCreateCommandPool(device, &info, nullptr, &pool_);
-  if (result != VK_SUCCESS) {
-    pool_ = VK_NULL_HANDLE;
-    ReportError("vkCreateCommandPool failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkCreateCommandPool(device, &info, nullptr, &pool_) == VK_SUCCESS);
   device_ = device;
   return VK_SUCCESS;
 }
@@ -47,11 +42,7 @@ auto CommandPool::AllocateMany(VkCommandBufferLevel level, std::uint32_t count)
       .level = level,
       .commandBufferCount = count,
   };
-  if (const VkResult result = vkAllocateCommandBuffers(device_, &info, buffers.data());
-      result != VK_SUCCESS) {
-    ReportError("vkAllocateCommandBuffers failed ({})", VkResultName(result));
-    return {};
-  }
+  VKW_ASSERT(vkAllocateCommandBuffers(device_, &info, buffers.data()) == VK_SUCCESS);
   return buffers;
 }
 
@@ -62,11 +53,8 @@ auto CommandPool::Allocate(VkCommandBufferLevel level) -> VkCommandBuffer {
 
 auto CommandPool::Reset(VkCommandPoolResetFlags flags) -> VkResult {
   VKW_ASSERT(pool_ != VK_NULL_HANDLE);
-  const VkResult result = vkResetCommandPool(device_, pool_, flags);
-  if (result != VK_SUCCESS) {
-    ReportError("vkResetCommandPool failed ({})", VkResultName(result));
-  }
-  return result;
+  VKW_ASSERT(vkResetCommandPool(device_, pool_, flags) == VK_SUCCESS);
+  return VK_SUCCESS;
 }
 
 auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandBuffer)> &record,
@@ -80,37 +68,21 @@ auto ImmediateSubmit(const Context &context, const std::function<void(VkCommandB
   const VkDevice device = context.Device();
 
   CommandPool pool;
-  if (const VkResult result =
-          pool.Init(device, selected_queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
-      result != VK_SUCCESS) {
-    return result;
-  }
+  (void)pool.Init(device, selected_queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
   const VkCommandBuffer cmd = pool.Allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-  if (cmd == VK_NULL_HANDLE) {
-    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-  }
+  VKW_ASSERT(cmd != VK_NULL_HANDLE);
 
   const VkCommandBufferBeginInfo begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  if (const VkResult result = vkBeginCommandBuffer(cmd, &begin_info); result != VK_SUCCESS) {
-    ReportError("vkBeginCommandBuffer failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
   record(cmd);
-  if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
-    ReportError("vkEndCommandBuffer failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
   const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VkFence fence = VK_NULL_HANDLE;
-  if (const VkResult result = vkCreateFence(device, &fence_info, nullptr, &fence);
-      result != VK_SUCCESS) {
-    ReportError("vkCreateFence failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkCreateFence(device, &fence_info, nullptr, &fence) == VK_SUCCESS);
 
   const VkCommandBufferSubmitInfo cmd_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,

@@ -96,33 +96,20 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
   VkSurfaceCapabilitiesKHR capabilities{
       .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
   };
-  if (const VkResult result =
-          vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &capabilities);
-      result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &capabilities)
+             == VK_SUCCESS);
 
   std::vector<VkSurfaceFormatKHR> formats;
-  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(
-          formats, physical_device_, surface_);
-      result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfaceFormatsKHR failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(
+      EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(formats, physical_device_, surface_)
+      == VK_SUCCESS);
 
   std::vector<VkPresentModeKHR> modes;
-  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(
-          modes, physical_device_, surface_);
-      result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfacePresentModesKHR failed ({})", VkResultName(result));
-    return result;
-  }
+  VKW_ASSERT(
+      EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(modes, physical_device_, surface_)
+      == VK_SUCCESS);
 
-  if (formats.empty() || modes.empty()) {
-    ReportError("surface reports no formats or present modes");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(!formats.empty() && !modes.empty());
 
   const VkSurfaceFormatKHR surface_format = SelectSurfaceFormat(formats);
   const VkPresentModeKHR present_mode = SelectPresentMode(modes, vsync);
@@ -168,16 +155,9 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
   }
 
   std::vector<VkImage> swap_images;
-  if (const VkResult result =
-          EnumerateVector<vkGetSwapchainImagesKHR>(swap_images, device_, swapchain_);
-      result != VK_SUCCESS) {
-    ReportError("vkGetSwapchainImagesKHR failed ({})", VkResultName(result));
-    return result;
-  }
-  if (swap_images.empty()) {
-    ReportError("swapchain reports zero images");
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(EnumerateVector<vkGetSwapchainImagesKHR>(swap_images, device_, swapchain_)
+             == VK_SUCCESS);
+  VKW_ASSERT(!swap_images.empty());
   const std::uint32_t image_count = static_cast<std::uint32_t>(swap_images.size());
 
   image_count_ = image_count;
@@ -211,28 +191,16 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
     image.image = swap_images[i];
     VkImageViewCreateInfo image_view_info = view_info;
     image_view_info.image = image.image;
-    if (const VkResult result =
-            vkCreateImageView(device_, &image_view_info, nullptr, &image.image_view);
-        result != VK_SUCCESS) {
-      ReportError("vkCreateImageView failed ({})", VkResultName(result));
-      return result;
-    }
-    if (const VkResult result =
-            vkCreateSemaphore(device_, &semaphore_info, nullptr, &image.present_semaphore);
-        result != VK_SUCCESS) {
-      ReportError("vkCreateSemaphore failed ({})", VkResultName(result));
-      return result;
-    }
+    VKW_ASSERT(vkCreateImageView(device_, &image_view_info, nullptr, &image.image_view)
+               == VK_SUCCESS);
+    VKW_ASSERT(vkCreateSemaphore(device_, &semaphore_info, nullptr, &image.present_semaphore)
+               == VK_SUCCESS);
   }
 
   slots_.resize(frames_in_flight_);
   for (InFlightSlot &slot : slots_) {
-    if (const VkResult result =
-            vkCreateSemaphore(device_, &semaphore_info, nullptr, &slot.acquire_semaphore);
-        result != VK_SUCCESS) {
-      ReportError("vkCreateSemaphore failed ({})", VkResultName(result));
-      return result;
-    }
+    VKW_ASSERT(vkCreateSemaphore(device_, &semaphore_info, nullptr, &slot.acquire_semaphore)
+               == VK_SUCCESS);
   }
   return VK_SUCCESS;
 }

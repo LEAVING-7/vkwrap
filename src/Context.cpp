@@ -30,19 +30,21 @@ auto HasExtension(const std::vector<VkExtensionProperties> &available, const cha
 
 auto EnumerateInstanceExtensions() -> std::vector<VkExtensionProperties> {
   std::vector<VkExtensionProperties> extensions;
-  (void)EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, nullptr);
+  VKW_ASSERT(EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, nullptr)
+             == VK_SUCCESS);
   return extensions;
 }
 
 auto EnumerateDeviceExtensions(VkPhysicalDevice device) -> std::vector<VkExtensionProperties> {
   std::vector<VkExtensionProperties> extensions;
-  (void)EnumerateVector<vkEnumerateDeviceExtensionProperties>(extensions, device, nullptr);
+  VKW_ASSERT(EnumerateVector<vkEnumerateDeviceExtensionProperties>(extensions, device, nullptr)
+             == VK_SUCCESS);
   return extensions;
 }
 
 auto HasLayer(const char *name) -> bool {
   std::vector<VkLayerProperties> layers;
-  (void)EnumerateVector<vkEnumerateInstanceLayerProperties>(layers);
+  VKW_ASSERT(EnumerateVector<vkEnumerateInstanceLayerProperties>(layers) == VK_SUCCESS);
   return std::any_of(layers.begin(), layers.end(), [name](const VkLayerProperties &layer) -> bool {
     return std::strcmp(layer.layerName, name) == 0;
   });
@@ -50,16 +52,15 @@ auto HasLayer(const char *name) -> bool {
 
 auto HasLayerExtension(const char *layer_name, const char *extension_name) -> bool {
   std::vector<VkExtensionProperties> extensions;
-  if (EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, layer_name)
-      != VK_SUCCESS) {
-    return false;
-  }
+  VKW_ASSERT(EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, layer_name)
+             == VK_SUCCESS);
   return HasExtension(extensions, extension_name);
 }
 
 auto EnumerateQueueFamilies(VkPhysicalDevice device) -> std::vector<QueueFamilyInfo> {
   std::vector<VkQueueFamilyProperties> properties;
-  (void)EnumerateVector<vkGetPhysicalDeviceQueueFamilyProperties>(properties, device);
+  VKW_ASSERT(EnumerateVector<vkGetPhysicalDeviceQueueFamilyProperties>(properties, device)
+             == VK_SUCCESS);
   std::vector<QueueFamilyInfo> families;
   families.reserve(properties.size());
   for (std::uint32_t i = 0; i < properties.size(); ++i) {
@@ -527,7 +528,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
 
   std::uint32_t loader_version = VK_API_VERSION_1_0;
   if (vkEnumerateInstanceVersion != nullptr) {
-    (void)vkEnumerateInstanceVersion(&loader_version);
+    VKW_ASSERT(vkEnumerateInstanceVersion(&loader_version) == VK_SUCCESS);
   }
   if (loader_version < VK_API_VERSION_1_4) {
     ReportError("Vulkan 1.4 loader required, found {}.{}.{}", VK_VERSION_MAJOR(loader_version),
@@ -690,7 +691,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
 
 auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests) -> VkResult {
   std::vector<VkPhysicalDevice> devices;
-  (void)EnumerateVector<vkEnumeratePhysicalDevices>(devices, instance_);
+  VKW_ASSERT(EnumerateVector<vkEnumeratePhysicalDevices>(devices, instance_) == VK_SUCCESS);
   if (devices.empty()) {
     ReportError("no Vulkan physical device found");
     return VK_ERROR_INCOMPATIBLE_DRIVER;
