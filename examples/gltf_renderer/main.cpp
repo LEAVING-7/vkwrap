@@ -22,6 +22,8 @@
 #include "light_cull_comp_spv.h"
 #include "shadow_frag_spv.h"
 #include "shadow_vert_spv.h"
+#include "sky_frag_spv.h"
+#include "sky_vert_spv.h"
 #include "vkw/Allocator.hpp"
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
@@ -623,6 +625,22 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           .VertexInput(forward_reflection.VertexInputBindings(),
                        forward_reflection.VertexInputAttributes())
           .Build(context, transparent_pipeline)
+      != VK_SUCCESS) {
+    return false;
+  }
+
+  // Default sky: fullscreen triangle into the MSAA color buffer before the
+  // opaque pass (environment image when the scene has one, procedural
+  // gradient otherwise; see sky.frag). No depth state and no depth
+  // attachment in its rendering instance.
+  vkw::GraphicsPipeline sky_pipeline;
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
+                                   std::span<const std::uint32_t>(sky_vert_spv),
+                                   std::span<const std::uint32_t>(sky_frag_spv))
+          .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
+          .CullMode(VK_CULL_MODE_NONE)
+          .Samples(VK_SAMPLE_COUNT_4_BIT)
+          .Build(context, sky_pipeline)
       != VK_SUCCESS) {
     return false;
   }
@@ -1298,9 +1316,27 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
                          access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
     vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
+    // Default sky into the MSAA color buffer; the opaque pass below loads
+    // it (only pixels not covered by geometry keep the sky).
     {
       const VkRenderingAttachmentInfo color_attachment =
           vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F));
+      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
+      vkw::CmdBeginRendering(cmd, extent, color_attachments);
+      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipeline.Handle());
+      vkw::CmdSetViewportScissor(cmd, extent);
+      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
+      vkw::CmdDraw(cmd, 3);
+      vkw::CmdEndRendering(cmd);
+    }
+    vkw::CmdImageBarrier(cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite,
+                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite, 0, 1, 0, 1);
+    {
+      const VkRenderingAttachmentInfo color_attachment =
+          vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F),
+                                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
       const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
           msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
       const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};

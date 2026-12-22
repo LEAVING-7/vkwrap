@@ -59,7 +59,9 @@ if(WIN32)
         gltf_renderer/shaders/forward.frag
         gltf_renderer/shaders/light_cull.comp
         gltf_renderer/shaders/shadow.vert
-        gltf_renderer/shaders/shadow.frag)
+        gltf_renderer/shaders/shadow.frag
+        gltf_renderer/shaders/sky.vert
+        gltf_renderer/shaders/sky.frag)
 
     # glTF research scenes are not vendored in this repository. At configure
     # time, download only the selected scenes' extended gltf + bin +
