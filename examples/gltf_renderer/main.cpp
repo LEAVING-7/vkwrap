@@ -39,12 +39,9 @@
 #include <glm/ext/matrix_transform.hpp>
 #include <glm/glm.hpp>
 
-#ifndef VKW_VINTAGE_CAR_MODEL
-#define VKW_VINTAGE_CAR_MODEL "examples/vintage_car/models/vintage_car_extended.gltf"
-#endif
-#ifndef VKW_CLASSROOM_MODEL
-#define VKW_CLASSROOM_MODEL "examples/vintage_car/models/classroom_extended.gltf"
-#endif
+// Scene model paths (VKW_GLTF_MODEL_<SCENE>) are defined by CMake for the
+// scenes selected in VKW_GLTF_SCENES and downloaded at configure time; a
+// scene without its macro was not downloaded. --model overrides either way.
 
 namespace {
 
@@ -189,7 +186,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
          int max_frames) -> bool {
   if (!context.DescriptorIndexingSupported()) {
-    vkw::ReportError("vintage_car: device lacks descriptor indexing support for bindless");
+    vkw::ReportError("gltf_renderer: device lacks descriptor indexing support for bindless");
     return false;
   }
 
@@ -1142,7 +1139,8 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 auto main(int argc, char **argv) -> int {
   int max_frames = 0;
   const char *model_arg = nullptr;
-  bool use_classroom = false;
+  enum class SceneKind { VintageCar, Classroom, CoffeeMaker };
+  SceneKind scene_kind = SceneKind::VintageCar;
   vkw::example::ScreenshotConfig screenshot;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -1152,13 +1150,19 @@ auto main(int argc, char **argv) -> int {
     } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
       const char *scene_name = argv[++i];
       if (std::strcmp(scene_name, "classroom") == 0) {
-        use_classroom = true;
-      } else if (std::strcmp(scene_name, "vintage_car") == 0
+        scene_kind = SceneKind::Classroom;
+      } else if (std::strcmp(scene_name, "vintage-car") == 0
+                 || std::strcmp(scene_name, "vintage_car") == 0
                  || std::strcmp(scene_name, "vintage") == 0
                  || std::strcmp(scene_name, "car") == 0) {
-        use_classroom = false;
+        scene_kind = SceneKind::VintageCar;
+      } else if (std::strcmp(scene_name, "coffee-maker") == 0
+                 || std::strcmp(scene_name, "coffee_maker") == 0
+                 || std::strcmp(scene_name, "coffee") == 0) {
+        scene_kind = SceneKind::CoffeeMaker;
       } else {
-        std::fprintf(stderr, "unknown scene '%s' (expected 'classroom' or 'vintage_car')\n",
+        std::fprintf(stderr,
+                     "unknown scene '%s' (expected 'vintage-car', 'classroom' or 'coffee-maker')\n",
                      scene_name);
         return 1;
       }
@@ -1171,14 +1175,47 @@ auto main(int argc, char **argv) -> int {
     }
   }
 
-  vkw::example::Win32Window window;
-  if (!window.Init("vkwrap vintage car", 1280, 720)) {
-    return 1;
+  const char *model_path = model_arg;
+  if (model_path == nullptr) {
+    switch (scene_kind) {
+      case SceneKind::VintageCar:
+#ifdef VKW_GLTF_MODEL_VINTAGE_CAR
+        model_path = VKW_GLTF_MODEL_VINTAGE_CAR;
+#else
+        std::fprintf(stderr,
+                     "scene 'vintage-car' was not downloaded at configure time; re-run CMake "
+                     "with -DVKW_GLTF_SCENES or pass --model <path>\n");
+        return 1;
+#endif
+        break;
+      case SceneKind::Classroom:
+#ifdef VKW_GLTF_MODEL_CLASSROOM
+        model_path = VKW_GLTF_MODEL_CLASSROOM;
+#else
+        std::fprintf(stderr,
+                     "scene 'classroom' was not downloaded at configure time; re-run CMake "
+                     "with -DVKW_GLTF_SCENES=\"vintage-car;classroom\" or pass --model <path>\n");
+        return 1;
+#endif
+        break;
+      case SceneKind::CoffeeMaker:
+#ifdef VKW_GLTF_MODEL_COFFEE_MAKER
+        model_path = VKW_GLTF_MODEL_COFFEE_MAKER;
+#else
+        std::fprintf(stderr,
+                     "scene 'coffee-maker' was not downloaded at configure time; re-run CMake "
+                     "with -DVKW_GLTF_SCENES=\"vintage-car;coffee-maker\" or pass --model "
+                     "<path>\n");
+        return 1;
+#endif
+        break;
+    }
   }
 
-  const char *model_path = model_arg != nullptr
-                               ? model_arg
-                               : (use_classroom ? VKW_CLASSROOM_MODEL : VKW_VINTAGE_CAR_MODEL);
+  vkw::example::Win32Window window;
+  if (!window.Init("vkwrap glTF renderer", 1280, 720)) {
+    return 1;
+  }
 
   vkw::example::Scene scene;
   if (!scene.Load(model_path)) {
@@ -1209,7 +1246,7 @@ auto main(int argc, char **argv) -> int {
   };
 
   vkw::ContextCreateInfo context_info{
-      .app_name = "vkw_vintage_car",
+      .app_name = "vkw_gltf_renderer",
       .instance_extensions = kInstanceExtensions,
       .device_extensions = kDeviceExtensions,
   };

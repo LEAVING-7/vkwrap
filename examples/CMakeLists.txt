@@ -50,23 +50,95 @@ if(WIN32)
         triangle_win32/shaders/triangle.vert
         triangle_win32/shaders/triangle.frag)
 
-    add_executable(vkw_vintage_car vintage_car/main.cpp)
-    target_link_libraries(vkw_vintage_car PRIVATE vkw::vkwrap vkw::examples_common)
-    vkwrap_apply_options(vkw_vintage_car)
-    vkwrap_embed_spirv(vkw_vintage_car "${CMAKE_CURRENT_BINARY_DIR}/generated"
-        vintage_car/shaders/gbuffer.vert
-        vintage_car/shaders/gbuffer.frag
-        vintage_car/shaders/shadow.vert
-        vintage_car/shaders/shadow.frag
-        vintage_car/shaders/lighting.vert
-        vintage_car/shaders/lighting.frag)
-    file(TO_CMAKE_PATH
-        "${CMAKE_CURRENT_SOURCE_DIR}/vintage_car/models/vintage_car_extended.gltf"
-        vkw_vintage_car_model)
-    file(TO_CMAKE_PATH
-        "${CMAKE_CURRENT_SOURCE_DIR}/vintage_car/models/classroom_extended.gltf"
-        vkw_classroom_model)
-    target_compile_definitions(vkw_vintage_car PRIVATE
-        VKW_VINTAGE_CAR_MODEL="${vkw_vintage_car_model}"
-        VKW_CLASSROOM_MODEL="${vkw_classroom_model}")
+    add_executable(vkw_gltf_renderer gltf_renderer/main.cpp)
+    target_link_libraries(vkw_gltf_renderer PRIVATE vkw::vkwrap vkw::examples_common)
+    vkwrap_apply_options(vkw_gltf_renderer)
+    vkwrap_embed_spirv(vkw_gltf_renderer "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        gltf_renderer/shaders/gbuffer.vert
+        gltf_renderer/shaders/gbuffer.frag
+        gltf_renderer/shaders/shadow.vert
+        gltf_renderer/shaders/shadow.frag
+        gltf_renderer/shaders/lighting.vert
+        gltf_renderer/shaders/lighting.frag)
+
+    # glTF research scenes are not vendored in this repository. At configure
+    # time, download only the selected scenes' extended gltf + bin +
+    # optional environment HDR from ErfanMo77/gltf-research-scenes into the
+    # build tree, mirroring the upstream scenes/ layout so relative
+    # references (bin, shared environment maps) resolve unchanged. Binary
+    # assets are stored in Git LFS upstream, so they are fetched through the
+    # media endpoint (raw URLs would return the LFS pointer text).
+    set(VKW_GLTF_SCENES "vintage-car" CACHE STRING
+        "Semicolon-separated glTF research scene ids to download (upstream scenes/<id>/ directories)")
+    set(VKW_GLTF_RESEARCH_REF "v1.3.0" CACHE STRING
+        "Upstream glTF research scenes ref (tag/branch/commit) to download from")
+    option(VKW_DOWNLOAD_GLTF_SCENES "Download glTF research scenes at configure time when missing" ON)
+    set(VKW_GLTF_MODELS_DIR "${CMAKE_CURRENT_BINARY_DIR}/gltf-scenes" CACHE PATH
+        "Directory holding downloaded glTF research scenes (mirrors upstream scenes/ layout)")
+
+    function(vkw_download_gltf_file relative_path destination optional)
+        if(EXISTS "${destination}")
+            return()
+        endif()
+        set(url "https://raw.githubusercontent.com/ErfanMo77/gltf-research-scenes/${VKW_GLTF_RESEARCH_REF}/${relative_path}")
+        if(relative_path MATCHES "\\.(bin|hdr|png|jpg|jpeg|ktx2|exr|glb|tga)$")
+            set(url "https://media.githubusercontent.com/media/ErfanMo77/gltf-research-scenes/${VKW_GLTF_RESEARCH_REF}/${relative_path}")
+        endif()
+        if(NOT VKW_DOWNLOAD_GLTF_SCENES)
+            if(optional)
+                return()
+            endif()
+            message(FATAL_ERROR
+                "Missing glTF model file: ${destination}\n"
+                "Download it manually from ${url} or re-run with -DVKW_DOWNLOAD_GLTF_SCENES=ON.")
+        endif()
+        get_filename_component(destination_dir "${destination}" DIRECTORY)
+        file(MAKE_DIRECTORY "${destination_dir}")
+        file(DOWNLOAD "${url}" "${destination}" STATUS download_status TLS_VERIFY ON)
+        list(GET download_status 0 download_code)
+        if(NOT download_code EQUAL 0)
+            file(REMOVE "${destination}")
+            if(optional)
+                return()
+            endif()
+            message(FATAL_ERROR "Failed to download ${url}: ${download_status}")
+        endif()
+        if(relative_path MATCHES "\\.(bin|hdr|png)$")
+            file(READ "${destination}" download_head LIMIT 64)
+            string(FIND "${download_head}" "version https://git-lfs" lfs_pos)
+            if(lfs_pos EQUAL 0)
+                file(REMOVE "${destination}")
+                message(FATAL_ERROR
+                    "Downloaded LFS pointer instead of asset data for ${relative_path}; refusing to continue.")
+            endif()
+        endif()
+    endfunction()
+
+    function(vkw_download_gltf_scene scene_id)
+        string(REPLACE "-" "_" file_stem "${scene_id}")
+        set(base "scenes/${scene_id}/gltf")
+        set(dir "${VKW_GLTF_MODELS_DIR}/${base}")
+        vkw_download_gltf_file("${base}/${file_stem}_extended.gltf"
+                               "${dir}/${file_stem}_extended.gltf" FALSE)
+        vkw_download_gltf_file("${base}/${file_stem}.bin" "${dir}/${file_stem}.bin" FALSE)
+        vkw_download_gltf_file("${base}/${file_stem}_environment.hdr"
+                               "${dir}/${file_stem}_environment.hdr" TRUE)
+        vkw_download_gltf_file("${base}/${file_stem}_environment_LICENSE.txt"
+                               "${dir}/${file_stem}_environment_LICENSE.txt" TRUE)
+        string(TOUPPER "${scene_id}" macro_suffix)
+        string(REPLACE "-" "_" macro_suffix "${macro_suffix}")
+        set("VKW_GLTF_MODEL_${macro_suffix}" "${dir}/${file_stem}_extended.gltf" PARENT_SCOPE)
+    endfunction()
+
+    foreach(scene IN LISTS VKW_GLTF_SCENES)
+        vkw_download_gltf_scene("${scene}")
+        string(TOUPPER "${scene}" scene_upper)
+        string(REPLACE "-" "_" scene_upper "${scene_upper}")
+        set(model_var "VKW_GLTF_MODEL_${scene_upper}")
+        target_compile_definitions(vkw_gltf_renderer PRIVATE "${model_var}=\"${${model_var}}\"")
+    endforeach()
+    if("vintage-car" IN_LIST VKW_GLTF_SCENES)
+        vkw_download_gltf_file("scenes/common/sunflowers_environment.hdr"
+                               "${VKW_GLTF_MODELS_DIR}/scenes/common/sunflowers_environment.hdr" FALSE)
+    endif()
 endif()

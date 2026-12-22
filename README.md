@@ -233,9 +233,11 @@ examples/
                     跨队列信号量同步、可自动回退同队列）
   triangle_win32/   vkw_triangle：复用 common/Win32Window + swapchain + 三角形，
                     支持 --frames N、--screenshot frames
-  vintage_car/      vkw_vintage_car：加载 vintage_car_extended.gltf，使用 glTF
-                    相机 + 深度缓冲 + PBR shader 渲染，支持鼠标 Arcball 相机
-                    （左键旋转 / 右键或中键平移 / 滚轮缩放）、--frames N、
+  gltf_renderer/    vkw_gltf_renderer：从 ErfanMo77/gltf-research-scenes 按需下载
+                    的 glTF 场景（默认 vintage-car），用全局 bindless 描述符集 +
+                    深度缓冲 deferred 管线（Shadow/GBuffer/Lighting）渲染，
+                    支持鼠标 Arcball 相机（左键旋转 / 右键或中键平移 / 滚轮缩放）、
+                    --scene classroom|vintage-car|coffee-maker、--frames N、
                     --model path、--screenshot frames
 cmake/              ShaderCompiler.cmake（GLSL -> SPIR-V / 嵌入头文件）
 third_party/        示例专用 git submodule：cgltf、stb（stb_image）、glm
@@ -258,11 +260,22 @@ ctest --preset win-clang-debug
 # 或直接运行
 .\build\win-clang-debug\tests\vkw_tests.exe
 .\build\win-clang-debug\examples\vkw_triangle.exe --frames 60
-.\build\win-clang-debug\examples\vkw_vintage_car.exe --frames 60
+.\build\win-clang-debug\examples\vkw_gltf_renderer.exe --frames 60
+.\build\win-clang-debug\examples\vkw_gltf_renderer.exe --scene classroom --frames 60
 
 # 使用 Vulkan SDK 的 VK_LAYER_LUNARG_screenshot 抓帧（帧号从 0 开始，输出 .ppm）
-.\build\win-clang-debug\examples\vkw_vintage_car.exe --frames 3 `
+.\build\win-clang-debug\examples\vkw_gltf_renderer.exe --frames 3 `
   --screenshot 0 --screenshot-dir shots
+```
+
+glTF 渲染示例的场景模型不提交进仓库，配置阶段按 `VKW_GLTF_SCENES`
+（默认只下载 `vintage-car`，约 26 MB）从上游 `ErfanMo77/gltf-research-scenes`
+的固定 ref（默认标签 `v1.3.0`，见 `VKW_GLTF_RESEARCH_REF`）逐文件下载到构建目录
+`gltf-scenes/`（镜像上游 `scenes/` 布局）；下载已存在则跳过，`VKW_DOWNLOAD_GLTF_SCENES=OFF`
+可关闭下载并在文件缺失时于配置期报错。下载其它场景示例：
+
+```powershell
+cmake --preset win-clang-debug -DVKW_GLTF_SCENES="vintage-car;classroom;coffee-maker"
 ```
 
 示例的抓帧参数（仅启用时才加载截图层，需要 Vulkan SDK 的 `VkLayer_screenshot.json`）：
@@ -365,7 +378,7 @@ const VkCommandBuffer cmd = pool.Allocate();
   在 Windows 下公开定义 `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
   `Win32Window::TakeMouseInput()` 返回上一帧以来累计的鼠标位移、滚轮步数与按键状态
   并清零累计值；按住鼠标键时自动捕获鼠标，释放全部按键后归还捕获。
-- `vintage_car` 使用 `examples/common/ArcballCamera` 围绕场景包围盒中心观察：
+- `gltf_renderer` 使用 `examples/common/ArcballCamera` 围绕场景包围盒中心观察：
   yaw/pitch 球面轨道、`Pan` 按距离和垂直 FOV 换算世界位移、`Zoom` 指数缩放并限制
   距离范围；投影矩阵直接适配 Vulkan 裁剪空间（Y 翻转、深度 `[0, 1]`）。
 - 生成 mipmap 时，在 `Allocator::CreateImage` 中用 `MipLevelCount(width, height)`
@@ -378,8 +391,8 @@ const VkCommandBuffer cmd = pool.Allocate();
   加载外部缓冲区、展开节点层级/相机/材质，并通过 stb_image 将内嵌或外部纹理解码为
   RGBA8；`GpuScene` 负责上传顶点/索引缓冲、纹理与采样器并提供默认白色纹理。
 - 示例通过 `vkw::examples_glm` 使用 `third_party/glm` submodule（`GLM_FORCE_DEPTH_ZERO_TO_ONE`）：
-  场景顶点/材质/实例矩阵与 `vintage_car` 的相机、透视、lookAt 计算均使用 glm 类型；
-  Vulkan NDC 与 OpenGL 的 Y 方向相反，透视矩阵在 `vintage_car` 中翻转 Y 分量。
+  场景顶点/材质/实例矩阵与 `gltf_renderer` 的相机、透视、lookAt 计算均使用 glm 类型；
+  Vulkan NDC 与 OpenGL 的 Y 方向相反，透视矩阵在 `gltf_renderer` 中翻转 Y 分量。
 - 示例抓帧走 `VK_LAYER_LUNARG_screenshot`：`examples/common/Screenshot` 把层名与
   `frames` / `dir` / `format` 设置填入 `ContextCreateInfo::instance_layers` /
   `layer_settings`，由 `Context` 通过 `VK_EXT_layer_settings` 链入 instance 创建，
