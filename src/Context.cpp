@@ -500,6 +500,7 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
   host_image_copy_ = features.v14.hostImageCopy == VK_TRUE;
   vertex_input_dynamic_state_ = enable_vertex_input;
   shader_module_identifier_ = enable_shader_module_identifier;
+  descriptor_indexing_ = descriptor_indexing_available_;
 
   std::vector<std::uint32_t> family_next_queue(queue_families_.size(), 0);
   queues_.clear();
@@ -718,6 +719,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
   std::vector<QueueFamilyInfo> chosen_families;
   bool chosen_vertex_input_dynamic_state = false;
   bool chosen_shader_module_identifier = false;
+  bool chosen_descriptor_indexing = false;
   std::string last_reason = "no suitable physical device";
 
   for (const VkPhysicalDevice device : devices) {
@@ -785,6 +787,12 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       chosen_shader_module_identifier =
           has_shader_module_identifier_extension
           && features.shader_module_identifier.shaderModuleIdentifier == VK_TRUE;
+      chosen_descriptor_indexing =
+          features.v12.descriptorIndexing == VK_TRUE
+          && features.v12.runtimeDescriptorArray == VK_TRUE
+          && features.v12.descriptorBindingPartiallyBound == VK_TRUE
+          && features.v12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE
+          && features.v12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
     }
   }
 
@@ -811,6 +819,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
   queue_families_ = std::move(chosen_families);
   vertex_input_dynamic_state_available_ = chosen_vertex_input_dynamic_state;
   shader_module_identifier_available_ = chosen_shader_module_identifier;
+  descriptor_indexing_available_ = chosen_descriptor_indexing;
   shader_module_identifier_algorithm_uuid_ = chosen_identifier_algorithm_uuid;
   return VK_SUCCESS;
 }
@@ -844,6 +853,8 @@ void Context::Shutdown() {
   vertex_input_dynamic_state_ = false;
   shader_module_identifier_available_ = false;
   shader_module_identifier_ = false;
+  descriptor_indexing_available_ = false;
+  descriptor_indexing_ = false;
   shader_module_identifier_algorithm_uuid_ = {};
   properties_ = {};
 }

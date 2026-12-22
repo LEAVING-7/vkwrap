@@ -11,6 +11,7 @@
 #include "vkw/Access.hpp"
 #include "vkw/Assert.hpp"
 #include "vkw/Context.hpp"
+#include "vkw/Descriptors.hpp"
 #include "vkw/Stages.hpp"
 
 #include <volk.h>
@@ -553,6 +554,14 @@ inline void CmdPushDescriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_poi
                                std::span<const VkWriteDescriptorSet> writes) {
   vkCmdPushDescriptorSet(cmd, bind_point, layout, set, static_cast<std::uint32_t>(writes.size()),
                          writes.data());
+}
+
+// Binds one allocated descriptor set (no dynamic offsets).
+inline void CmdBindDescriptorSet(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
+                                 VkPipelineLayout layout, std::uint32_t set,
+                                 const DescriptorSet &descriptor_set) {
+  const VkDescriptorSet handle = descriptor_set.Handle();
+  vkCmdBindDescriptorSets(cmd, bind_point, layout, set, 1, &handle, 0, nullptr);
 }
 
 }  // namespace vkw

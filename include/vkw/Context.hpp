@@ -206,6 +206,17 @@ class Context final {
     return shader_module_identifier_;
   }
 
+  // True when the device supports and enabled the core descriptor indexing
+  // bits needed for bindless descriptor arrays (descriptorIndexing,
+  // runtimeDescriptorArray, descriptorBindingPartiallyBound,
+  // shaderSampledImageArrayNonUniformIndexing and
+  // descriptorBindingSampledImageUpdateAfterBind). These are queried from
+  // VkPhysicalDeviceVulkan12Features and are not mandatory for Vulkan 1.4.
+  [[nodiscard]]
+  auto DescriptorIndexingSupported() const -> bool {
+    return descriptor_indexing_;
+  }
+
   // Algorithm UUID reported by VK_EXT_shader_module_identifier. Empty when
   // ShaderModuleIdentifierSupported() is false. Identifiers are only portable
   // between devices with the same algorithm UUID.
@@ -238,6 +249,8 @@ class Context final {
   bool vertex_input_dynamic_state_ = false;
   bool shader_module_identifier_available_ = false;
   bool shader_module_identifier_ = false;
+  bool descriptor_indexing_available_ = false;
+  bool descriptor_indexing_ = false;
   std::array<std::uint8_t, VK_UUID_SIZE> shader_module_identifier_algorithm_uuid_{};
   VkPhysicalDeviceProperties properties_{};
   void *extra_features_ = nullptr;

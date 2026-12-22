@@ -1,23 +1,32 @@
 #version 450
 
-layout(set = 0, binding = 0) uniform FrameData {
+layout(set = 0, binding = 0) uniform CameraData {
     mat4 view_proj;
+    mat4 inv_view_proj;
     vec4 camera_pos;
-} frame;
+} camera;
 
-layout(set = 0, binding = 1) uniform sampler2D base_color_texture;
-layout(set = 0, binding = 2) uniform sampler2D metallic_roughness_texture;
+layout(set = 0, binding = 1) uniform FrameData {
+    uint frame_index;
+    float time;
+    vec2 viewport_size;
+    float pad0;
+    float pad1;
+} frame_data;
 
-layout(push_constant) uniform PushData {
-    mat4 model;
-    vec4 base_color;
-    vec4 params0; // metallic, roughness, clearcoat, clearcoatRoughness
-    vec4 params1; // transmission, ior, specular, unused
-} pc;
+layout(set = 0, binding = 2) uniform LightingData {
+    vec4 light_dir; // xyz: direction towards the key light
+    vec4 light_color;
+    mat4 light_view_proj;
+    vec4 shadow_params; // x: depth bias, y: normal offset (world units)
+} lighting;
 
-layout(location = 0) in vec3 v_world_pos;
-layout(location = 1) in vec3 v_normal;
-layout(location = 2) in vec2 v_uv;
+layout(set = 1, binding = 0) uniform sampler2D gAlbedo;
+layout(set = 1, binding = 1) uniform sampler2D gNormal;
+layout(set = 1, binding = 2) uniform sampler2D gDepth;
+layout(set = 1, binding = 3) uniform sampler2DShadow gShadow;
+
+layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 const float kPi = 3.14159265;
@@ -76,47 +85,54 @@ vec3 ShadeLight(vec3 normal, vec3 view, vec3 light_dir, vec3 radiance, vec3 base
     return (kd * base_color / kPi + spec) * radiance * NoL;
 }
 
+float ShadowFactor(vec3 world_pos, vec3 normal) {
+    const vec4 light_space = lighting.light_view_proj * vec4(world_pos + normal * lighting.shadow_params.y, 1.0);
+    const vec3 coords = light_space.xyz / light_space.w;
+    const vec2 shadow_uv = coords.xy * 0.5 + 0.5;
+    if (shadow_uv.x < 0.0 || shadow_uv.x > 1.0 || shadow_uv.y < 0.0 || shadow_uv.y > 1.0
+        || coords.z < 0.0 || coords.z > 1.0) {
+        return 1.0;
+    }
+    return texture(gShadow, vec3(shadow_uv, coords.z - lighting.shadow_params.x));
+}
+
 void main() {
-    const vec4 base_sample = texture(base_color_texture, v_uv);
-    const vec3 base_color = base_sample.rgb * pc.base_color.rgb;
-    float alpha = base_sample.a * pc.base_color.a;
-    const vec3 mr_sample = texture(metallic_roughness_texture, v_uv).rgb;
-    const float metallic = clamp(pc.params0.x * mr_sample.b, 0.0, 1.0);
-    const float roughness = clamp(pc.params0.y * mr_sample.g, 0.04, 1.0);
-    const float clearcoat = clamp(pc.params0.z, 0.0, 1.0);
-    const float clearcoat_roughness = clamp(pc.params0.w, 0.04, 1.0);
-    const float transmission = clamp(pc.params1.x, 0.0, 1.0);
-    const float specular = pc.params1.z;
+    const float depth = texture(gDepth, v_uv).r;
+    if (depth >= 1.0) {
+        const vec3 sky = mix(vec3(0.58, 0.63, 0.72), vec3(0.32, 0.36, 0.42), smoothstep(0.0, 1.0, v_uv.y));
+        out_color = vec4(sky, 1.0);
+        return;
+    }
 
-    const vec3 normal = normalize(v_normal);
-    const vec3 view = normalize(frame.camera_pos.xyz - v_world_pos);
-    const float NoV = max(dot(normal, view), 1e-4);
-    const vec3 f0 = mix(vec3(0.08 * specular), base_color, metallic);
+    const vec4 albedo_roughness = texture(gAlbedo, v_uv);
+    const vec4 normal_metallic = texture(gNormal, v_uv);
+    const vec3 base_color = albedo_roughness.rgb;
+    const float roughness = albedo_roughness.a;
+    const float metallic = normal_metallic.a;
+    const vec3 normal = normalize(normal_metallic.rgb * 2.0 - 1.0);
 
-    const vec3 key_dir = normalize(vec3(0.45, 0.80, 0.55));
+    const vec4 ndc = vec4(v_uv.x * 2.0 - 1.0, v_uv.y * 2.0 - 1.0, depth, 1.0);
+    const vec4 world_clip = camera.inv_view_proj * ndc;
+    const vec3 world_pos = world_clip.xyz / world_clip.w;
+
+    const vec3 view = normalize(camera.camera_pos.xyz - world_pos);
+    const vec3 f0 = mix(vec3(0.08), base_color, metallic);
+
+    const vec3 key_dir = normalize(lighting.light_dir.xyz);
+    const float shadow = ShadowFactor(world_pos, normal);
     const vec3 fill_dir = normalize(vec3(-0.60, 0.25, -0.50));
     const vec3 rim_dir = normalize(vec3(0.10, 0.35, -0.90));
 
     vec3 color = vec3(0.0);
-    color += ShadeLight(normal, view, key_dir, vec3(2.4, 2.3, 2.2), base_color, metallic, roughness, f0);
-    color += ShadeLight(normal, view, fill_dir, vec3(0.65, 0.75, 0.95), base_color, metallic, roughness, f0);
-    color += ShadeLight(normal, view, rim_dir, vec3(0.45, 0.50, 0.58), base_color, metallic, roughness, f0);
+    color += ShadeLight(normal, view, key_dir, lighting.light_color.rgb * shadow, base_color,
+                        metallic, roughness, f0);
+    color += ShadeLight(normal, view, fill_dir, vec3(0.65, 0.75, 0.95), base_color, metallic,
+                        roughness, f0);
+    color += ShadeLight(normal, view, rim_dir, vec3(0.45, 0.50, 0.58), base_color, metallic,
+                        roughness, f0);
 
     const vec3 reflection = reflect(-view, normal);
-
-    if (clearcoat > 0.001) {
-        const vec3 half_dir = normalize(view + key_dir);
-        const float NoL = max(dot(normal, key_dir), 0.0);
-        const float NoH = max(dot(normal, half_dir), 0.0);
-        const float VoH = max(dot(view, half_dir), 0.0);
-        const float Dc = DistributionGGX(NoH, clearcoat_roughness);
-        const vec3 Fc = FresnelSchlick(VoH, vec3(0.04));
-        const vec3 coat_spec = Dc * Fc / max(4.0 * NoV * max(NoL, 1e-4), 1e-4);
-        color += coat_spec * vec3(2.4, 2.3, 2.2) * NoL * clearcoat * 0.65;
-        const vec3 coat_env = EnvironmentColor(reflection, clearcoat_roughness);
-        color += coat_env * FresnelSchlick(NoV, vec3(0.04)).x * clearcoat * 0.5;
-    }
-
+    const float NoV = max(dot(normal, view), 1e-4);
     const vec3 f_env = FresnelSchlickRoughness(NoV, f0, roughness);
     const vec3 environment = EnvironmentColor(reflection, roughness);
     const vec3 diffuse_color = base_color * (1.0 - metallic);
@@ -126,13 +142,7 @@ void main() {
     const vec3 ambient_spec = environment * f_env * (1.0 - 0.55 * roughness);
     color += ambient_diffuse + ambient_spec;
 
-    if (transmission > 0.001) {
-        const vec3 glass = mix(color, environment * 1.1, 0.35 * transmission);
-        color = mix(color, glass, transmission);
-        alpha = mix(alpha, clamp(0.18 + 0.35 * (1.0 - NoV), 0.0, 1.0), transmission);
-    }
-
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    out_color = vec4(color, clamp(alpha, 0.0, 1.0));
+    out_color = vec4(color, 1.0);
 }

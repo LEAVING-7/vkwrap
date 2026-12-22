@@ -54,8 +54,12 @@ if(WIN32)
     target_link_libraries(vkw_vintage_car PRIVATE vkw::vkwrap vkw::examples_common)
     vkwrap_apply_options(vkw_vintage_car)
     vkwrap_embed_spirv(vkw_vintage_car "${CMAKE_CURRENT_BINARY_DIR}/generated"
-        vintage_car/shaders/pbr.vert
-        vintage_car/shaders/pbr.frag)
+        vintage_car/shaders/gbuffer.vert
+        vintage_car/shaders/gbuffer.frag
+        vintage_car/shaders/shadow.vert
+        vintage_car/shaders/shadow.frag
+        vintage_car/shaders/lighting.vert
+        vintage_car/shaders/lighting.frag)
     file(TO_CMAKE_PATH
         "${CMAKE_CURRENT_SOURCE_DIR}/vintage_car/models/vintage_car_extended.gltf"
         vkw_vintage_car_model)

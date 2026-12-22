@@ -1,15 +1,17 @@
 #version 450
 
-layout(set = 0, binding = 0) uniform FrameData {
+layout(set = 0, binding = 0) uniform CameraData {
     mat4 view_proj;
+    mat4 inv_view_proj;
     vec4 camera_pos;
-} frame;
+} camera;
 
 layout(push_constant) uniform PushData {
     mat4 model;
-    vec4 base_color;
-    vec4 params0; // metallic, roughness, clearcoat, clearcoatRoughness
-    vec4 params1; // transmission, ior, specular, unused
+    uint material_index;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 } pc;
 
 layout(location = 0) in vec3 in_position;
@@ -25,5 +27,5 @@ void main() {
     v_world_pos = world_position.xyz;
     v_normal = mat3(pc.model) * in_normal;
     v_uv = in_uv;
-    gl_Position = frame.view_proj * world_position;
+    gl_Position = camera.view_proj * world_position;
 }
