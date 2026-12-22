@@ -606,6 +606,27 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     return false;
   }
 
+  // Transparent pass pipeline: same forward shading, but alpha-blended and
+  // without depth writes. Drawn back-to-front after the opaque pass.
+  vkw::GraphicsPipeline transparent_pipeline;
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
+                                   std::span<const std::uint32_t>(forward_vert_spv),
+                                   std::span<const std::uint32_t>(forward_frag_spv))
+          .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
+          .DepthFormat(kDepthFormat)
+          .DepthTest(true)
+          .DepthWrite(false)
+          .DepthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL)
+          .CullMode(VK_CULL_MODE_NONE)
+          .Samples(VK_SAMPLE_COUNT_4_BIT)
+          .AlphaBlend(true)
+          .VertexInput(forward_reflection.VertexInputBindings(),
+                       forward_reflection.VertexInputAttributes())
+          .Build(context, transparent_pipeline)
+      != VK_SUCCESS) {
+    return false;
+  }
+
   vkw::ComputePipeline cull_pipeline;
   if (cull_pipeline.Init(device, pipeline_layout.Handle(),
                          std::span<const std::uint32_t>(light_cull_comp_spv))
@@ -974,30 +995,65 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     vkw::CmdBindDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, material_set);
   };
 
-  const auto draw_scene = [&](VkCommandBuffer cmd, bool shadow_pass) {
+  // Materials rendered in the transparent pass: BLEND alpha mode, any
+  // transmission (KHR_materials_transmission is a see-through pass in the
+  // glTF spec, whatever the alpha mode), or a translucent base factor.
+  const auto is_transparent_primitive = [&](const vkw::example::ScenePrimitive &primitive) -> bool {
+    const vkw::example::SceneMaterial &material = scene.Materials()[primitive.material];
+    return material.alpha_mode == vkw::example::SceneAlphaMode::Blend
+           || material.transmission > 0.0F || material.base_color.a < 1.0F;
+  };
+
+  const auto draw_scene = [&](VkCommandBuffer cmd, bool shadow_pass, bool transparent_pass,
+                              const glm::vec3 &sort_camera_pos) {
+    struct DrawItem {
+      const vkw::example::SceneInstance *instance;
+      const vkw::example::ScenePrimitive *primitive;
+      float distance_sq;
+    };
+    std::vector<DrawItem> draws;
+    draws.reserve(scene.Instances().size());
     for (const vkw::example::SceneInstance &instance : scene.Instances()) {
       for (std::uint32_t primitive_index = 0; primitive_index < instance.primitive_count;
            ++primitive_index) {
         const vkw::example::ScenePrimitive &primitive =
             scene.Primitives()[instance.first_primitive + primitive_index];
-        if (shadow_pass) {
-          const ShadowPush push{
-              .model = instance.world_matrix,
-              .light_view_proj = light_view_proj,
-          };
-          vkw::CmdPushConstants(cmd, pipeline_layout.Handle(),
-                                VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
-        } else {
-          const ForwardPush push{
-              .model = instance.world_matrix,
-              .material_index = primitive.material,
-          };
-          vkw::CmdPushConstants(cmd, pipeline_layout.Handle(),
-                                VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
+        if (is_transparent_primitive(primitive) != transparent_pass) {
+          continue;
         }
-        vkw::CmdDrawIndexed(cmd, primitive.index_count, 1, primitive.first_index,
-                            primitive.base_vertex, 0);
+        const glm::vec3 delta = glm::vec3(instance.world_matrix[3]) - sort_camera_pos;
+        draws.push_back(DrawItem{
+            .instance = &instance,
+            .primitive = &primitive,
+            .distance_sq = glm::dot(delta, delta),
+        });
       }
+    }
+    if (transparent_pass) {
+      // Blending is order-dependent: draw far instances first.
+      std::sort(draws.begin(), draws.end(),
+                [](const DrawItem &a, const DrawItem &b) { return a.distance_sq > b.distance_sq; });
+    }
+    for (const DrawItem &draw : draws) {
+      const vkw::example::SceneInstance &instance = *draw.instance;
+      const vkw::example::ScenePrimitive &primitive = *draw.primitive;
+      if (shadow_pass) {
+        const ShadowPush push{
+            .model = instance.world_matrix,
+            .light_view_proj = light_view_proj,
+        };
+        vkw::CmdPushConstants(cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
+      } else {
+        const ForwardPush push{
+            .model = instance.world_matrix,
+            .material_index = primitive.material,
+        };
+        vkw::CmdPushConstants(cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
+      }
+      vkw::CmdDrawIndexed(cmd, primitive.index_count, 1, primitive.first_index,
+                          primitive.base_vertex, 0);
     }
   };
 
@@ -1150,7 +1206,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
       vkw::CmdBindIndexBuffer(cmd, gpu_scene.IndexBuffer(), 0,
                               scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, true);
+      draw_scene(cmd, true, false, camera_position);
       vkw::CmdEndRendering(cmd);
     }
     vkw::CmdImageBarrier(cmd, shadow_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -1204,7 +1260,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
       vkw::CmdBindIndexBuffer(cmd, gpu_scene.IndexBuffer(), 0,
                               scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, false);
+      draw_scene(cmd, false, false, camera_position);
       vkw::CmdEndRendering(cmd);
     }
 
@@ -1231,9 +1287,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     vkw::CmdBufferBarrier(cmd, tile_light_buffers[slot].Handle(), stage::kComputeShader,
                           access::kShaderWrite, stage::kFragmentShader, access::kShaderRead);
 
-    // Forward shading directly into the MSAA color attachment (resolved to
-    // the swapchain image), testing against the prepass depth loaded from
-    // the same MSAA depth image.
+    // Forward shading of opaque geometry directly into the MSAA color
+    // attachment, testing against the prepass depth loaded from the same
+    // MSAA depth image. No resolve here: the transparent pass below blends
+    // into the same multisampled buffer and resolves to the swapchain.
     vkw::CmdImageBarrier(cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
                          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kLateFragmentTests,
@@ -1242,11 +1299,8 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                          access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
     vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
     {
-      VkRenderingAttachmentInfo color_attachment =
+      const VkRenderingAttachmentInfo color_attachment =
           vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F));
-      color_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      color_attachment.resolveImageView = swapchain.ImageView();
-      color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
       const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
           msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
       const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
@@ -1257,7 +1311,42 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
       vkw::CmdBindIndexBuffer(cmd, gpu_scene.IndexBuffer(), 0,
                               scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, false);
+      draw_scene(cmd, false, false, camera_position);
+      vkw::CmdEndRendering(cmd);
+    }
+
+    // Transparent pass: BLEND / transmission materials blended back-to-front
+    // over the opaque result in the same MSAA buffers (depth is loaded from
+    // the prepass and never written, so transparents sort against opaque
+    // geometry by test and against each other by draw order).
+    vkw::CmdImageBarrier(cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite,
+                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite, 0, 1, 0, 1);
+    vkw::CmdImageBarrier(cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kLateFragmentTests,
+                         access::kDepthStencilAttachmentWrite,
+                         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
+                         access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
+    {
+      VkRenderingAttachmentInfo color_attachment = vkw::MakeColorAttachment(
+          msaa_color_view.Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 0.0F),
+          VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+      color_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      color_attachment.resolveImageView = swapchain.ImageView();
+      color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
+          msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
+      vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
+      vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transparent_pipeline.Handle());
+      vkw::CmdSetViewportScissor(cmd, extent);
+      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
+      vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
+      vkw::CmdBindIndexBuffer(cmd, gpu_scene.IndexBuffer(), 0,
+                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
+      draw_scene(cmd, false, true, camera_position);
       vkw::CmdEndRendering(cmd);
     }
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());

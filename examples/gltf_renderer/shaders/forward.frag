@@ -245,5 +245,19 @@ void main() {
 
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    out_color = vec4(color, 1.0);
+
+    // Output alpha, consumed only by the transparent pass (blending is
+    // disabled in the opaque/depth pipelines). Transmission materials use
+    // a reflectance approximation: the transmitted fraction shows whatever
+    // the opaque pass already shaded behind the surface, while the
+    // reflected fraction (Schlick F0 from the IOR, e.g. ~0.04 for glass at
+    // ior 1.5) rises to opaque at grazing angles.
+    float opacity = base_sample.a * material.base_color.a;
+    if (material.params1.x > 0.0) {
+        const float ior = max(material.params1.y, 1.0);
+        const float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+        const float fresnel = f0 + (1.0 - f0) * pow(1.0 - NoV, 5.0);
+        opacity = mix(opacity, fresnel, material.params1.x);
+    }
+    out_color = vec4(color, opacity);
 }
