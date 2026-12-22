@@ -62,7 +62,7 @@ auto main() -> int {
   }
   std::printf("device: %s\n", context.Properties().deviceName);
 
-  const std::span<const vkw::QueueFamilyInfo> families = context.QueueFamilies();
+  const auto families = context.QueueFamilies();
   for (const vkw::QueueFamilyInfo &family : families) {
     std::printf("queue family %u: flags=0x%x queues=%u\n",
                 static_cast<unsigned>(family.family_index), static_cast<unsigned>(family.flags),
@@ -162,9 +162,8 @@ auto main() -> int {
   const bool cross_family = compute_queue.family_index != transfer_queue.family_index;
   const VkSharingMode device_sharing =
       cross_family ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
-  const std::span<const std::uint32_t> device_families =
-      cross_family ? std::span<const std::uint32_t>(shared_families)
-                   : std::span<const std::uint32_t>{};
+  const auto device_families = cross_family ? std::span<const std::uint32_t>(shared_families)
+                                            : std::span<const std::uint32_t>{};
 
   vkw::Buffer input_buffer = allocator.CreateBuffer(vkw::BufferDesc{
       .size = kBufferSize,

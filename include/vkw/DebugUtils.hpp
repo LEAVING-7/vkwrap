@@ -103,14 +103,14 @@ void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
 // Formats an error / warning and submits it through vkSubmitDebugUtilsMessageEXT.
 template <typename... Args>
 void ReportError(std::format_string<Args...> fmt, Args &&...args) {
-  const std::string message = std::format(fmt, std::forward<Args>(args)...);
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
   SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
 template <typename... Args>
 void ReportWarning(std::format_string<Args...> fmt, Args &&...args) {
-  const std::string message = std::format(fmt, std::forward<Args>(args)...);
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
   SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }

@@ -354,7 +354,7 @@ auto Context::Init(const ContextCreateInfo &create_info) -> VkResult {
     Shutdown();
     return result;
   }
-  const std::vector<QueueRequest> requests = NormalizeQueueRequests(create_info.queues);
+  const auto requests = NormalizeQueueRequests(create_info.queues);
   result = SelectPhysicalDevice(requests);
   if (result != VK_SUCCESS) {
     Shutdown();
@@ -537,7 +537,7 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
   }
   api_version_ = VK_API_VERSION_1_4;
 
-  const std::vector<VkExtensionProperties> available_extensions = EnumerateInstanceExtensions();
+  const auto available_extensions = EnumerateInstanceExtensions();
   std::vector<const char *> instance_extensions;
   instance_extensions.reserve(create_info.instance_extensions.size() + 2);
   for (const char *name : create_info.instance_extensions) {
@@ -718,7 +718,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       continue;
     }
 
-    const std::vector<VkExtensionProperties> extensions = EnumerateDeviceExtensions(device);
+    const auto extensions = EnumerateDeviceExtensions(device);
     const char *missing_extension = nullptr;
     for (const std::string &extension : enabled_extensions_) {
       if (!HasExtension(extensions, extension.c_str())) {
@@ -732,7 +732,7 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
       continue;
     }
 
-    const std::vector<QueueFamilyInfo> families = EnumerateQueueFamilies(device);
+    const auto families = EnumerateQueueFamilies(device);
     if (!queue_requests.empty()) {
       QueuePlan queue_plan;
       std::string plan_error;

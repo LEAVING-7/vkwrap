@@ -28,14 +28,14 @@ int g_failures = 0;
 
 template <typename... Args>
 void PrintLine(std::format_string<Args...> fmt, Args &&...args) {
-  const std::string line = std::format(fmt, std::forward<Args>(args)...);
+  const auto line = std::format(fmt, std::forward<Args>(args)...);
   std::fwrite(line.data(), 1, line.size(), stdout);
   std::fputc('\n', stdout);
 }
 
 template <typename... Args>
 void PrintError(std::format_string<Args...> fmt, Args &&...args) {
-  const std::string line = std::format(fmt, std::forward<Args>(args)...);
+  const auto line = std::format(fmt, std::forward<Args>(args)...);
   std::fwrite(line.data(), 1, line.size(), stderr);
   std::fputc('\n', stderr);
 }
@@ -181,13 +181,13 @@ auto TestComputeBda() -> void {
   REQUIRE_TRUE(input_buffer.Address() != 0);
   REQUIRE_TRUE(output_buffer.Address() != 0);
 
-  const std::vector<std::uint32_t> spirv =
+  const auto spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "compute_bda.comp.spv");
   REQUIRE_TRUE(!spirv.empty());
 
   vkw::PipelineLayout layout;
   REQUIRE_OK(layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)));
-  vkw::ShaderReflection reflection;
+  vkw::SpirvReflection reflection;
   REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_COMPUTE_BIT, spirv));
   REQUIRE_TRUE(reflection.Bindings().empty());
   REQUIRE_TRUE(reflection.DescriptorSetCount() == 0);
@@ -356,14 +356,14 @@ auto TestOffscreenGraphics() -> void {
   });
   REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
 
-  const std::vector<std::uint32_t> vert_spirv =
+  const auto vert_spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "fullscreen.vert.spv");
   REQUIRE_TRUE(!vert_spirv.empty());
-  const std::vector<std::uint32_t> frag_spirv =
+  const auto frag_spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "textured.frag.spv");
   REQUIRE_TRUE(!frag_spirv.empty());
 
-  vkw::ShaderReflection reflection;
+  vkw::SpirvReflection reflection;
   REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv));
   REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT, frag_spirv));
   REQUIRE_TRUE(reflection.Bindings().size() == 1);
@@ -468,7 +468,7 @@ auto TestOffscreenGraphics() -> void {
   };
   const auto expect_pixel = [&](std::uint32_t x, std::uint32_t y,
                                 std::array<std::uint8_t, 4> expected) -> void {
-    const std::array<std::uint8_t, 4> actual = pixel_at(x, y);
+    const auto actual = pixel_at(x, y);
     if (actual != expected) {
       CheckBool(false, "offscreen pixel mismatch");
       PrintError("pixel ({}, {}): got ({}, {}, {}, {}), expected ({}, {}, {}, {})", x, y, actual[0],
@@ -551,10 +551,10 @@ auto TestVertexInputModes() -> void {
   });
   REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
 
-  const std::vector<std::uint32_t> vert_spirv =
+  const auto vert_spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.vert.spv");
   REQUIRE_TRUE(!vert_spirv.empty());
-  const std::vector<std::uint32_t> frag_spirv =
+  const auto frag_spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.frag.spv");
   REQUIRE_TRUE(!frag_spirv.empty());
 
@@ -562,7 +562,7 @@ auto TestVertexInputModes() -> void {
   REQUIRE_OK(layout.Init(context.Device()));
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
 
-  vkw::ShaderReflection vert_reflection;
+  vkw::SpirvReflection vert_reflection;
   REQUIRE_TRUE(vert_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv));
   REQUIRE_TRUE(vert_reflection.VertexInputs().size() == 2);
   REQUIRE_TRUE(vert_reflection.VertexInputs()[0].location == 0);
@@ -794,7 +794,7 @@ auto TestContextQueueSelection() -> void {
   PrintLine("test: two-phase context queue selection");
   vkw::Context context;
   REQUIRE_OK(context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
-  const std::span<const vkw::QueueFamilyInfo> families = context.QueueFamilies();
+  const auto families = context.QueueFamilies();
   REQUIRE_TRUE(!families.empty());
   std::uint32_t chosen_family = UINT32_MAX;
   for (const vkw::QueueFamilyInfo &family : families) {
@@ -864,7 +864,7 @@ auto TestGenerateMipmaps() -> void {
   constexpr std::uint32_t kWidth = 4;
   constexpr std::uint32_t kHeight = 4;
   constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
-  const std::uint32_t mip_levels = vkw::MipLevelCount(kWidth, kHeight);
+  const auto mip_levels = vkw::MipLevelCount(kWidth, kHeight);
   REQUIRE_TRUE(mip_levels == 3);
 
   const VkImageCreateInfo image_info{
@@ -939,13 +939,12 @@ auto TestGenerateMipmaps() -> void {
 
 auto TestSpecializationConstants() -> void {
   PrintLine("test: specialization constants reflection");
-  const std::vector<std::uint32_t> spirv =
+  const auto spirv =
       ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "spec_constants.vert.spv");
   REQUIRE_TRUE(!spirv.empty());
-  vkw::ShaderReflection reflection;
+  vkw::SpirvReflection reflection;
   REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, spirv));
-  const std::span<const vkw::ReflectedSpecializationConstant> constants =
-      reflection.SpecializationConstants();
+  const auto constants = reflection.SpecializationConstants();
   REQUIRE_TRUE(constants.size() == 4);
   REQUIRE_TRUE(constants[0].constant_id == 0);
   REQUIRE_TRUE(constants[1].constant_id == 5);

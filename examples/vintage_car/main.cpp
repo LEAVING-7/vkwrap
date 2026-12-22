@@ -69,32 +69,32 @@ struct SurfaceHolder {
 };
 
 auto MakeArcballCamera(const vkw::example::Scene &scene) -> vkw::example::ArcballCamera {
-  const glm::vec3 center = scene.Bounds().Center();
-  const float radius = std::max(scene.Bounds().Radius(), 0.001F);
-  const glm::vec3 default_direction = glm::normalize(glm::vec3(0.55F, 0.35F, 0.75F));
+  const auto center = scene.Bounds().Center();
+  const auto radius = std::max(scene.Bounds().Radius(), 0.001F);
+  const auto default_direction = glm::normalize(glm::vec3(0.55F, 0.35F, 0.75F));
 
-  glm::vec3 position = center + default_direction * radius * 2.4F;
+  auto position = center + default_direction * radius * 2.4F;
   float yfov = 0.8F;
   float znear = std::max(radius * 0.01F, 0.001F);
   float zfar = radius * 30.0F;
   if (scene.Camera().valid) {
-    const glm::mat4 &world = scene.Camera().world_matrix;
+    const auto &world = scene.Camera().world_matrix;
     position = glm::vec3(world[3]);
     yfov = scene.Camera().yfov;
     znear = scene.Camera().znear;
     zfar = scene.Camera().zfar;
   }
 
-  glm::vec3 offset = position - center;
-  float distance = glm::length(offset);
+  auto offset = position - center;
+  auto distance = glm::length(offset);
   if (distance <= 1.0e-4F) {
     offset = default_direction;
     distance = radius * 2.4F;
   } else {
     offset /= distance;
   }
-  const float yaw = std::atan2(offset.x, offset.z);
-  const float pitch = std::asin(std::clamp(offset.y, -1.0F, 1.0F));
+  const auto yaw = std::atan2(offset.x, offset.z);
+  const auto pitch = std::asin(std::clamp(offset.y, -1.0F, 1.0F));
 
   vkw::example::ArcballCamera camera;
   camera.Init(center, distance, yaw, pitch, yfov, znear, zfar);
@@ -111,7 +111,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
          vkw::Allocator &allocator, const vkw::example::Scene &scene,
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
          int max_frames) -> bool {
-  const vkw::example::WindowSize initial_size = window.ClientSize();
+  const auto initial_size = window.ClientSize();
   const VkExtent2D initial_extent{
       .width = initial_size.width,
       .height = initial_size.height,
@@ -124,7 +124,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     return false;
   }
 
-  vkw::ShaderReflection reflection;
+  vkw::SpirvReflection reflection;
   if (!reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, std::span<const std::uint32_t>(pbr_vert_spv))
       || !reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT,
                               std::span<const std::uint32_t>(pbr_frag_spv))) {
@@ -173,8 +173,8 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     return false;
   }
 
-  const VkDevice device = context.Device();
-  const std::uint32_t queue_family = context.GraphicsQueue().family_index;
+  const auto device = context.Device();
+  const auto queue_family = context.GraphicsQueue().family_index;
   std::vector<vkw::CommandPool> pools;
   std::vector<VkCommandBuffer> command_buffers;
   std::vector<vkw::Image> depth_images;
@@ -249,10 +249,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   std::uint64_t frames_presented = 0;
 
   while (ok && window.ProcessMessages()) {
-    const vkw::example::WindowSize client_size = window.ClientSize();
-    const vkw::example::MouseInput mouse = window.TakeMouseInput();
-    const std::uint32_t width = client_size.width;
-    const std::uint32_t height = client_size.height;
+    const auto client_size = window.ClientSize();
+    const auto mouse = window.TakeMouseInput();
+    const auto width = client_size.width;
+    const auto height = client_size.height;
     if (width == 0 || height == 0) {
       Sleep(10);
       continue;
@@ -276,7 +276,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       }
     }
 
-    const VkExtent2D extent = swapchain.Extent();
+    const auto extent = swapchain.Extent();
     if (mouse.left) {
       camera.Orbit(static_cast<float>(mouse.delta_x), static_cast<float>(mouse.delta_y));
     }
@@ -288,14 +288,14 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       camera.Zoom(mouse.wheel_steps);
     }
 
-    const std::uint32_t slot = swapchain.FrameResourceIndex();
-    const std::uint64_t signal_value = frame_sync.BeginFrame(slot);
+    const auto slot = swapchain.FrameResourceIndex();
+    const auto signal_value = frame_sync.BeginFrame(slot);
     if (signal_value == 0) {
       ok = false;
       break;
     }
 
-    const VkResult acquire_result = swapchain.AcquireNextImage();
+    const auto acquire_result = swapchain.AcquireNextImage();
     if (acquire_result == VK_ERROR_OUT_OF_DATE_KHR) {
       continue;
     }
@@ -305,7 +305,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       break;
     }
 
-    const float aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
+    const auto aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
     FrameUniforms uniforms;
     uniforms.view_proj = camera.ViewProjection(aspect);
     uniforms.camera_pos = glm::vec4(camera.Position(), 1.0F);
@@ -440,7 +440,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       break;
     }
 
-    const VkResult present_result = swapchain.Present();
+    const auto present_result = swapchain.Present();
     if (present_result == VK_ERROR_OUT_OF_DATE_KHR) {
       continue;
     }
@@ -499,8 +499,8 @@ auto main(int argc, char **argv) -> int {
   std::printf("bounds: min=(%.2f, %.2f, %.2f) max=(%.2f, %.2f, %.2f)\n", bounds.min.x, bounds.min.y,
               bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z);
   vkw::example::ArcballCamera camera = MakeArcballCamera(scene);
-  const glm::vec3 camera_position = camera.Position();
-  const glm::vec3 camera_forward = camera.Forward();
+  const auto camera_position = camera.Position();
+  const auto camera_forward = camera.Forward();
   std::printf("camera: %s pos=(%.2f, %.2f, %.2f) forward=(%.2f, %.2f, %.2f) yfov=%.3f\n",
               scene.Camera().valid ? "gltf" : "auto", camera_position.x, camera_position.y,
               camera_position.z, camera_forward.x, camera_forward.y, camera_forward.z,

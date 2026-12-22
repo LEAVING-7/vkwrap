@@ -116,8 +116,8 @@ auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base
   } else {
     std::string uri(image.uri);
     cgltf_decode_uri(uri.data());
-    const std::filesystem::path image_path = base_dir / std::filesystem::path(uri);
-    const std::string image_path_string = image_path.string();
+    const auto image_path = base_dir / std::filesystem::path(uri);
+    const auto image_path_string = image_path.string();
     pixels = stbi_load(image_path_string.c_str(), &width, &height, &channels, 4);
   }
 
@@ -170,7 +170,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
     return false;
   }
 
-  const std::string path_string = path.string();
+  const auto path_string = path.string();
   const cgltf_options options{};
   cgltf_data *raw_data = nullptr;
   const cgltf_result parse_result = cgltf_parse_file(&options, path_string.c_str(), &raw_data);
@@ -194,7 +194,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
     return false;
   };
 
-  const std::filesystem::path base_dir = path.parent_path();
+  const auto base_dir = path.parent_path();
 
   // Textures (decoded to RGBA8 through stb_image). glTF texture indices map to
   // compact Scene texture indices; failed/skipped textures map to -1.
@@ -284,7 +284,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
 
   bool has_bounds = false;
   const auto expand_bounds = [&](const glm::vec3 &point, const glm::mat4 &m) {
-    const glm::vec3 transformed = glm::vec3(m * glm::vec4(point, 1.0F));
+    const auto transformed = glm::vec3(m * glm::vec4(point, 1.0F));
     if (!has_bounds) {
       bounds_.min = transformed;
       bounds_.max = transformed;
@@ -477,7 +477,7 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
       [&](std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> rgba8, bool srgb,
           VkFilter mag_filter, VkFilter min_filter, VkSamplerAddressMode address_u,
           VkSamplerAddressMode address_v, TextureResource &out) -> VkResult {
-    const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    const auto format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     const VkImageCreateInfo image_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -550,7 +550,7 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
     return result;
   }
 
-  const std::span<const SceneTexture> scene_textures = scene.Textures();
+  const auto scene_textures = scene.Textures();
   textures_.reserve(scene_textures.size());
   for (const SceneTexture &texture : scene_textures) {
     textures_.emplace_back();

@@ -47,7 +47,7 @@ auto CommandPool::AllocateMany(VkCommandBufferLevel level, std::uint32_t count)
 }
 
 auto CommandPool::Allocate(VkCommandBufferLevel level) -> VkCommandBuffer {
-  const std::vector<VkCommandBuffer> buffers = AllocateMany(level, 1);
+  const auto buffers = AllocateMany(level, 1);
   return buffers.empty() ? VK_NULL_HANDLE : buffers[0];
 }
 

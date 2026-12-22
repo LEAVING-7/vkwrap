@@ -54,15 +54,15 @@ struct ReflectedSpecializationConstant {
 // SPIR-V reflection built on the Vulkan SDK's SPIRV-Reflect. Add one entry
 // point per shader stage, then either query the merged resources directly,
 // generate Vulkan layouts from them, or validate hand-written layouts.
-class ShaderReflection final {
+class SpirvReflection final {
  public:
-  ShaderReflection();
-  ~ShaderReflection();
-  ShaderReflection(const ShaderReflection &) = delete;
-  auto operator=(const ShaderReflection &) -> ShaderReflection & = delete;
+  SpirvReflection();
+  ~SpirvReflection();
+  SpirvReflection(const SpirvReflection &) = delete;
+  auto operator=(const SpirvReflection &) -> SpirvReflection & = delete;
 
-  ShaderReflection(ShaderReflection &&other) noexcept;
-  auto operator=(ShaderReflection &&other) noexcept -> ShaderReflection &;
+  SpirvReflection(SpirvReflection &&other) noexcept;
+  auto operator=(SpirvReflection &&other) noexcept -> SpirvReflection &;
 
   // Parses one SPIR-V module at `entry_point`, verifies that its execution
   // model matches `stage`, and merges its descriptor bindings, push constant

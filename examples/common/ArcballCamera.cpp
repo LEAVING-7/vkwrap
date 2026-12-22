@@ -79,7 +79,7 @@ auto ArcballCamera::ViewMatrix() const -> glm::mat4 {
 
 auto ArcballCamera::ProjectionMatrix(float aspect) const -> glm::mat4 {
   VKW_ASSERT(aspect > 0.0F);
-  glm::mat4 projection = glm::perspectiveRH_ZO(yfov_, aspect, znear_, zfar_);
+  auto projection = glm::perspectiveRH_ZO(yfov_, aspect, znear_, zfar_);
   // GLM assumes OpenGL NDC (Y up); Vulkan's Y axis points down.
   projection[1][1] *= -1.0F;
   return projection;

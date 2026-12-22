@@ -75,9 +75,9 @@
   通过 `ReportError` 报告；失败时输出管线为空句柄。
 - `ComputePipeline` 仍使用简单 `Init(...)`，不需要 builder。
 
-### SPIR-V 反射与布局生成（ShaderReflection）
+### SPIR-V 反射与布局生成（SpirvReflection）
 
-`ShaderReflection` 使用 Vulkan SDK 的 SPIRV-Reflect 解析一个或多个着色器入口点，并按 `(set, binding)` 合并资源：
+`SpirvReflection` 使用 Vulkan SDK 的 SPIRV-Reflect 解析一个或多个着色器入口点，并按 `(set, binding)` 合并资源：
 
 - `AddStage(stage, spirv, entry_point = "main")`：解析 SPIR-V，校验入口点执行模型与 `stage`
   一致；跨阶段相同绑定合并 `stageFlags`，类型冲突会报告错误，数组数量取最大值
@@ -105,7 +105,7 @@
   无重复、大小匹配且 data 区间不越界；空指针/空 entry 视为使用默认值通过。
 
 ```cpp
-vkw::ShaderReflection reflection;
+vkw::SpirvReflection reflection;
 reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv);
 reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT, frag_spirv);
 std::vector<vkw::DescriptorSetLayout> set_layouts;
@@ -177,7 +177,7 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   - Volk：`$VULKAN_SDK/Include/Volk/volk.h` 与 `volk.c`（动态加载 Vulkan 入口点）
   - VMA：`$VULKAN_SDK/Include/vma/vk_mem_alloc.h`（`src/VmaImpl.cpp` 编译实现）
   - SPIRV-Reflect：`$VULKAN_SDK/Source/SPIRV-Reflect/spirv_reflect.h` 与
-    `spirv_reflect.c`（编译为静态库 `vkwrap_spirv_reflect`，供 `ShaderReflection` 使用）
+    `spirv_reflect.c`（编译为静态库 `vkwrap_spirv_reflect`，供 `SpirvReflection` 使用）
   - CMake 会检查上述路径，可在配置时用 `VKWRAP_VOLK_INCLUDE_DIR` /
     `VKWRAP_VMA_INCLUDE_DIR` / `VKWRAP_SPIRV_REFLECT_DIR` 覆盖；找不到即报错
 - 示例专用第三方源码由 git submodule 管理（`.gitmodules` 中设置 `update = none`，
@@ -208,7 +208,7 @@ include/vkw/
   Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
   Pipeline.hpp      PipelineLayout、GraphicsPipeline、GraphicsPipelineBuilder、
                     ComputePipeline
-  Reflection.hpp    ShaderReflection：SPIRV-Reflect 解析、binding/pipeline layout
+  Reflection.hpp    SpirvReflection：SPIRV-Reflect 解析、binding/pipeline layout
                     生成与布局校验
   Swapchain.hpp     Swapchain（images / frames-in-flight 解耦）
   FrameSync.hpp     FrameSync（时间线信号量帧同步）
@@ -344,7 +344,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 | `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment`；`CmdBeginRendering` / `CmdEndRendering`；`CmdPipelineBarrier2` / `CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdBindPipeline`、`CmdDraw` / `CmdDrawIndexed` / `CmdDispatch`、`CmdCopyBuffer` / `CmdCopyBufferToImage` / `CmdCopyImageToBuffer` / `CmdBlitImage`（数组参数用 `std::span`）；`CmdBindVertexBuffers` / `CmdBindVertexBuffers2`（`std::span`）、`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`、`CmdBindIndexBuffer`；`CmdSetViewport` / `CmdSetScissor` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount`（`std::span`）、`CmdSetViewportScissor`；动态状态 `CmdSet*` 封装（开关用 `bool`）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdPushConstants`（类型化值或 `std::span<const std::byte>`）；`CmdPushDescriptors`。 |
 | `Stages` / `Access` | `vkw::stage::k...`：`VK_PIPELINE_STAGE_2_*` 的 `VkPipelineStageFlags2` 常量别名；`vkw::access::k...`：`VK_ACCESS_2_*` 的 `VkAccessFlags2` 常量别名，均可直接用 `|` 组合。 |
 | `Pipeline` | `PipelineLayout`（保留 `PushConstantRanges()` 供校验）；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
-| `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `ShaderReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
+| `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `SpirvReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
 | `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |

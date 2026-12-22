@@ -25,7 +25,7 @@ namespace {
 
 auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
          int max_frames) -> bool {
-  const vkw::example::WindowSize initial_size = window.ClientSize();
+  const auto initial_size = window.ClientSize();
   const VkExtent2D initial_extent{
       .width = initial_size.width,
       .height = initial_size.height,
@@ -59,8 +59,8 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     return false;
   }
 
-  const VkDevice device = context.Device();
-  const std::uint32_t queue_family = context.GraphicsQueue().family_index;
+  const auto device = context.Device();
+  const auto queue_family = context.GraphicsQueue().family_index;
   std::vector<vkw::CommandPool> pools;
   std::vector<VkCommandBuffer> command_buffers;
 
@@ -82,9 +82,9 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   bool ok = ensure_frame_resources(swapchain.FramesInFlight());
   std::uint64_t frames_presented = 0;
   while (ok && window.ProcessMessages()) {
-    const vkw::example::WindowSize client_size = window.ClientSize();
-    const std::uint32_t width = client_size.width;
-    const std::uint32_t height = client_size.height;
+    const auto client_size = window.ClientSize();
+    const auto width = client_size.width;
+    const auto height = client_size.height;
     if (width == 0 || height == 0) {
       Sleep(10);
       continue;
@@ -108,14 +108,14 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       }
     }
 
-    const std::uint32_t slot = swapchain.FrameResourceIndex();
-    const std::uint64_t signal_value = frame_sync.BeginFrame(slot);
+    const auto slot = swapchain.FrameResourceIndex();
+    const auto signal_value = frame_sync.BeginFrame(slot);
     if (signal_value == 0) {
       ok = false;
       break;
     }
 
-    const VkResult acquire_result = swapchain.AcquireNextImage();
+    const auto acquire_result = swapchain.AcquireNextImage();
     if (acquire_result == VK_ERROR_OUT_OF_DATE_KHR) {
       continue;
     }
@@ -173,7 +173,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
       break;
     }
 
-    const VkResult present_result = swapchain.Present();
+    const auto present_result = swapchain.Present();
     if (present_result == VK_ERROR_OUT_OF_DATE_KHR) {
       continue;
     }

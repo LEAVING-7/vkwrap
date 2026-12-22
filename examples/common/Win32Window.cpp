@@ -186,8 +186,8 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
       break;
     case WM_MOUSEMOVE:
       if (window != nullptr) {
-        const std::int32_t x = MouseX(lparam);
-        const std::int32_t y = MouseY(lparam);
+        const auto x = MouseX(lparam);
+        const auto y = MouseY(lparam);
         if (window->mouse_position_valid_
             && (window->mouse_left_ || window->mouse_middle_ || window->mouse_right_)) {
           window->mouse_delta_x_ += x - window->mouse_x_;
@@ -202,8 +202,8 @@ auto CALLBACK Win32Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
     case WM_RBUTTONDOWN:
     case WM_MBUTTONDOWN:
       if (window != nullptr) {
-        const std::int32_t x = MouseX(lparam);
-        const std::int32_t y = MouseY(lparam);
+        const auto x = MouseX(lparam);
+        const auto y = MouseY(lparam);
         window->mouse_x_ = x;
         window->mouse_y_ = y;
         window->mouse_position_valid_ = true;

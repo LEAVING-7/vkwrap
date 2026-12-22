@@ -381,8 +381,8 @@ auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout i
   VKW_ASSERT(image.ArrayLayers() > 0);
   VKW_ASSERT(filter == VK_FILTER_NEAREST || filter == VK_FILTER_LINEAR);
 
-  const std::uint32_t mip_levels = image.MipLevels();
-  const std::uint32_t array_layers = image.ArrayLayers();
+  const auto mip_levels = image.MipLevels();
+  const auto array_layers = image.ArrayLayers();
   if (mip_levels == 1) {
     if (initial_layout == final_layout) {
       return VK_SUCCESS;
@@ -396,20 +396,17 @@ auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout i
   }
 
   VKW_ASSERT(initial_layout != VK_IMAGE_LAYOUT_UNDEFINED);
-  const VkImageUsageFlags required_usage =
-      static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
-      | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  const auto required_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                              | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
   VKW_ASSERT((image.Usage() & required_usage) == required_usage);
   VKW_ASSERT(image.Samples() == VK_SAMPLE_COUNT_1_BIT);
 
   VkFormatProperties properties{};
   vkGetPhysicalDeviceFormatProperties(context.PhysicalDevice(), image.Format(), &properties);
-  const VkFormatFeatureFlags features = image.Tiling() == VK_IMAGE_TILING_LINEAR
-                                            ? properties.linearTilingFeatures
-                                            : properties.optimalTilingFeatures;
-  VkFormatFeatureFlags required_features =
-      static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_SRC_BIT)
-      | static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_DST_BIT);
+  const auto features = image.Tiling() == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures
+                                                                 : properties.optimalTilingFeatures;
+  auto required_features = static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+                           | static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_DST_BIT);
   if (filter == VK_FILTER_LINEAR) {
     required_features |=
         static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
@@ -429,7 +426,7 @@ auto GenerateMipmaps(const Context &context, const Image &image, VkImageLayout i
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
                     stage::kTransfer, access::kTransferWrite, 1, mip_levels - 1, 0, array_layers);
 
-    VkExtent3D src_extent = image.Extent();
+    auto src_extent = image.Extent();
     for (std::uint32_t level = 1; level < mip_levels; ++level) {
       const VkExtent3D dst_extent{
           .width = std::max(1U, src_extent.width / 2U),
