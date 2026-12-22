@@ -262,8 +262,7 @@ auto UploadBuffer(const Context &context, Allocator &allocator, VkBufferUsageFla
     return Buffer{};
   }
   const VkResult result = ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
-    const VkBufferCopy region{.size = data.size()};
-    vkCmdCopyBuffer(cmd, staging.Handle(), buffer.Handle(), 1, &region);
+    CmdCopyBuffer(cmd, staging.Handle(), buffer.Handle(), data.size());
   });
   if (result != VK_SUCCESS) {
     return Buffer{};
@@ -343,9 +342,8 @@ auto UploadImageData(const Context &context, Allocator &allocator, VkImage image
   VKW_ASSERT(staging.Write(data.data(), data.size()));
   return ImmediateSubmit(context, [&](VkCommandBuffer cmd) -> void {
     CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                    VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, 1, 0, 1);
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
+                    stage::kTransfer, access::kTransferWrite, 0, 1, 0, 1);
     const VkBufferImageCopy region{
         .bufferOffset = 0,
         .bufferRowLength = 0,
@@ -357,13 +355,12 @@ auto UploadImageData(const Context &context, Allocator &allocator, VkImage image
         .imageOffset = {0, 0, 0},
         .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
     };
-    vkCmdCopyBufferToImage(cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                           &region);
+    CmdCopyBufferToImage(cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         region);
     CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    final_layout, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, 0, 1, 0, 1);
+                    final_layout, stage::kTransfer, access::kTransferWrite,
+                    stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
+                    access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, 1);
   });
 }
 

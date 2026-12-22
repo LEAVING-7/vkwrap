@@ -1,6 +1,7 @@
 #include "vkw/Context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,7 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Enumerate.hpp"
 
 namespace vkw {
 namespace {
@@ -27,58 +29,37 @@ auto HasExtension(const std::vector<VkExtensionProperties> &available, const cha
 }
 
 auto EnumerateInstanceExtensions() -> std::vector<VkExtensionProperties> {
-  std::uint32_t count = 0;
-  (void)vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-  std::vector<VkExtensionProperties> extensions(count);
-  if (count > 0) {
-    (void)vkEnumerateInstanceExtensionProperties(nullptr, &count, extensions.data());
-  }
+  std::vector<VkExtensionProperties> extensions;
+  (void)EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, nullptr);
   return extensions;
 }
 
 auto EnumerateDeviceExtensions(VkPhysicalDevice device) -> std::vector<VkExtensionProperties> {
-  std::uint32_t count = 0;
-  (void)vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
-  std::vector<VkExtensionProperties> extensions(count);
-  if (count > 0) {
-    (void)vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data());
-  }
+  std::vector<VkExtensionProperties> extensions;
+  (void)EnumerateVector<vkEnumerateDeviceExtensionProperties>(extensions, device, nullptr);
   return extensions;
 }
 
 auto HasLayer(const char *name) -> bool {
-  std::uint32_t count = 0;
-  (void)vkEnumerateInstanceLayerProperties(&count, nullptr);
-  std::vector<VkLayerProperties> layers(count);
-  if (count > 0) {
-    (void)vkEnumerateInstanceLayerProperties(&count, layers.data());
-  }
+  std::vector<VkLayerProperties> layers;
+  (void)EnumerateVector<vkEnumerateInstanceLayerProperties>(layers);
   return std::any_of(layers.begin(), layers.end(), [name](const VkLayerProperties &layer) -> bool {
     return std::strcmp(layer.layerName, name) == 0;
   });
 }
 
 auto HasLayerExtension(const char *layer_name, const char *extension_name) -> bool {
-  std::uint32_t count = 0;
-  if (vkEnumerateInstanceExtensionProperties(layer_name, &count, nullptr) != VK_SUCCESS) {
-    return false;
-  }
-  std::vector<VkExtensionProperties> extensions(count);
-  if (count > 0
-      && vkEnumerateInstanceExtensionProperties(layer_name, &count, extensions.data())
-             != VK_SUCCESS) {
+  std::vector<VkExtensionProperties> extensions;
+  if (EnumerateVector<vkEnumerateInstanceExtensionProperties>(extensions, layer_name)
+      != VK_SUCCESS) {
     return false;
   }
   return HasExtension(extensions, extension_name);
 }
 
 auto EnumerateQueueFamilies(VkPhysicalDevice device) -> std::vector<QueueFamilyInfo> {
-  std::uint32_t count = 0;
-  vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
-  std::vector<VkQueueFamilyProperties> properties(count);
-  if (count > 0) {
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, properties.data());
-  }
+  std::vector<VkQueueFamilyProperties> properties;
+  (void)EnumerateVector<vkGetPhysicalDeviceQueueFamilyProperties>(properties, device);
   std::vector<QueueFamilyInfo> families;
   families.reserve(properties.size());
   for (std::uint32_t i = 0; i < properties.size(); ++i) {
@@ -233,11 +214,6 @@ auto DeviceTypeScore(VkPhysicalDeviceType type) -> int {
     default:
       return 0;
   }
-}
-
-auto ApiVersionString(std::uint32_t version) -> std::string {
-  return std::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
-                     VK_VERSION_PATCH(version));
 }
 
 VKAPI_ATTR auto VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -523,7 +499,11 @@ auto Context::InitDevice(std::span<const QueueSelection> selections) -> VkResult
     selection_ranges_.push_back(range);
   }
   for (std::size_t i = 0; i < queues_.size(); ++i) {
-    SetObjectName(device_, queues_[i].queue, std::format("vkwrap.queue[{}]", i));
+    std::array<char, 32> queue_name{};
+    const auto formatted =
+        std::format_to_n(queue_name.data(), queue_name.size() - 1, "vkwrap.queue[{}]", i);
+    *formatted.out = '\0';
+    SetObjectName(device_, queues_[i].queue, queue_name.data());
   }
   return VK_SUCCESS;
 }
@@ -550,7 +530,8 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
     (void)vkEnumerateInstanceVersion(&loader_version);
   }
   if (loader_version < VK_API_VERSION_1_4) {
-    ReportError("Vulkan 1.4 loader required, found {}", ApiVersionString(loader_version));
+    ReportError("Vulkan 1.4 loader required, found {}.{}.{}", VK_VERSION_MAJOR(loader_version),
+                VK_VERSION_MINOR(loader_version), VK_VERSION_PATCH(loader_version));
     return VK_ERROR_INCOMPATIBLE_DRIVER;
   }
   api_version_ = VK_API_VERSION_1_4;
@@ -709,14 +690,11 @@ auto Context::CreateInstance(const ContextCreateInfo &create_info) -> VkResult {
 
 auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests) -> VkResult {
   std::vector<VkPhysicalDevice> devices;
-  std::uint32_t device_count = 0;
-  (void)vkEnumeratePhysicalDevices(instance_, &device_count, nullptr);
-  if (device_count == 0) {
+  (void)EnumerateVector<vkEnumeratePhysicalDevices>(devices, instance_);
+  if (devices.empty()) {
     ReportError("no Vulkan physical device found");
     return VK_ERROR_INCOMPATIBLE_DRIVER;
   }
-  devices.resize(device_count);
-  (void)vkEnumeratePhysicalDevices(instance_, &device_count, devices.data());
 
   VkPhysicalDevice chosen = VK_NULL_HANDLE;
   int best_score = -1;
@@ -732,8 +710,10 @@ auto Context::SelectPhysicalDevice(std::span<const QueueRequest> queue_requests)
     vkGetPhysicalDeviceProperties2(device, &properties2);
     const VkPhysicalDeviceProperties &properties = properties2.properties;
     if (properties.apiVersion < VK_API_VERSION_1_4) {
-      last_reason = std::format("{} reports Vulkan {}", properties.deviceName,
-                                ApiVersionString(properties.apiVersion));
+      last_reason = std::format("{} reports Vulkan {}.{}.{}", properties.deviceName,
+                                VK_VERSION_MAJOR(properties.apiVersion),
+                                VK_VERSION_MINOR(properties.apiVersion),
+                                VK_VERSION_PATCH(properties.apiVersion));
       continue;
     }
 

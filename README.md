@@ -51,10 +51,10 @@
 
 `GraphicsPipeline` 只作为 RAII 句柄，唯一创建入口是 `GraphicsPipelineBuilder`：
 
-- viewport / scissor 始终动态（`CmdSetViewportScissor` 可直接设置单个 viewport/scissor；
-  多 viewport 时直接调用 `vkCmdSetViewportWithCount` / `vkCmdSetScissorWithCount`）；
-  其余状态由 builder 方法静态烘焙（blend attachment、blend constants、stencil、
-  depth bounds、logic op 等）。
+- viewport / scissor 始终动态（`CmdSetViewportScissor` 可直接设置单个 viewport/scissor，
+  或使用 `CmdSetViewport` / `CmdSetScissor`、`CmdSetViewportWithCount` /
+  `CmdSetScissorWithCount` 传入 `std::span`）；其余状态由 builder 方法静态烘焙
+  （blend attachment、blend constants、stencil、depth bounds、logic op 等）。
 - 顶点输入二选一：
   - 默认：空静态 `pVertexInputState`；
   - `VertexInput(bindings, attributes)`：静态 `pVertexInputState`，`CmdBindVertexBuffer`
@@ -66,8 +66,8 @@
     （`VK_DYNAMIC_STATE_CULL_MODE`、`DEPTH_TEST_ENABLE`、`PRIMITIVE_TOPOLOGY`、
     `RASTERIZER_DISCARD_ENABLE`、`DEPTH_BIAS_ENABLE`、`PRIMITIVE_RESTART_ENABLE`、
     `VIEWPORT_WITH_COUNT` / `SCISSOR_WITH_COUNT` 等）无需扩展/feature，绘制前
-    直接调用对应的 `vkCmdSet*`（如 `vkCmdSetCullMode`），框架不再为这些 1:1
-    setter 提供薄封装；
+    通过 `Commands.hpp` 的 `CmdSet*` 封装设置（如 `CmdSetCullMode`、
+    `CmdSetDepthTestEnable`，布尔/数组参数使用 `bool` / `std::span`）；
   - EDS2 可选状态（`LOGIC_OP` / `PATCH_CONTROL_POINTS`）与 EDS3 状态不内建封装：
     通过 `device_extensions` + `extra_features` 显式开启扩展/feature 后，在 builder 中
     用 `DynamicState(token)` 加入 token，并直接调用对应的 `vkCmdSet*EXT`。
@@ -148,10 +148,13 @@ include/vkw/
   DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
                     ReportError / ReportWarning / SubmitDebugMessage
   Context.hpp       Context：instance / physical device / device / queues
+  Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector<vkFn>(out, ...)
   Allocator.hpp     Allocator、Buffer、Image、ImageView、Sampler、
                     UploadBuffer、UploadImageData
   Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
                     viewport/scissor、动态顶点输入、push constants / push descriptors
+  Stages.hpp        VK_PIPELINE_STAGE_2_* 常量别名（vkw::stage）
+  Access.hpp        VK_ACCESS_2_* 常量别名（vkw::access）
   Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
   Pipeline.hpp      PipelineLayout、GraphicsPipeline、GraphicsPipelineBuilder、
                     ComputePipeline
@@ -281,8 +284,10 @@ const VkCommandBuffer cmd = pool.Allocate();
 | 模块 | 主要内容 |
 | --- | --- |
 | `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state 等）支持时自动启用；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；支持额外 `instance_layers` 与经 `VK_EXT_layer_settings` 传入 `layer_settings`；验证层设置、`extra_features` 扩展特性链；队列命名。 |
+| `Enumerate` | 两阶段 vector 枚举模板 `EnumerateVector<vkFn>(out, prefix_args...)`：`vkFn` 是 volk 函数指针变量名（`template <auto &Fn>` 非类型模板实参），元素类型 `T` 从 `std::vector<T> &out` 推导，自动查询 count、resize、填充并处理 `VK_INCOMPLETE`，兼容返回 `VkResult` 或 `void` 的枚举接口（如 queue family properties）。 |
 | `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径。 |
-| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment` / `CmdBeginRendering`；`CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdSetViewportScissor`；动态状态与渲染结束直接调用 `vkCmd*`；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`；`CmdPushConstants`（类型化值版本）；`CmdPushDescriptors`。 |
+| `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment`；`CmdBeginRendering` / `CmdEndRendering`；`CmdPipelineBarrier2` / `CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdBindPipeline`、`CmdDraw` / `CmdDrawIndexed` / `CmdDispatch`、`CmdCopyBuffer` / `CmdCopyBufferToImage` / `CmdCopyImageToBuffer`（数组参数用 `std::span`）；`CmdBindVertexBuffers` / `CmdBindVertexBuffers2`（`std::span`）、`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`、`CmdBindIndexBuffer`；`CmdSetViewport` / `CmdSetScissor` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount`（`std::span`）、`CmdSetViewportScissor`；动态状态 `CmdSet*` 封装（开关用 `bool`）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdPushConstants`（类型化值或 `std::span<const std::byte>`）；`CmdPushDescriptors`。 |
+| `Stages` / `Access` | `vkw::stage::k...`：`VK_PIPELINE_STAGE_2_*` 的 `VkPipelineStageFlags2` 常量别名；`vkw::access::k...`：`VK_ACCESS_2_*` 的 `VkAccessFlags2` 常量别名，均可直接用 `|` 组合。 |
 | `Pipeline` | `PipelineLayout`；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`）；`ComputePipeline`。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
@@ -307,3 +312,8 @@ const VkCommandBuffer cmd = pool.Allocate();
   `frames` / `dir` / `format` 设置填入 `ContextCreateInfo::instance_layers` /
   `layer_settings`，由 `Context` 通过 `VK_EXT_layer_settings` 链入 instance 创建，
   无需在示例内实现 GPU→CPU 回读或额外同步。
+- Stage / access mask 使用 `vkw::stage` / `vkw::access` 下的
+  `VkPipelineStageFlags2` / `VkAccessFlags2` 常量别名：例如
+  `vkw::stage::kColorAttachmentOutput | vkw::stage::kTransfer`、
+  `vkw::access::kColorAttachmentWrite | vkw::access::kTransferRead`，无需转换即可传给
+  Vulkan 结构体或 barrier helper。

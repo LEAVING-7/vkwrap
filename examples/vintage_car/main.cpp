@@ -16,6 +16,7 @@
 #include "pbr_frag_spv.h"
 #include "pbr_vert_spv.h"
 #include "vkw/Allocator.hpp"
+#include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/Context.hpp"
@@ -332,11 +333,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     uniforms.view_proj =
         projection * glm::lookAtRH(camera.position, camera.position + camera.forward, camera.up);
     uniforms.camera_pos = glm::vec4(camera.position, 1.0F);
-    if (!frame_uniform_buffers[slot].Write(&uniforms, sizeof(FrameUniforms))) {
-      vkw::ReportError("failed to update frame uniform buffer");
-      ok = false;
-      break;
-    }
+    VKW_ASSERT(frame_uniform_buffers[slot].Write(&uniforms, sizeof(FrameUniforms)));
 
     const VkCommandBuffer cmd = command_buffers[slot];
     if (const VkResult result = vkResetCommandBuffer(cmd, 0); result != VK_SUCCESS) {
@@ -359,12 +356,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     // on some drivers (observed on Intel UHD 730).
     vkw::CmdImageBarrier(
         cmd, depth_images[slot].Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-        VK_ACCESS_2_NONE,
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-            | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        0, 1, 0, 1);
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, vkw::stage::kTopOfPipe, vkw::access::kNone,
+        vkw::stage::kEarlyFragmentTests | vkw::stage::kLateFragmentTests,
+        vkw::access::kDepthStencilAttachmentRead | vkw::access::kDepthStencilAttachmentWrite, 0, 1,
+        0, 1);
     vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
     const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {
         vkw::MakeColorAttachment(swapchain.ImageView(), vkw::ClearColor(0.11F, 0.13F, 0.17F)),
@@ -374,15 +369,16 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
     vkw::CmdBeginRendering(cmd, extent, color_attachments, &depth_attachment);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, extent);
     vkw::CmdBindVertexBuffer(cmd, 0, gpu_scene.VertexBuffer());
-    vkCmdBindIndexBuffer2(cmd, gpu_scene.IndexBuffer(), 0,
-                          static_cast<VkDeviceSize>(scene.Indices().size()) * sizeof(std::uint32_t),
-                          VK_INDEX_TYPE_UINT32);
+    vkw::CmdBindIndexBuffer(
+        cmd, gpu_scene.IndexBuffer(), 0,
+        static_cast<VkDeviceSize>(scene.Indices().size()) * sizeof(std::uint32_t),
+        VK_INDEX_TYPE_UINT32);
 
     const auto draw_pass = [&](bool transparent_pass) {
-      vkCmdSetDepthWriteEnable(cmd, transparent_pass ? VK_FALSE : VK_TRUE);
+      vkw::CmdSetDepthWriteEnable(cmd, !transparent_pass);
       const VkDescriptorBufferInfo buffer_info{
           .buffer = frame_uniform_buffers[slot].Handle(),
           .offset = 0,
@@ -436,15 +432,15 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
           }};
           vkw::CmdPushDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout.Handle(), 0,
                                   writes);
-          vkCmdDrawIndexed(cmd, primitive.index_count, 1, primitive.first_index,
-                           primitive.base_vertex, 0);
+          vkw::CmdDrawIndexed(cmd, primitive.index_count, 1, primitive.first_index,
+                              primitive.base_vertex, 0);
         }
       }
     };
     draw_pass(false);
     draw_pass(true);
 
-    vkCmdEndRendering(cmd);
+    vkw::CmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
     if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
       vkw::ReportError("vkEndCommandBuffer failed ({})", vkw::VkResultName(result));
@@ -455,12 +451,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     const VkSemaphoreSubmitInfo wait_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = swapchain.AcquireSemaphore(),
-        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .stageMask = vkw::stage::kColorAttachmentOutput,
     };
     const VkSemaphoreSubmitInfo render_done_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = swapchain.PresentSemaphore(),
-        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .stageMask = vkw::stage::kAllCommands,
     };
     const VkCommandBufferSubmitInfo cmd_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -506,7 +502,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
 auto main(int argc, char **argv) -> int {
   int max_frames = 0;
-  std::string model_path = VKW_VINTAGE_CAR_MODEL;
+  const char *model_path = VKW_VINTAGE_CAR_MODEL;
   vkw::example::ScreenshotConfig screenshot;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {

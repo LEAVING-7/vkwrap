@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <format>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -96,41 +95,42 @@ void SetDebugInstance(VkInstance instance);
 
 // Submits a debug message to Vulkan through vkSubmitDebugUtilsMessageEXT
 // (needs the VK_EXT_debug_utils instance extension and an active VkInstance).
-// Falls back to stderr when no debug instance is registered.
+// Falls back to stderr when no debug instance is registered. `message` must be
+// null-terminated.
 void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, std::string_view message);
+                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
 
 // Formats an error / warning and submits it through vkSubmitDebugUtilsMessageEXT.
 template <typename... Args>
 void ReportError(std::format_string<Args...> fmt, Args &&...args) {
+  const std::string message = std::format(fmt, std::forward<Args>(args)...);
   SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
-                     std::format(fmt, std::forward<Args>(args)...));
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
 template <typename... Args>
 void ReportWarning(std::format_string<Args...> fmt, Args &&...args) {
+  const std::string message = std::format(fmt, std::forward<Args>(args)...);
   SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
-                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
-                     std::format(fmt, std::forward<Args>(args)...));
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
 // Names a Vulkan object for debuggers / validation messages. No-op when the
-// VK_EXT_debug_utils functions are unavailable.
+// VK_EXT_debug_utils functions are unavailable. `name` must be null-terminated
+// and stay alive for the duration of this call.
 template <typename T>
-void SetObjectName(VkDevice device, T object, std::string_view name) {
+void SetObjectName(VkDevice device, T object, const char *name) {
   constexpr VkObjectType kObjectType = GetObjectType<T>();
   static_assert(kObjectType != VK_OBJECT_TYPE_UNKNOWN, "Unsupported handle type for naming");
-  if (device == VK_NULL_HANDLE || object == VK_NULL_HANDLE
+  if (device == VK_NULL_HANDLE || object == VK_NULL_HANDLE || name == nullptr
       || vkSetDebugUtilsObjectNameEXT == nullptr) {
     return;
   }
-  const std::string terminated(name);
   const VkDebugUtilsObjectNameInfoEXT info{
       .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
       .objectType = kObjectType,
       .objectHandle = detail::HandleToUint64(object),
-      .pObjectName = terminated.c_str(),
+      .pObjectName = name,
   };
   (void)vkSetDebugUtilsObjectNameEXT(device, &info);
 }

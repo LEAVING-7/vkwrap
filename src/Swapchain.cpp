@@ -8,6 +8,7 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Enumerate.hpp"
 
 namespace vkw {
 namespace {
@@ -102,21 +103,22 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
     return result;
   }
 
-  std::uint32_t format_count = 0;
-  (void)vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device_, surface_, &format_count, nullptr);
-  std::vector<VkSurfaceFormatKHR> formats(format_count);
-  if (format_count > 0) {
-    (void)vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device_, surface_, &format_count,
-                                               formats.data());
+  std::vector<VkSurfaceFormatKHR> formats;
+  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(
+          formats, physical_device_, surface_);
+      result != VK_SUCCESS) {
+    ReportError("vkGetPhysicalDeviceSurfaceFormatsKHR failed ({})", VkResultName(result));
+    return result;
   }
 
-  std::uint32_t mode_count = 0;
-  (void)vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, nullptr);
-  std::vector<VkPresentModeKHR> modes(mode_count);
-  if (mode_count > 0) {
-    (void)vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count,
-                                                    modes.data());
+  std::vector<VkPresentModeKHR> modes;
+  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(
+          modes, physical_device_, surface_);
+      result != VK_SUCCESS) {
+    ReportError("vkGetPhysicalDeviceSurfacePresentModesKHR failed ({})", VkResultName(result));
+    return result;
   }
+
   if (formats.empty() || modes.empty()) {
     ReportError("surface reports no formats or present modes");
     return VK_ERROR_INITIALIZATION_FAILED;
@@ -165,14 +167,18 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
     return result;
   }
 
-  std::uint32_t image_count = 0;
-  (void)vkGetSwapchainImagesKHR(device_, swapchain_, &image_count, nullptr);
-  if (image_count == 0) {
+  std::vector<VkImage> swap_images;
+  if (const VkResult result =
+          EnumerateVector<vkGetSwapchainImagesKHR>(swap_images, device_, swapchain_);
+      result != VK_SUCCESS) {
+    ReportError("vkGetSwapchainImagesKHR failed ({})", VkResultName(result));
+    return result;
+  }
+  if (swap_images.empty()) {
     ReportError("swapchain reports zero images");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  std::vector<VkImage> swap_images(image_count);
-  (void)vkGetSwapchainImagesKHR(device_, swapchain_, &image_count, swap_images.data());
+  const std::uint32_t image_count = static_cast<std::uint32_t>(swap_images.size());
 
   image_count_ = image_count;
   frames_in_flight_ = std::min(preferred_frames_in_flight_, image_count_);

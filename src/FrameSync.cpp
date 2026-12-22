@@ -6,6 +6,7 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Stages.hpp"
 
 namespace vkw {
 
@@ -56,7 +57,7 @@ auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult 
       .pValues = &value,
   };
   const VkResult result = vkWaitSemaphores(device_, &wait_info, timeout_ns);
-  if (result != VK_SUCCESS) {
+  if (result != VK_SUCCESS && result != VK_TIMEOUT) {
     ReportError("vkWaitSemaphores failed ({})", VkResultName(result));
   }
   return result;
@@ -85,7 +86,7 @@ auto FrameSync::Submit(std::uint32_t slot, std::uint64_t value, const QueueInfo 
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = timeline_,
       .value = value,
-      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .stageMask = stage::kAllCommands,
       .deviceIndex = 0,
   });
   VkSubmitInfo2 info = submit_info;

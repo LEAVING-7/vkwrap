@@ -16,14 +16,16 @@ void SetDebugInstance(VkInstance instance) { g_debug_instance = instance; }
 }  // namespace detail
 
 void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, std::string_view message) {
+                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
+  if (message == nullptr) {
+    message = "";
+  }
   if (g_debug_instance != VK_NULL_HANDLE && vkSubmitDebugUtilsMessageEXT != nullptr) {
-    const std::string terminated(message);
     const VkDebugUtilsMessengerCallbackDataEXT data{
         .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
         .pMessageIdName = "vkwrap",
         .messageIdNumber = 0,
-        .pMessage = terminated.c_str(),
+        .pMessage = message,
         .queueLabelCount = 0,
         .pQueueLabels = nullptr,
         .cmdBufLabelCount = 0,
@@ -38,8 +40,7 @@ void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
       (static_cast<std::uint32_t>(severity)
        & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT))
       != 0;
-  std::fprintf(stderr, "[vkw][%s] %.*s\n", is_error ? "error" : "warn",
-               static_cast<int>(message.size()), message.data());
+  std::fprintf(stderr, "[vkw][%s] %s\n", is_error ? "error" : "warn", message);
 }
 
 }  // namespace vkw

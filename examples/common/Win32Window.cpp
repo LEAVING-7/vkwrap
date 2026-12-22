@@ -14,14 +14,13 @@ auto Utf8ToWide(std::string_view text) -> std::wstring {
   if (text.empty()) {
     return {};
   }
-  const std::string narrow(text);
-  const auto size = static_cast<int>(narrow.size());
-  const int required = MultiByteToWideChar(CP_UTF8, 0, narrow.c_str(), size, nullptr, 0);
+  const auto size = static_cast<int>(text.size());
+  const int required = MultiByteToWideChar(CP_UTF8, 0, text.data(), size, nullptr, 0);
   if (required <= 0) {
     return {};
   }
   std::wstring wide(static_cast<std::size_t>(required), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, narrow.c_str(), size, wide.data(), required);
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), size, wide.data(), required);
   return wide;
 }
 

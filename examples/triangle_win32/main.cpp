@@ -146,10 +146,10 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         vkw::MakeColorAttachment(swapchain.ImageView(), vkw::ClearColor(0.08F, 0.09F, 0.12F)),
     };
     vkw::CmdBeginRendering(cmd, swapchain.Extent(), attachments);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, swapchain.Extent());
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
+    vkw::CmdDraw(cmd, 3, 1, 0, 0);
+    vkw::CmdEndRendering(cmd);
     vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
     if (const VkResult result = vkEndCommandBuffer(cmd); result != VK_SUCCESS) {
       vkw::ReportError("vkEndCommandBuffer failed ({})", vkw::VkResultName(result));
@@ -160,12 +160,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     const VkSemaphoreSubmitInfo wait_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = swapchain.AcquireSemaphore(),
-        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .stageMask = vkw::stage::kColorAttachmentOutput,
     };
     const VkSemaphoreSubmitInfo render_done_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = swapchain.PresentSemaphore(),
-        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .stageMask = vkw::stage::kAllCommands,
     };
     const VkCommandBufferSubmitInfo cmd_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,

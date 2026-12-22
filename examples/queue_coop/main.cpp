@@ -7,6 +7,7 @@
 
 #include "queue_coop_comp_spv.h"
 #include "vkw/Allocator.hpp"
+#include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/Context.hpp"
@@ -192,19 +193,12 @@ auto main() -> int {
       || readback.Handle() == VK_NULL_HANDLE) {
     return 1;
   }
-  if (input_buffer.Address() == 0 || output_buffer.Address() == 0) {
-    vkw::ReportError("buffer device address unavailable");
-    return 1;
-  }
-
+  VKW_ASSERT(input_buffer.Address() != 0 && output_buffer.Address() != 0);
   std::vector<float> input_values(kCount);
   for (std::uint32_t i = 0; i < kCount; ++i) {
     input_values[i] = static_cast<float>(i) * 0.5F;
   }
-  if (!staging_in.Write(input_values.data(), kBufferSize)) {
-    vkw::ReportError("staging write failed");
-    return 1;
-  }
+  VKW_ASSERT(staging_in.Write(input_values.data(), kBufferSize));
 
   vkw::PipelineLayout layout;
   if (layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush))
@@ -241,8 +235,7 @@ auto main() -> int {
     if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
       return false;
     }
-    const VkBufferCopy region{.size = size};
-    vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+    vkw::CmdCopyBuffer(cmd, src, dst, size);
     return vkEndCommandBuffer(cmd) == VK_SUCCESS;
   };
   if (!record_copy(cmd_transfer_in, staging_in.Handle(), input_buffer.Handle(), kBufferSize)
@@ -259,14 +252,14 @@ auto main() -> int {
       vkw::ReportError("vkBeginCommandBuffer failed");
       return 1;
     }
-    vkCmdBindPipeline(cmd_compute, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
+    vkw::CmdBindPipeline(cmd_compute, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
     const ComputePush push{
         .in_address = input_buffer.Address(),
         .out_address = output_buffer.Address(),
         .count = kCount,
     };
     vkw::CmdPushConstants(cmd_compute, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
-    vkCmdDispatch(cmd_compute, (kCount + 63) / 64, 1, 1);
+    vkw::CmdDispatch(cmd_compute, (kCount + 63) / 64);
     if (vkEndCommandBuffer(cmd_compute) != VK_SUCCESS) {
       vkw::ReportError("vkEndCommandBuffer failed");
       return 1;
@@ -294,7 +287,7 @@ auto main() -> int {
   const VkSemaphoreSubmitInfo transfer_in_signal{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = input_ready.handle,
-      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .stageMask = vkw::stage::kAllCommands,
   };
   const VkCommandBufferSubmitInfo transfer_in_cmd{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -316,12 +309,12 @@ auto main() -> int {
   const VkSemaphoreSubmitInfo compute_wait{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = input_ready.handle,
-      .stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .stageMask = vkw::stage::kComputeShader,
   };
   const VkSemaphoreSubmitInfo compute_signal{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = output_ready.handle,
-      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .stageMask = vkw::stage::kAllCommands,
   };
   const VkCommandBufferSubmitInfo compute_cmd{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -345,7 +338,7 @@ auto main() -> int {
   const VkSemaphoreSubmitInfo transfer_out_wait{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = output_ready.handle,
-      .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .stageMask = vkw::stage::kTransfer,
   };
   const VkCommandBufferSubmitInfo transfer_out_cmd{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -368,15 +361,9 @@ auto main() -> int {
     return 1;
   }
 
-  if (!readback.Invalidate()) {
-    vkw::ReportError("readback invalidate failed");
-    return 1;
-  }
+  VKW_ASSERT(readback.Invalidate());
   const auto *result = static_cast<const float *>(readback.Mapped());
-  if (result == nullptr) {
-    vkw::ReportError("readback buffer is not mapped");
-    return 1;
-  }
+  VKW_ASSERT(result != nullptr);
   for (std::uint32_t i = 0; i < kCount; ++i) {
     const float expected = input_values[i] * 2.0F + 1.0F;
     if (result[i] != expected) {

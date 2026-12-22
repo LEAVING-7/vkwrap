@@ -16,6 +16,7 @@
 #include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
 #include "vkw/Descriptors.hpp"
+#include "vkw/Enumerate.hpp"
 #include "vkw/FrameSync.hpp"
 #include "vkw/Pipeline.hpp"
 
@@ -197,14 +198,14 @@ auto TestComputeBda() -> void {
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   REQUIRE_TRUE(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
+  vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
   const ComputePush push{
       .in_address = input_buffer.Address(),
       .out_address = output_buffer.Address(),
       .count = kCount,
   };
   vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
-  vkCmdDispatch(cmd, (kCount + 63) / 64, 1, 1);
+  vkw::CmdDispatch(cmd, (kCount + 63) / 64);
   REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   REQUIRE_OK(SubmitAndWait(context, cmd));
 
@@ -391,7 +392,7 @@ auto TestOffscreenGraphics() -> void {
   vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
   {
     vkw::ScopedCmdLabel label(cmd, "textured quad");
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
     vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
 
     const VkDescriptorImageInfo image_info{
@@ -409,15 +410,14 @@ auto TestOffscreenGraphics() -> void {
     vkw::CmdPushDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.Handle(), 0,
                             std::span<const VkWriteDescriptorSet>(&write, 1));
     vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkw::CmdDraw(cmd, 3, 1, 0, 0);
   }
-  vkCmdEndRendering(cmd);
+  vkw::CmdEndRendering(cmd);
 
   vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                       VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1, 0, 1);
+                       vkw::stage::kColorAttachmentOutput, vkw::access::kColorAttachmentWrite,
+                       vkw::stage::kTransfer, vkw::access::kTransferRead, 0, 1, 0, 1);
   const VkBufferImageCopy copy_region{
       .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                            .mipLevel = 0,
@@ -425,11 +425,10 @@ auto TestOffscreenGraphics() -> void {
                            .layerCount = 1},
       .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
   };
-  vkCmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1,
-                         &copy_region);
-  vkw::CmdBufferBarrier(cmd, readback.Handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                        VK_ACCESS_2_HOST_READ_BIT);
+  vkw::CmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(),
+                            copy_region);
+  vkw::CmdBufferBarrier(cmd, readback.Handle(), vkw::stage::kTransfer, vkw::access::kTransferWrite,
+                        vkw::stage::kHost, vkw::access::kHostRead);
   REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   REQUIRE_OK(SubmitAndWait(context, cmd));
 
@@ -587,7 +586,7 @@ auto TestVertexInputModes() -> void {
         vkw::MakeColorAttachment(color_view.Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 1.0F)),
     };
     vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (dynamic) {
       const VkViewport viewport{
           .x = 0.0F,
@@ -598,8 +597,8 @@ auto TestVertexInputModes() -> void {
           .maxDepth = 1.0F,
       };
       const VkRect2D scissor{.offset = {0, 0}, .extent = {kExtent, kExtent}};
-      vkCmdSetViewportWithCount(cmd, 1, &viewport);
-      vkCmdSetScissorWithCount(cmd, 1, &scissor);
+      vkw::CmdSetViewportWithCount(cmd, std::span<const VkViewport>(&viewport, 1));
+      vkw::CmdSetScissorWithCount(cmd, std::span<const VkRect2D>(&scissor, 1));
 
       const VkVertexInputBindingDescription2EXT binding2{
           .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
@@ -626,17 +625,16 @@ auto TestVertexInputModes() -> void {
                                  attributes2.data(), attributes2.size()));
     } else {
       vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
-      vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+      vkw::CmdSetCullMode(cmd, VK_CULL_MODE_NONE);
     }
     vkw::CmdBindVertexBuffer(cmd, 0, vertex_buffer.Handle());
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
+    vkw::CmdDraw(cmd, 3, 1, 0, 0);
+    vkw::CmdEndRendering(cmd);
 
     vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                         VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1, 0, 1);
+                         vkw::stage::kColorAttachmentOutput, vkw::access::kColorAttachmentWrite,
+                         vkw::stage::kTransfer, vkw::access::kTransferRead, 0, 1, 0, 1);
     const VkBufferImageCopy copy_region{
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                              .mipLevel = 0,
@@ -644,11 +642,10 @@ auto TestVertexInputModes() -> void {
                              .layerCount = 1},
         .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
     };
-    vkCmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1,
-                           &copy_region);
-    vkw::CmdBufferBarrier(cmd, readback.Handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                          VK_ACCESS_2_HOST_READ_BIT);
+    vkw::CmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(),
+                              copy_region);
+    vkw::CmdBufferBarrier(cmd, readback.Handle(), vkw::stage::kTransfer,
+                          vkw::access::kTransferWrite, vkw::stage::kHost, vkw::access::kHostRead);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
       return false;
     }
@@ -780,6 +777,27 @@ auto TestContextQueueSelection() -> void {
   }
 }
 
+auto TestEnumerateVector() -> void {
+  PrintLine("test: two-phase vector enumeration");
+  vkw::Context context;
+  REQUIRE_OK(context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+
+  std::vector<VkExtensionProperties> instance_extensions;
+  REQUIRE_OK(
+      vkw::EnumerateVector<vkEnumerateInstanceExtensionProperties>(instance_extensions, nullptr));
+  REQUIRE_TRUE(!instance_extensions.empty());
+
+  std::vector<VkExtensionProperties> device_extensions;
+  REQUIRE_OK(vkw::EnumerateVector<vkEnumerateDeviceExtensionProperties>(
+      device_extensions, context.PhysicalDevice(), nullptr));
+  REQUIRE_TRUE(!device_extensions.empty());
+
+  std::vector<VkQueueFamilyProperties> queue_families;
+  REQUIRE_OK(vkw::EnumerateVector<vkGetPhysicalDeviceQueueFamilyProperties>(
+      queue_families, context.PhysicalDevice()));
+  REQUIRE_TRUE(queue_families.size() == context.QueueFamilies().size());
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -789,6 +807,7 @@ auto main() -> int {
   TestVertexInputModes();
   TestFrameSync();
   TestContextQueueSelection();
+  TestEnumerateVector();
   if (g_failures != 0) {
     PrintError("{} check(s) failed", g_failures);
     return 1;
