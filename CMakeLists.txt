@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.31)
 project(vkwrap VERSION 0.1.0 LANGUAGES C CXX)
 
-# Toolchain policy mirrors opengl-engine: clang++ (MSVC ABI target), C++23,
-# exceptions and RTTI disabled in first-party code.
+# Toolchain policy mirrors opengl-engine: clang++ (MSVC ABI target), C++23.
+# Exceptions/RTTI are not required internally and are left to the consuming
+# toolchain rather than forced on the vkwrap target.
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     message(WARNING "Expected clang++, got ${CMAKE_CXX_COMPILER_ID} (${CMAKE_CXX_COMPILER})")
 endif()
@@ -86,8 +87,6 @@ endif()
 function(vkwrap_apply_options target)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${target} PRIVATE
-            -fno-exceptions
-            -fno-rtti
             -Wall -Wextra -Wpedantic
             # Vulkan structs are routinely initialized with partial designated
             # initializers (zero-initialized pNext etc.); that is intentional.
@@ -96,8 +95,6 @@ function(vkwrap_apply_options target)
         )
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(${target} PRIVATE
-            -fno-exceptions
-            -fno-rtti
             -Wall -Wextra -Wpedantic
             $<$<BOOL:${VKWRAP_WARNINGS_AS_ERRORS}>:-Werror>
         )

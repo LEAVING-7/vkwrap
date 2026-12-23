@@ -214,8 +214,9 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
 - 链接 `vkw::vkwrap` 即可，它会传递 C++23、头文件路径、`VK_NO_PROTOTYPES`
   （Windows 下还包括 `VK_USE_PLATFORM_WIN32_KHR`）、VMA 头路径以及 volk /
   SPIRV-Reflect 的链接依赖
-- 公共头文件需要 C++23；当前工具链策略为 Clang（MSVC ABI）、第一方代码关闭
-  exceptions / RTTI
+- 公共头文件需要 C++23；当前工具链策略为 Clang（MSVC ABI）。库内部不依赖
+  exceptions / RTTI，也不会向消费方强制 `-fno-exceptions` / `-fno-rtti`，
+  是否启用由上层工程自己的编译选项决定
 - CMake 命令示例：
 
 ```cmake
@@ -332,8 +333,9 @@ cmake --build build/win-clang-release
 ```
 
 工具链策略与 opengl-engine 一致：`clang++`（MSVC ABI）、C++23、
-第一方代码禁用异常与 RTTI（`-fno-exceptions -fno-rtti`）、
-`-Wall -Wextra -Wpedantic`。不使用 C++ iostream / 流库（输出、示例与测试的文件读取使用 C stdio）。
+`-Wall -Wextra -Wpedantic`。库内部不依赖异常与 RTTI，但 CMake 不会强制添加
+`-fno-exceptions` / `-fno-rtti`，是否启用由上层工程的编译选项决定。
+不使用 C++ iostream / 流库（输出、示例与测试的文件读取使用 C stdio）。
 框架不提供文件读取接口，SPIR-V 由使用方自行读入后传给管线创建接口。
 需要 CMake ≥ 3.31、Ninja、Vulkan SDK 1.4。
 
