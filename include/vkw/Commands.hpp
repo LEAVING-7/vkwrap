@@ -135,12 +135,10 @@ inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkExtent2D
       .pDepthAttachment = depth_attachment,
       .pStencilAttachment = stencil_attachment,
   };
-  dev.DevTable().vkCmdBeginRendering(cmd, &info);
+  dev->vkCmdBeginRendering(cmd, &info);
 }
 
-inline void CmdEndRendering(const Device &dev, VkCommandBuffer cmd) {
-  dev.DevTable().vkCmdEndRendering(cmd);
-}
+inline void CmdEndRendering(const Device &dev, VkCommandBuffer cmd) { dev->vkCmdEndRendering(cmd); }
 
 // ---------------------------------------------------------------------------
 // Synchronization helpers (synchronization2, Vulkan 1.3 core).
@@ -161,7 +159,7 @@ inline void CmdPipelineBarrier2(const Device &dev, VkCommandBuffer cmd,
       .imageMemoryBarrierCount = static_cast<std::uint32_t>(image_barriers.size()),
       .pImageMemoryBarriers = image_barriers.empty() ? nullptr : image_barriers.data(),
   };
-  dev.DevTable().vkCmdPipelineBarrier2(cmd, &dependency);
+  dev->vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
 inline void CmdMemoryBarrier(const Device &dev, VkCommandBuffer cmd,
@@ -262,8 +260,7 @@ inline void CmdTransitionSwapchainToPresent(const Device &dev, VkCommandBuffer c
 
 inline void CmdCopyBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
                           std::span<const VkBufferCopy> regions) {
-  dev.DevTable().vkCmdCopyBuffer(cmd, src, dst, static_cast<std::uint32_t>(regions.size()),
-                                 regions.data());
+  dev->vkCmdCopyBuffer(cmd, src, dst, static_cast<std::uint32_t>(regions.size()), regions.data());
 }
 
 inline void CmdCopyBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
@@ -280,8 +277,8 @@ inline void CmdCopyBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer src, 
 inline void CmdCopyBufferToImage(const Device &dev, VkCommandBuffer cmd, VkBuffer src, VkImage dst,
                                  VkImageLayout dst_layout,
                                  std::span<const VkBufferImageCopy> regions) {
-  dev.DevTable().vkCmdCopyBufferToImage(cmd, src, dst, dst_layout,
-                                        static_cast<std::uint32_t>(regions.size()), regions.data());
+  dev->vkCmdCopyBufferToImage(cmd, src, dst, dst_layout, static_cast<std::uint32_t>(regions.size()),
+                              regions.data());
 }
 
 inline void CmdCopyBufferToImage(const Device &dev, VkCommandBuffer cmd, VkBuffer src, VkImage dst,
@@ -293,8 +290,8 @@ inline void CmdCopyBufferToImage(const Device &dev, VkCommandBuffer cmd, VkBuffe
 inline void CmdCopyImageToBuffer(const Device &dev, VkCommandBuffer cmd, VkImage src,
                                  VkImageLayout src_layout, VkBuffer dst,
                                  std::span<const VkBufferImageCopy> regions) {
-  dev.DevTable().vkCmdCopyImageToBuffer(cmd, src, src_layout, dst,
-                                        static_cast<std::uint32_t>(regions.size()), regions.data());
+  dev->vkCmdCopyImageToBuffer(cmd, src, src_layout, dst, static_cast<std::uint32_t>(regions.size()),
+                              regions.data());
 }
 
 inline void CmdCopyImageToBuffer(const Device &dev, VkCommandBuffer cmd, VkImage src,
@@ -307,8 +304,8 @@ inline void CmdCopyImageToBuffer(const Device &dev, VkCommandBuffer cmd, VkImage
 inline void CmdBlitImage(const Device &dev, VkCommandBuffer cmd, VkImage src,
                          VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
                          std::span<const VkImageBlit> regions, VkFilter filter) {
-  dev.DevTable().vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout,
-                                static_cast<std::uint32_t>(regions.size()), regions.data(), filter);
+  dev->vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout,
+                      static_cast<std::uint32_t>(regions.size()), regions.data(), filter);
 }
 
 inline void CmdBlitImage(const Device &dev, VkCommandBuffer cmd, VkImage src,
@@ -320,25 +317,25 @@ inline void CmdBlitImage(const Device &dev, VkCommandBuffer cmd, VkImage src,
 
 inline void CmdBindPipeline(const Device &dev, VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
                             VkPipeline pipeline) {
-  dev.DevTable().vkCmdBindPipeline(cmd, bind_point, pipeline);
+  dev->vkCmdBindPipeline(cmd, bind_point, pipeline);
 }
 
 inline void CmdDraw(const Device &dev, VkCommandBuffer cmd, std::uint32_t vertex_count,
                     std::uint32_t instance_count = 1, std::uint32_t first_vertex = 0,
                     std::uint32_t first_instance = 0) {
-  dev.DevTable().vkCmdDraw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+  dev->vkCmdDraw(cmd, vertex_count, instance_count, first_vertex, first_instance);
 }
 
 inline void CmdDrawIndexed(const Device &dev, VkCommandBuffer cmd, std::uint32_t index_count,
                            std::uint32_t instance_count = 1, std::uint32_t first_index = 0,
                            std::int32_t vertex_offset = 0, std::uint32_t first_instance = 0) {
-  dev.DevTable().vkCmdDrawIndexed(cmd, index_count, instance_count, first_index, vertex_offset,
-                                  first_instance);
+  dev->vkCmdDrawIndexed(cmd, index_count, instance_count, first_index, vertex_offset,
+                        first_instance);
 }
 
 inline void CmdDispatch(const Device &dev, VkCommandBuffer cmd, std::uint32_t group_count_x,
                         std::uint32_t group_count_y = 1, std::uint32_t group_count_z = 1) {
-  dev.DevTable().vkCmdDispatch(cmd, group_count_x, group_count_y, group_count_z);
+  dev->vkCmdDispatch(cmd, group_count_x, group_count_y, group_count_z);
 }
 
 // ---------------------------------------------------------------------------
@@ -347,26 +344,25 @@ inline void CmdDispatch(const Device &dev, VkCommandBuffer cmd, std::uint32_t gr
 
 inline void CmdSetViewport(const Device &dev, VkCommandBuffer cmd, std::uint32_t first_viewport,
                            std::span<const VkViewport> viewports) {
-  dev.DevTable().vkCmdSetViewport(cmd, first_viewport, static_cast<std::uint32_t>(viewports.size()),
-                                  viewports.data());
+  dev->vkCmdSetViewport(cmd, first_viewport, static_cast<std::uint32_t>(viewports.size()),
+                        viewports.data());
 }
 
 inline void CmdSetScissor(const Device &dev, VkCommandBuffer cmd, std::uint32_t first_scissor,
                           std::span<const VkRect2D> scissors) {
-  dev.DevTable().vkCmdSetScissor(cmd, first_scissor, static_cast<std::uint32_t>(scissors.size()),
-                                 scissors.data());
+  dev->vkCmdSetScissor(cmd, first_scissor, static_cast<std::uint32_t>(scissors.size()),
+                       scissors.data());
 }
 
 inline void CmdSetViewportWithCount(const Device &dev, VkCommandBuffer cmd,
                                     std::span<const VkViewport> viewports) {
-  dev.DevTable().vkCmdSetViewportWithCount(cmd, static_cast<std::uint32_t>(viewports.size()),
-                                           viewports.data());
+  dev->vkCmdSetViewportWithCount(cmd, static_cast<std::uint32_t>(viewports.size()),
+                                 viewports.data());
 }
 
 inline void CmdSetScissorWithCount(const Device &dev, VkCommandBuffer cmd,
                                    std::span<const VkRect2D> scissors) {
-  dev.DevTable().vkCmdSetScissorWithCount(cmd, static_cast<std::uint32_t>(scissors.size()),
-                                          scissors.data());
+  dev->vkCmdSetScissorWithCount(cmd, static_cast<std::uint32_t>(scissors.size()), scissors.data());
 }
 
 inline void CmdSetViewportScissor(const Device &dev, VkCommandBuffer cmd, VkExtent2D extent) {
@@ -387,88 +383,88 @@ inline void CmdSetViewportScissor(const Device &dev, VkCommandBuffer cmd, VkExte
 }
 
 inline void CmdSetCullMode(const Device &dev, VkCommandBuffer cmd, VkCullModeFlags cull_mode) {
-  dev.DevTable().vkCmdSetCullMode(cmd, cull_mode);
+  dev->vkCmdSetCullMode(cmd, cull_mode);
 }
 
 inline void CmdSetFrontFace(const Device &dev, VkCommandBuffer cmd, VkFrontFace front_face) {
-  dev.DevTable().vkCmdSetFrontFace(cmd, front_face);
+  dev->vkCmdSetFrontFace(cmd, front_face);
 }
 
 inline void CmdSetPrimitiveTopology(const Device &dev, VkCommandBuffer cmd,
                                     VkPrimitiveTopology topology) {
-  dev.DevTable().vkCmdSetPrimitiveTopology(cmd, topology);
+  dev->vkCmdSetPrimitiveTopology(cmd, topology);
 }
 
 inline void CmdSetDepthTestEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetDepthTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetDepthTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetDepthWriteEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetDepthWriteEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetDepthWriteEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetDepthCompareOp(const Device &dev, VkCommandBuffer cmd, VkCompareOp compare_op) {
-  dev.DevTable().vkCmdSetDepthCompareOp(cmd, compare_op);
+  dev->vkCmdSetDepthCompareOp(cmd, compare_op);
 }
 
 inline void CmdSetDepthBoundsTestEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetDepthBoundsTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetDepthBoundsTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetDepthBounds(const Device &dev, VkCommandBuffer cmd, float min_depth_bounds,
                               float max_depth_bounds) {
-  dev.DevTable().vkCmdSetDepthBounds(cmd, min_depth_bounds, max_depth_bounds);
+  dev->vkCmdSetDepthBounds(cmd, min_depth_bounds, max_depth_bounds);
 }
 
 inline void CmdSetStencilTestEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetStencilTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetStencilTestEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetStencilOp(const Device &dev, VkCommandBuffer cmd, VkStencilFaceFlags face_mask,
                             VkStencilOp fail_op, VkStencilOp pass_op, VkStencilOp depth_fail_op,
                             VkCompareOp compare_op) {
-  dev.DevTable().vkCmdSetStencilOp(cmd, face_mask, fail_op, pass_op, depth_fail_op, compare_op);
+  dev->vkCmdSetStencilOp(cmd, face_mask, fail_op, pass_op, depth_fail_op, compare_op);
 }
 
 inline void CmdSetStencilCompareMask(const Device &dev, VkCommandBuffer cmd,
                                      VkStencilFaceFlags face_mask, std::uint32_t compare_mask) {
-  dev.DevTable().vkCmdSetStencilCompareMask(cmd, face_mask, compare_mask);
+  dev->vkCmdSetStencilCompareMask(cmd, face_mask, compare_mask);
 }
 
 inline void CmdSetStencilWriteMask(const Device &dev, VkCommandBuffer cmd,
                                    VkStencilFaceFlags face_mask, std::uint32_t write_mask) {
-  dev.DevTable().vkCmdSetStencilWriteMask(cmd, face_mask, write_mask);
+  dev->vkCmdSetStencilWriteMask(cmd, face_mask, write_mask);
 }
 
 inline void CmdSetStencilReference(const Device &dev, VkCommandBuffer cmd,
                                    VkStencilFaceFlags face_mask, std::uint32_t reference) {
-  dev.DevTable().vkCmdSetStencilReference(cmd, face_mask, reference);
+  dev->vkCmdSetStencilReference(cmd, face_mask, reference);
 }
 
 inline void CmdSetRasterizerDiscardEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetRasterizerDiscardEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetRasterizerDiscardEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetDepthBiasEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetDepthBiasEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetDepthBiasEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetDepthBias(const Device &dev, VkCommandBuffer cmd, float constant_factor,
                             float clamp, float slope_factor) {
-  dev.DevTable().vkCmdSetDepthBias(cmd, constant_factor, clamp, slope_factor);
+  dev->vkCmdSetDepthBias(cmd, constant_factor, clamp, slope_factor);
 }
 
 inline void CmdSetPrimitiveRestartEnable(const Device &dev, VkCommandBuffer cmd, bool enable) {
-  dev.DevTable().vkCmdSetPrimitiveRestartEnable(cmd, enable ? VK_TRUE : VK_FALSE);
+  dev->vkCmdSetPrimitiveRestartEnable(cmd, enable ? VK_TRUE : VK_FALSE);
 }
 
 inline void CmdSetLineWidth(const Device &dev, VkCommandBuffer cmd, float line_width) {
-  dev.DevTable().vkCmdSetLineWidth(cmd, line_width);
+  dev->vkCmdSetLineWidth(cmd, line_width);
 }
 
 inline void CmdSetBlendConstants(const Device &dev, VkCommandBuffer cmd,
                                  const std::array<float, 4> &blend_constants) {
-  dev.DevTable().vkCmdSetBlendConstants(cmd, blend_constants.data());
+  dev->vkCmdSetBlendConstants(cmd, blend_constants.data());
 }
 
 // VK_EXT_vertex_input_dynamic_state: complete vertex input state is bound at
@@ -499,18 +495,16 @@ inline auto VertexInputAttribute(std::uint32_t location, std::uint32_t binding, 
 inline void CmdSetVertexInput(const Device &dev, VkCommandBuffer cmd,
                               std::span<const VkVertexInputBindingDescription2EXT> bindings,
                               std::span<const VkVertexInputAttributeDescription2EXT> attributes) {
-  dev.DevTable().vkCmdSetVertexInputEXT(
-      cmd, static_cast<std::uint32_t>(bindings.size()), bindings.data(),
-      static_cast<std::uint32_t>(attributes.size()), attributes.data());
+  dev->vkCmdSetVertexInputEXT(cmd, static_cast<std::uint32_t>(bindings.size()), bindings.data(),
+                              static_cast<std::uint32_t>(attributes.size()), attributes.data());
 }
 
 inline void CmdBindVertexBuffers(const Device &dev, VkCommandBuffer cmd,
                                  std::uint32_t first_binding, std::span<const VkBuffer> buffers,
                                  std::span<const VkDeviceSize> offsets) {
   VKW_ASSERT(buffers.size() == offsets.size());
-  dev.DevTable().vkCmdBindVertexBuffers(cmd, first_binding,
-                                        static_cast<std::uint32_t>(buffers.size()), buffers.data(),
-                                        offsets.data());
+  dev->vkCmdBindVertexBuffers(cmd, first_binding, static_cast<std::uint32_t>(buffers.size()),
+                              buffers.data(), offsets.data());
 }
 
 // Binds a single vertex buffer and offset. Strides come from the pipeline's
@@ -531,10 +525,10 @@ inline void CmdBindVertexBuffers2(const Device &dev, VkCommandBuffer cmd,
   VKW_ASSERT(buffers.size() == offsets.size());
   VKW_ASSERT(sizes.empty() || sizes.size() == buffers.size());
   VKW_ASSERT(strides.empty() || strides.size() == buffers.size());
-  dev.DevTable().vkCmdBindVertexBuffers2(cmd, first_binding,
-                                         static_cast<std::uint32_t>(buffers.size()), buffers.data(),
-                                         offsets.data(), sizes.empty() ? nullptr : sizes.data(),
-                                         strides.empty() ? nullptr : strides.data());
+  dev->vkCmdBindVertexBuffers2(cmd, first_binding, static_cast<std::uint32_t>(buffers.size()),
+                               buffers.data(), offsets.data(),
+                               sizes.empty() ? nullptr : sizes.data(),
+                               strides.empty() ? nullptr : strides.data());
 }
 
 // vkCmdBindVertexBuffers2 with explicit size and stride. Using a dynamic stride
@@ -552,7 +546,7 @@ inline void CmdBindVertexBuffer2(const Device &dev, VkCommandBuffer cmd, std::ui
 // vkCmdBindIndexBuffer2 (maintenance5 / Vulkan 1.4 core) with explicit size.
 inline void CmdBindIndexBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer buffer,
                                VkDeviceSize offset, VkDeviceSize size, VkIndexType index_type) {
-  dev.DevTable().vkCmdBindIndexBuffer2(cmd, buffer, offset, size, index_type);
+  dev->vkCmdBindIndexBuffer2(cmd, buffer, offset, size, index_type);
 }
 
 // ---------------------------------------------------------------------------
@@ -562,22 +556,22 @@ inline void CmdBindIndexBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer 
 inline void CmdPushConstants(const Device &dev, VkCommandBuffer cmd, VkPipelineLayout layout,
                              VkShaderStageFlags stages, std::span<const std::byte> data,
                              std::uint32_t offset = 0) {
-  dev.DevTable().vkCmdPushConstants(cmd, layout, stages, offset,
-                                    static_cast<std::uint32_t>(data.size()), data.data());
+  dev->vkCmdPushConstants(cmd, layout, stages, offset, static_cast<std::uint32_t>(data.size()),
+                          data.data());
 }
 
 template <typename T>
 inline void CmdPushConstants(const Device &dev, VkCommandBuffer cmd, VkPipelineLayout layout,
                              VkShaderStageFlags stages, const T &value, std::uint32_t offset = 0) {
-  dev.DevTable().vkCmdPushConstants(cmd, layout, stages, offset,
-                                    static_cast<std::uint32_t>(sizeof(T)), &value);
+  dev->vkCmdPushConstants(cmd, layout, stages, offset, static_cast<std::uint32_t>(sizeof(T)),
+                          &value);
 }
 
 inline void CmdPushDescriptors(const Device &dev, VkCommandBuffer cmd,
                                VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                std::uint32_t set, std::span<const VkWriteDescriptorSet> writes) {
-  dev.DevTable().vkCmdPushDescriptorSet(cmd, bind_point, layout, set,
-                                        static_cast<std::uint32_t>(writes.size()), writes.data());
+  dev->vkCmdPushDescriptorSet(cmd, bind_point, layout, set,
+                              static_cast<std::uint32_t>(writes.size()), writes.data());
 }
 
 // Binds one allocated descriptor set (no dynamic offsets).
@@ -585,7 +579,7 @@ inline void CmdBindDescriptorSet(const Device &dev, VkCommandBuffer cmd,
                                  VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                  std::uint32_t set, const DescriptorSet &descriptor_set) {
   const VkDescriptorSet handle = descriptor_set.Handle();
-  dev.DevTable().vkCmdBindDescriptorSets(cmd, bind_point, layout, set, 1, &handle, 0, nullptr);
+  dev->vkCmdBindDescriptorSets(cmd, bind_point, layout, set, 1, &handle, 0, nullptr);
 }
 
 }  // namespace vkw
