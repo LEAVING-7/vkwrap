@@ -14,11 +14,12 @@
 
 #include "vkw/Allocator.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
 #include "vkw/Descriptors.hpp"
+#include "vkw/Device.hpp"
 #include "vkw/Enumerate.hpp"
 #include "vkw/FrameSync.hpp"
+#include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 #include "vkw/Reflection.hpp"
 
@@ -104,11 +105,11 @@ auto CheckVk(VkResult result, const char *expression,
     }                                            \
   } while (false)
 
-auto SubmitAndWait(vkw::Context &context, VkCommandBuffer cmd) -> VkResult {
-  const VkDevice device = context.Device();
+auto SubmitAndWait(vkw::Device &dev, VkCommandBuffer cmd) -> VkResult {
+  const VkDevice vk_device = dev.Handle();
   const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VkFence fence = VK_NULL_HANDLE;
-  VkResult result = vkCreateFence(device, &fence_info, nullptr, &fence);
+  VkResult result = dev->vkCreateFence(vk_device, &fence_info, nullptr, &fence);
   if (result != VK_SUCCESS) {
     PrintError("vkCreateFence failed ({})", vkw::VkResultName(result));
     return result;
@@ -122,11 +123,11 @@ auto SubmitAndWait(vkw::Context &context, VkCommandBuffer cmd) -> VkResult {
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd_info,
   };
-  result = vkQueueSubmit2(context.GraphicsQueue().queue, 1, &submit_info, fence);
+  result = dev->vkQueueSubmit2(dev.GraphicsQueue().queue, 1, &submit_info, fence);
   if (result == VK_SUCCESS) {
-    result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    result = dev->vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX);
   }
-  vkDestroyFence(device, fence, nullptr);
+  dev->vkDestroyFence(vk_device, fence, nullptr);
   if (result != VK_SUCCESS) {
     PrintError("queue submit/wait failed ({})", vkw::VkResultName(result));
   }
@@ -155,11 +156,13 @@ static_assert(sizeof(TintPush) == 16);
 
 auto TestComputeBda() -> void {
   PrintLine("test: compute + BDA + push constants");
-  vkw::Context context;
-  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
 
   vkw::Allocator allocator;
-  REQUIRE_OK(allocator.Init(context));
+  REQUIRE_OK(allocator.Init(dev));
 
   constexpr std::uint32_t kCount = 128;
   std::vector<float> input(kCount);
@@ -167,7 +170,7 @@ auto TestComputeBda() -> void {
     input[i] = static_cast<float>(i) * 0.5F;
   }
   vkw::Uploader uploader;
-  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(uploader.Init(dev, dev.GraphicsQueue()));
   vkw::Buffer input_buffer = uploader.UploadBuffer(
       allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
       std::as_bytes(std::span<const float>(input.data(), input.size())));
@@ -190,7 +193,7 @@ auto TestComputeBda() -> void {
   REQUIRE_TRUE(!spirv.empty());
 
   vkw::PipelineLayout layout;
-  REQUIRE_OK(layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)));
+  REQUIRE_OK(layout.Init(dev, {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)));
   vkw::SpirvReflection reflection;
   REQUIRE_TRUE(reflection.AddStage(VK_SHADER_STAGE_COMPUTE_BIT, spirv));
   REQUIRE_TRUE(reflection.Bindings().empty());
@@ -198,51 +201,51 @@ auto TestComputeBda() -> void {
   REQUIRE_TRUE(reflection.PushConstantRanges().size() == 1);
   REQUIRE_TRUE(reflection.Validate(std::span<const vkw::DescriptorSetLayout>{}, layout));
   vkw::PipelineLayout reflected_layout;
-  REQUIRE_OK(reflection.InitPipelineLayout(
-      context.Device(), std::span<const vkw::DescriptorSetLayout>{}, reflected_layout));
+  REQUIRE_OK(reflection.InitPipelineLayout(dev, std::span<const vkw::DescriptorSetLayout>{},
+                                           reflected_layout));
   REQUIRE_TRUE(reflection.Validate(std::span<const vkw::DescriptorSetLayout>{}, reflected_layout));
   vkw::ComputePipeline pipeline;
-  REQUIRE_OK(pipeline.Init(context.Device(), layout.Handle(), spirv));
-  vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.compute_bda");
+  REQUIRE_OK(pipeline.Init(dev, layout.Handle(), spirv));
+  vkw::SetObjectName(dev, pipeline.Handle(), "vkw_tests.compute_bda");
 
-  const auto compute_identifier = vkw::GetShaderModuleIdentifier(context, spirv);
-  if (context.ShaderModuleIdentifierSupported()) {
+  const auto compute_identifier = vkw::GetShaderModuleIdentifier(dev, spirv);
+  if (dev.ShaderModuleIdentifierSupported()) {
     REQUIRE_TRUE(!compute_identifier.Empty());
     REQUIRE_TRUE(compute_identifier.size <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
-    REQUIRE_TRUE(compute_identifier == vkw::GetShaderModuleIdentifier(context, spirv));
-    REQUIRE_TRUE(context.ShaderModuleIdentifierAlgorithmUUID().size() == VK_UUID_SIZE);
+    REQUIRE_TRUE(compute_identifier == vkw::GetShaderModuleIdentifier(dev, spirv));
+    REQUIRE_TRUE(dev.ShaderModuleIdentifierAlgorithmUUID().size() == VK_UUID_SIZE);
     vkw::ComputePipeline identifier_pipeline;
-    REQUIRE_OK(identifier_pipeline.Init(context, layout.Handle(), spirv, compute_identifier));
+    REQUIRE_OK(identifier_pipeline.Init(dev, layout.Handle(), spirv, compute_identifier));
 
     vkw::ShaderModuleIdentifier unknown_identifier = compute_identifier;
     unknown_identifier.bytes[0] ^= 0xFFU;
     vkw::ComputePipeline fallback_pipeline;
-    REQUIRE_OK(fallback_pipeline.Init(context, layout.Handle(), spirv, unknown_identifier));
+    REQUIRE_OK(fallback_pipeline.Init(dev, layout.Handle(), spirv, unknown_identifier));
   } else {
     REQUIRE_TRUE(compute_identifier.Empty());
-    REQUIRE_TRUE(context.ShaderModuleIdentifierAlgorithmUUID().empty());
+    REQUIRE_TRUE(dev.ShaderModuleIdentifierAlgorithmUUID().empty());
     PrintLine("shader module identifier: unsupported");
   }
 
   vkw::CommandPool pool;
-  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+  REQUIRE_OK(pool.Init(dev, dev.GraphicsQueue().family_index));
   const VkCommandBuffer cmd = pool.Allocate();
   REQUIRE_TRUE(cmd != VK_NULL_HANDLE);
   const VkCommandBufferBeginInfo begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  REQUIRE_TRUE(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
-  vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
+  REQUIRE_TRUE(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+  vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
   const ComputePush push{
       .in_address = input_buffer.Address(),
       .out_address = output_buffer.Address(),
       .count = kCount,
   };
-  vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
-  vkw::CmdDispatch(cmd, (kCount + 63) / 64);
-  REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-  REQUIRE_OK(SubmitAndWait(context, cmd));
+  vkw::CmdPushConstants(dev, cmd, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
+  vkw::CmdDispatch(dev, cmd, (kCount + 63) / 64);
+  REQUIRE_TRUE(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(dev, cmd));
 
   REQUIRE_TRUE(output_buffer.Invalidate());
   const auto *out = static_cast<const float *>(output_buffer.Mapped());
@@ -259,12 +262,14 @@ auto TestComputeBda() -> void {
 
 auto TestOffscreenGraphics() -> void {
   PrintLine("test: offscreen dynamic rendering + push descriptors + static vertex input");
-  vkw::Context context;
-  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
-  PrintLine("host image copy: {}", context.HostImageCopySupported() ? "ON" : "OFF");
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
+  PrintLine("host image copy: {}", dev.HostImageCopySupported() ? "ON" : "OFF");
 
   vkw::Allocator allocator;
-  REQUIRE_OK(allocator.Init(context));
+  REQUIRE_OK(allocator.Init(dev));
 
   constexpr std::uint32_t kExtent = 32;
   constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
@@ -341,11 +346,11 @@ auto TestOffscreenGraphics() -> void {
   // Fresh sampled image: exercise the host-copy upload explicitly, falling
   // back to the synchronized staging upload when host copy is unavailable.
   VkResult upload_result = vkw::UploadImageDataHostCopy(
-      context, allocator, texture_image, {.width = kTextureExtent, .height = kTextureExtent},
+      dev, allocator, texture_image, {.width = kTextureExtent, .height = kTextureExtent},
       std::as_bytes(std::span(kTexels)));
   if (upload_result == VK_ERROR_FEATURE_NOT_PRESENT) {
     vkw::Uploader uploader;
-    upload_result = uploader.Init(context.Device(), context.GraphicsQueue());
+    upload_result = uploader.Init(dev, dev.GraphicsQueue());
     if (upload_result == VK_SUCCESS) {
       upload_result = uploader.UploadImageData(allocator, texture_image,
                                                {.width = kTextureExtent, .height = kTextureExtent},
@@ -360,7 +365,7 @@ auto TestOffscreenGraphics() -> void {
     }
   }
   REQUIRE_OK(upload_result);
-  if (context.HostImageCopySupported()) {
+  if (dev.HostImageCopySupported()) {
     REQUIRE_TRUE(
         (texture_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
         != 0);
@@ -387,7 +392,7 @@ auto TestOffscreenGraphics() -> void {
       (fallback_image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       == 0);
   vkw::Uploader staging_uploader;
-  REQUIRE_OK(staging_uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(staging_uploader.Init(dev, dev.GraphicsQueue()));
   REQUIRE_OK(staging_uploader.UploadImageData(allocator, fallback_image,
                                               {.width = kTextureExtent, .height = kTextureExtent},
                                               std::as_bytes(std::span(kTexels))));
@@ -426,10 +431,10 @@ auto TestOffscreenGraphics() -> void {
 
   std::vector<vkw::DescriptorSetLayout> set_layouts;
   REQUIRE_OK(reflection.InitDescriptorSetLayouts(
-      context.Device(), set_layouts, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
+      dev, set_layouts, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
   REQUIRE_TRUE(set_layouts.size() == 1);
   vkw::PipelineLayout layout;
-  REQUIRE_OK(reflection.InitPipelineLayout(context.Device(), set_layouts, layout));
+  REQUIRE_OK(reflection.InitPipelineLayout(dev, set_layouts, layout));
   REQUIRE_TRUE(reflection.Validate(set_layouts, layout));
 
   const VkDescriptorSetLayoutBinding wrong_binding{
@@ -445,13 +450,13 @@ auto TestOffscreenGraphics() -> void {
   vkw::GraphicsPipeline pipeline;
   REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
                   .ColorFormats(color_formats)
-                  .Build(context, pipeline)));
+                  .Build(dev, pipeline)));
   REQUIRE_TRUE(!pipeline.UsesDynamicVertexInput());
-  vkw::SetObjectName(context.Device(), pipeline.Handle(), "vkw_tests.textured_pipeline");
+  vkw::SetObjectName(dev, pipeline.Handle(), "vkw_tests.textured_pipeline");
 
-  const auto vert_identifier = vkw::GetShaderModuleIdentifier(context, vert_spirv);
-  const auto frag_identifier = vkw::GetShaderModuleIdentifier(context, frag_spirv);
-  if (context.ShaderModuleIdentifierSupported()) {
+  const auto vert_identifier = vkw::GetShaderModuleIdentifier(dev, vert_spirv);
+  const auto frag_identifier = vkw::GetShaderModuleIdentifier(dev, frag_spirv);
+  if (dev.ShaderModuleIdentifierSupported()) {
     REQUIRE_TRUE(!vert_identifier.Empty());
     REQUIRE_TRUE(!frag_identifier.Empty());
     REQUIRE_TRUE(!(vert_identifier == frag_identifier));
@@ -470,31 +475,31 @@ auto TestOffscreenGraphics() -> void {
     vkw::GraphicsPipeline identifier_pipeline;
     REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), identifier_stages)
                     .ColorFormats(color_formats)
-                    .Build(context, identifier_pipeline)));
+                    .Build(dev, identifier_pipeline)));
   } else {
     REQUIRE_TRUE(vert_identifier.Empty());
     REQUIRE_TRUE(frag_identifier.Empty());
   }
 
   vkw::CommandPool pool;
-  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+  REQUIRE_OK(pool.Init(dev, dev.GraphicsQueue().family_index));
   const VkCommandBuffer cmd = pool.Allocate();
   REQUIRE_TRUE(cmd != VK_NULL_HANDLE);
   const VkCommandBufferBeginInfo begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  REQUIRE_TRUE(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
-  vkw::CmdInitImageGeneral(cmd, color_image.Handle());
+  REQUIRE_TRUE(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+  vkw::CmdInitImageGeneral(dev, cmd, color_image.Handle());
 
   const std::array<VkRenderingAttachmentInfo, 1> attachments = {
       vkw::MakeColorAttachment(color_view.Handle(), vkw::ClearColor(0.1F, 0.2F, 0.3F, 1.0F)),
   };
-  vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
+  vkw::CmdBeginRendering(dev, cmd, {.width = kExtent, .height = kExtent}, attachments);
   {
-    vkw::ScopedCmdLabel label(cmd, "textured quad");
-    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
-    vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
+    vkw::ScopedCmdLabel label(dev, cmd, "textured quad");
+    vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdSetViewportScissor(dev, cmd, {.width = kExtent, .height = kExtent});
 
     const VkDescriptorImageInfo image_info{
         .sampler = sampler.Handle(),
@@ -508,14 +513,14 @@ auto TestOffscreenGraphics() -> void {
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .pImageInfo = &image_info,
     };
-    vkw::CmdPushDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.Handle(), 0,
+    vkw::CmdPushDescriptors(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.Handle(), 0,
                             std::span<const VkWriteDescriptorSet>(&write, 1));
-    vkw::CmdPushConstants(cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
-    vkw::CmdDraw(cmd, 3, 1, 0, 0);
+    vkw::CmdPushConstants(dev, cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
+    vkw::CmdDraw(dev, cmd, 3, 1, 0, 0);
   }
-  vkw::CmdEndRendering(cmd);
+  vkw::CmdEndRendering(dev, cmd);
 
-  vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+  vkw::CmdImageBarrier(dev, cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                        vkw::stage::kColorAttachmentOutput, vkw::access::kColorAttachmentWrite,
                        vkw::stage::kTransfer, vkw::access::kTransferRead, 0, 1, 0, 1);
@@ -526,12 +531,12 @@ auto TestOffscreenGraphics() -> void {
                            .layerCount = 1},
       .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
   };
-  vkw::CmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(),
-                            copy_region);
-  vkw::CmdBufferBarrier(cmd, readback.Handle(), vkw::stage::kTransfer, vkw::access::kTransferWrite,
-                        vkw::stage::kHost, vkw::access::kHostRead);
-  REQUIRE_TRUE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-  REQUIRE_OK(SubmitAndWait(context, cmd));
+  vkw::CmdCopyImageToBuffer(dev, cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL,
+                            readback.Handle(), copy_region);
+  vkw::CmdBufferBarrier(dev, cmd, readback.Handle(), vkw::stage::kTransfer,
+                        vkw::access::kTransferWrite, vkw::stage::kHost, vkw::access::kHostRead);
+  REQUIRE_TRUE(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(dev, cmd));
 
   REQUIRE_TRUE(readback.Invalidate());
   const auto *pixels = static_cast<const std::uint8_t *>(readback.Mapped());
@@ -568,13 +573,15 @@ static_assert(sizeof(VertexColor) == 20);
 
 auto TestVertexInputModes() -> void {
   PrintLine("test: static and dynamic vertex input pipelines");
-  vkw::Context context;
-  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
   PrintLine("vertex input dynamic state: {}",
-            context.VertexInputDynamicStateSupported() ? "ON" : "OFF");
+            dev.VertexInputDynamicStateSupported() ? "ON" : "OFF");
 
   vkw::Allocator allocator;
-  REQUIRE_OK(allocator.Init(context));
+  REQUIRE_OK(allocator.Init(dev));
 
   constexpr std::uint32_t kExtent = 16;
   constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
@@ -614,7 +621,7 @@ auto TestVertexInputModes() -> void {
       {-1.0F, 3.0F, 1.0F, 0.0F, 0.0F},
   }};
   vkw::Uploader uploader;
-  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(uploader.Init(dev, dev.GraphicsQueue()));
   vkw::Buffer vertex_buffer = uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT,
                                                     std::as_bytes(std::span(vertices)));
   REQUIRE_TRUE(vertex_buffer.Handle() != VK_NULL_HANDLE);
@@ -638,7 +645,7 @@ auto TestVertexInputModes() -> void {
   REQUIRE_TRUE(!frag_spirv.empty());
 
   vkw::PipelineLayout layout;
-  REQUIRE_OK(layout.Init(context.Device()));
+  REQUIRE_OK(layout.Init(dev));
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
 
   vkw::SpirvReflection vert_reflection;
@@ -682,22 +689,22 @@ auto TestVertexInputModes() -> void {
                   .VertexInput(vert_reflection.VertexInputBindings(),
                                vert_reflection.VertexInputAttributes())
                   .DynamicState(VK_DYNAMIC_STATE_CULL_MODE)
-                  .Build(context, static_pipeline)));
+                  .Build(dev, static_pipeline)));
   REQUIRE_TRUE(!static_pipeline.UsesDynamicVertexInput());
 
   vkw::GraphicsPipeline dynamic_pipeline;
-  if (context.VertexInputDynamicStateSupported()) {
+  if (dev.VertexInputDynamicStateSupported()) {
     REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
                     .ColorFormats(color_formats)
                     .DynamicVertexInput()
                     .DynamicState(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)
                     .DynamicState(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
-                    .Build(context, dynamic_pipeline)));
+                    .Build(dev, dynamic_pipeline)));
     REQUIRE_TRUE(dynamic_pipeline.UsesDynamicVertexInput());
   }
 
   vkw::CommandPool pool;
-  REQUIRE_OK(pool.Init(context.Device(), context.GraphicsQueue().family_index));
+  REQUIRE_OK(pool.Init(dev, dev.GraphicsQueue().family_index));
 
   const auto run = [&](VkPipeline pipeline, bool dynamic) -> bool {
     const VkCommandBuffer cmd = pool.Allocate();
@@ -708,16 +715,16 @@ auto TestVertexInputModes() -> void {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+    if (dev->vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
       return false;
     }
-    vkw::CmdInitImageGeneral(cmd, color_image.Handle());
+    vkw::CmdInitImageGeneral(dev, cmd, color_image.Handle());
 
     const std::array<VkRenderingAttachmentInfo, 1> attachments = {
         vkw::MakeColorAttachment(color_view.Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 1.0F)),
     };
-    vkw::CmdBeginRendering(cmd, {.width = kExtent, .height = kExtent}, attachments);
-    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkw::CmdBeginRendering(dev, cmd, {.width = kExtent, .height = kExtent}, attachments);
+    vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (dynamic) {
       const VkViewport viewport{
           .x = 0.0F,
@@ -728,8 +735,8 @@ auto TestVertexInputModes() -> void {
           .maxDepth = 1.0F,
       };
       const VkRect2D scissor{.offset = {0, 0}, .extent = {kExtent, kExtent}};
-      vkw::CmdSetViewportWithCount(cmd, std::span<const VkViewport>(&viewport, 1));
-      vkw::CmdSetScissorWithCount(cmd, std::span<const VkRect2D>(&scissor, 1));
+      vkw::CmdSetViewportWithCount(dev, cmd, std::span<const VkViewport>(&viewport, 1));
+      vkw::CmdSetScissorWithCount(dev, cmd, std::span<const VkRect2D>(&scissor, 1));
 
       const VkVertexInputBindingDescription2EXT binding2{
           .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
@@ -750,19 +757,19 @@ auto TestVertexInputModes() -> void {
            .format = VK_FORMAT_R32G32B32_SFLOAT,
            .offset = 8},
       }};
-      vkw::CmdSetVertexInput(cmd,
+      vkw::CmdSetVertexInput(dev, cmd,
                              std::span<const VkVertexInputBindingDescription2EXT>(&binding2, 1),
                              std::span<const VkVertexInputAttributeDescription2EXT>(
                                  attributes2.data(), attributes2.size()));
     } else {
-      vkw::CmdSetViewportScissor(cmd, {.width = kExtent, .height = kExtent});
-      vkw::CmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+      vkw::CmdSetViewportScissor(dev, cmd, {.width = kExtent, .height = kExtent});
+      vkw::CmdSetCullMode(dev, cmd, VK_CULL_MODE_NONE);
     }
-    vkw::CmdBindVertexBuffer(cmd, 0, vertex_buffer.Handle());
-    vkw::CmdDraw(cmd, 3, 1, 0, 0);
-    vkw::CmdEndRendering(cmd);
+    vkw::CmdBindVertexBuffer(dev, cmd, 0, vertex_buffer.Handle());
+    vkw::CmdDraw(dev, cmd, 3, 1, 0, 0);
+    vkw::CmdEndRendering(dev, cmd);
 
-    vkw::CmdImageBarrier(cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+    vkw::CmdImageBarrier(dev, cmd, color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                          vkw::stage::kColorAttachmentOutput, vkw::access::kColorAttachmentWrite,
                          vkw::stage::kTransfer, vkw::access::kTransferRead, 0, 1, 0, 1);
@@ -773,14 +780,14 @@ auto TestVertexInputModes() -> void {
                              .layerCount = 1},
         .imageExtent = {.width = kExtent, .height = kExtent, .depth = 1},
     };
-    vkw::CmdCopyImageToBuffer(cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(),
-                              copy_region);
-    vkw::CmdBufferBarrier(cmd, readback.Handle(), vkw::stage::kTransfer,
+    vkw::CmdCopyImageToBuffer(dev, cmd, color_image.Handle(), VK_IMAGE_LAYOUT_GENERAL,
+                              readback.Handle(), copy_region);
+    vkw::CmdBufferBarrier(dev, cmd, readback.Handle(), vkw::stage::kTransfer,
                           vkw::access::kTransferWrite, vkw::stage::kHost, vkw::access::kHostRead);
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+    if (dev->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
       return false;
     }
-    if (SubmitAndWait(context, cmd) != VK_SUCCESS) {
+    if (SubmitAndWait(dev, cmd) != VK_SUCCESS) {
       return false;
     }
     if (!readback.Invalidate()) {
@@ -810,17 +817,19 @@ auto TestVertexInputModes() -> void {
 
 auto TestFrameSync() -> void {
   PrintLine("test: timeline semaphore frame sync");
-  vkw::Context context;
-  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
-  const vkw::QueueInfo queue = context.GraphicsQueue();
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
+  const vkw::QueueInfo queue = dev.GraphicsQueue();
 
   vkw::FrameSync sync;
-  REQUIRE_OK(sync.Init(context.Device(), 2));
+  REQUIRE_OK(sync.Init(dev, 2));
   REQUIRE_TRUE(sync.FramesInFlight() == 2);
   REQUIRE_TRUE(sync.Timeline() != VK_NULL_HANDLE);
 
   vkw::CommandPool pool;
-  REQUIRE_OK(pool.Init(context.Device(), queue.family_index));
+  REQUIRE_OK(pool.Init(dev, queue.family_index));
 
   const auto submit_empty = [&](std::uint32_t slot, std::uint64_t value) -> VkResult {
     const VkCommandBuffer cmd = pool.Allocate();
@@ -831,11 +840,11 @@ auto TestFrameSync() -> void {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VkResult result = vkBeginCommandBuffer(cmd, &begin_info);
+    VkResult result = dev->vkBeginCommandBuffer(cmd, &begin_info);
     if (result != VK_SUCCESS) {
       return result;
     }
-    result = vkEndCommandBuffer(cmd);
+    result = dev->vkEndCommandBuffer(cmd);
     if (result != VK_SUCCESS) {
       return result;
     }
@@ -869,11 +878,13 @@ auto TestFrameSync() -> void {
   REQUIRE_OK(sync.Wait(2));
 }
 
-auto TestContextQueueSelection() -> void {
-  PrintLine("test: two-phase context queue selection");
-  vkw::Context context;
-  REQUIRE_OK(context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
-  const auto families = context.QueueFamilies();
+auto TestDeviceQueueSelection() -> void {
+  PrintLine("test: two-phase device queue selection");
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.SelectPhysicalDevice(inst, vkw::DeviceCreateInfo{}));
+  const auto families = dev.QueueFamilies();
   REQUIRE_TRUE(!families.empty());
   std::uint32_t chosen_family = UINT32_MAX;
   for (const vkw::QueueFamilyInfo &family : families) {
@@ -887,14 +898,14 @@ auto TestContextQueueSelection() -> void {
   const std::array<vkw::QueueSelection, 1> selections = {
       vkw::QueueSelection{.family_index = chosen_family, .queue_count = 1},
   };
-  REQUIRE_OK(context.InitDevice(selections));
-  const vkw::QueueInfo queue = context.Queue(0);
+  REQUIRE_OK(dev.InitDevice(selections));
+  const vkw::QueueInfo queue = dev.Queue(0);
   REQUIRE_TRUE(queue.queue != VK_NULL_HANDLE);
   REQUIRE_TRUE(queue.family_index == chosen_family);
-  REQUIRE_TRUE(context.Queue(1).queue == VK_NULL_HANDLE);
+  REQUIRE_TRUE(dev.Queue(1).queue == VK_NULL_HANDLE);
 
   vkw::Allocator allocator;
-  REQUIRE_OK(allocator.Init(context));
+  REQUIRE_OK(allocator.Init(dev));
   if (families.size() >= 2) {
     const std::array<std::uint32_t, 2> shared_families = {families[0].family_index,
                                                           families[1].family_index};
@@ -910,23 +921,27 @@ auto TestContextQueueSelection() -> void {
 
 auto TestEnumerateVector() -> void {
   PrintLine("test: two-phase vector enumeration");
-  vkw::Context context;
-  REQUIRE_OK(context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.SelectPhysicalDevice(inst, vkw::DeviceCreateInfo{}));
 
   std::vector<VkExtensionProperties> instance_extensions;
   REQUIRE_OK(
-      vkw::EnumerateVector<vkEnumerateInstanceExtensionProperties>(instance_extensions, nullptr));
+      vkw::EnumerateVector(instance_extensions, vkEnumerateInstanceExtensionProperties, nullptr));
   REQUIRE_TRUE(!instance_extensions.empty());
 
   std::vector<VkExtensionProperties> device_extensions;
-  REQUIRE_OK(vkw::EnumerateVector<vkEnumerateDeviceExtensionProperties>(
-      device_extensions, context.PhysicalDevice(), nullptr));
+  REQUIRE_OK(vkw::EnumerateVector(device_extensions,
+                                  inst.InstTable().vkEnumerateDeviceExtensionProperties,
+                                  dev.PhysicalDevice(), nullptr));
   REQUIRE_TRUE(!device_extensions.empty());
 
   std::vector<VkQueueFamilyProperties> queue_families;
-  REQUIRE_OK(vkw::EnumerateVector<vkGetPhysicalDeviceQueueFamilyProperties>(
-      queue_families, context.PhysicalDevice()));
-  REQUIRE_TRUE(queue_families.size() == context.QueueFamilies().size());
+  REQUIRE_OK(vkw::EnumerateVector(queue_families,
+                                  inst.InstTable().vkGetPhysicalDeviceQueueFamilyProperties,
+                                  dev.PhysicalDevice()));
+  REQUIRE_TRUE(queue_families.size() == dev.QueueFamilies().size());
 }
 
 auto TestGenerateMipmaps() -> void {
@@ -935,10 +950,12 @@ auto TestGenerateMipmaps() -> void {
   REQUIRE_TRUE(vkw::MipLevelCount(4, 4) == 3);
   REQUIRE_TRUE(vkw::MipLevelCount(5, 3) == 3);
 
-  vkw::Context context;
-  REQUIRE_OK(context.Init(vkw::ContextCreateInfo{.app_name = "vkw_tests"}));
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
   vkw::Allocator allocator;
-  REQUIRE_OK(allocator.Init(context));
+  REQUIRE_OK(allocator.Init(dev));
 
   constexpr std::uint32_t kWidth = 4;
   constexpr std::uint32_t kHeight = 4;
@@ -976,11 +993,11 @@ auto TestGenerateMipmaps() -> void {
     pixels[i + 3] = 255;
   }
   vkw::Uploader uploader;
-  REQUIRE_OK(uploader.Init(context.Device(), context.GraphicsQueue()));
+  REQUIRE_OK(uploader.Init(dev, dev.GraphicsQueue()));
   REQUIRE_OK(uploader.UploadImageData(allocator, image, {.width = kWidth, .height = kHeight},
                                       std::as_bytes(std::span(pixels)), VK_IMAGE_LAYOUT_GENERAL));
-  REQUIRE_OK(vkw::GenerateMipmaps(context, uploader, image, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_IMAGE_LAYOUT_GENERAL));
+  REQUIRE_OK(
+      vkw::GenerateMipmaps(dev, uploader, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL));
 
   vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
       .size = 4,
@@ -991,8 +1008,9 @@ auto TestGenerateMipmaps() -> void {
   });
   REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
   REQUIRE_OK(uploader.Record([&](VkCommandBuffer cmd) -> void {
-    vkw::CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkw::stage::kAllCommands,
+    vkw::CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         vkw::stage::kAllCommands,
                          vkw::access::kMemoryRead | vkw::access::kMemoryWrite,
                          vkw::stage::kTransfer, vkw::access::kTransferRead, 2, 1, 0, 1);
     const VkBufferImageCopy region{
@@ -1006,7 +1024,7 @@ auto TestGenerateMipmaps() -> void {
         .imageOffset = {0, 0, 0},
         .imageExtent = {.width = 1, .height = 1, .depth = 1},
     };
-    vkw::CmdCopyImageToBuffer(cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkw::CmdCopyImageToBuffer(dev, cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               readback.Handle(), region);
   }));
   std::uint64_t upload_value = 0;
@@ -1116,6 +1134,81 @@ auto TestSpecializationConstants() -> void {
       std::as_bytes(std::span(&unknown_value, 1))));
 }
 
+auto TestMultipleDevices() -> void {
+  PrintLine("test: multiple independent devices");
+
+  vkw::Instance inst_a;
+  vkw::Instance inst_b;
+  REQUIRE_OK(inst_a.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests_a"}));
+  REQUIRE_OK(inst_b.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests_b"}));
+
+  vkw::Device dev_a;
+  vkw::Device dev_b;
+  REQUIRE_OK(dev_a.Init(inst_a, vkw::DeviceCreateInfo{}));
+  REQUIRE_OK(dev_b.Init(inst_b, vkw::DeviceCreateInfo{}));
+  REQUIRE_TRUE(dev_a.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(dev_b.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(dev_a.Handle() != dev_b.Handle());
+
+  vkw::Allocator allocator_a;
+  vkw::Allocator allocator_b;
+  REQUIRE_OK(allocator_a.Init(dev_a));
+  REQUIRE_OK(allocator_b.Init(dev_b));
+
+  const auto make_buffer = [](vkw::Allocator &allocator) -> vkw::Buffer {
+    return allocator.CreateBuffer(vkw::BufferDesc{
+        .size = 64,
+        .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
+        .memory_usage = VMA_MEMORY_USAGE_AUTO,
+    });
+  };
+  vkw::Buffer buffer_a = make_buffer(allocator_a);
+  vkw::Buffer buffer_b = make_buffer(allocator_b);
+  REQUIRE_TRUE(buffer_a.Handle() != VK_NULL_HANDLE);
+  REQUIRE_TRUE(buffer_b.Handle() != VK_NULL_HANDLE);
+
+  vkw::CommandPool pool_a;
+  vkw::CommandPool pool_b;
+  REQUIRE_OK(pool_a.Init(dev_a, dev_a.GraphicsQueue().family_index));
+  REQUIRE_OK(pool_b.Init(dev_b, dev_b.GraphicsQueue().family_index));
+
+  const VkCommandBuffer cmd_a = pool_a.Allocate();
+  const VkCommandBuffer cmd_b = pool_b.Allocate();
+  REQUIRE_TRUE(cmd_a != VK_NULL_HANDLE);
+  REQUIRE_TRUE(cmd_b != VK_NULL_HANDLE);
+
+  const VkCommandBufferBeginInfo begin_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  REQUIRE_TRUE(dev_a->vkBeginCommandBuffer(cmd_a, &begin_info) == VK_SUCCESS);
+  REQUIRE_TRUE(dev_b->vkBeginCommandBuffer(cmd_b, &begin_info) == VK_SUCCESS);
+  vkw::CmdMemoryBarrier(dev_a, cmd_a, vkw::stage::kTransfer, vkw::access::kTransferWrite,
+                        vkw::stage::kHost, vkw::access::kHostRead);
+  vkw::CmdMemoryBarrier(dev_b, cmd_b, vkw::stage::kTransfer, vkw::access::kTransferWrite,
+                        vkw::stage::kHost, vkw::access::kHostRead);
+  REQUIRE_TRUE(dev_a->vkEndCommandBuffer(cmd_a) == VK_SUCCESS);
+  REQUIRE_TRUE(dev_b->vkEndCommandBuffer(cmd_b) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(dev_a, cmd_a));
+  REQUIRE_OK(SubmitAndWait(dev_b, cmd_b));
+
+  // Shut down device A and its resources while device B stays usable.
+  buffer_a = vkw::Buffer{};
+  pool_a.Shutdown();
+  allocator_a.Shutdown();
+  dev_a.Shutdown();
+  REQUIRE_TRUE(dev_a.Handle() == VK_NULL_HANDLE);
+
+  const VkCommandBuffer cmd_b2 = pool_b.Allocate();
+  REQUIRE_TRUE(cmd_b2 != VK_NULL_HANDLE);
+  REQUIRE_TRUE(dev_b->vkBeginCommandBuffer(cmd_b2, &begin_info) == VK_SUCCESS);
+  vkw::CmdMemoryBarrier(dev_b, cmd_b2, vkw::stage::kTransfer, vkw::access::kTransferWrite,
+                        vkw::stage::kHost, vkw::access::kHostRead);
+  REQUIRE_TRUE(dev_b->vkEndCommandBuffer(cmd_b2) == VK_SUCCESS);
+  REQUIRE_OK(SubmitAndWait(dev_b, cmd_b2));
+  dev_b->vkDeviceWaitIdle(dev_b.Handle());
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -1124,7 +1217,8 @@ auto main() -> int {
   TestOffscreenGraphics();
   TestVertexInputModes();
   TestFrameSync();
-  TestContextQueueSelection();
+  TestDeviceQueueSelection();
+  TestMultipleDevices();
   TestEnumerateVector();
   TestGenerateMipmaps();
   TestSpecializationConstants();

@@ -573,7 +573,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
   return true;
 }
 
-auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &scene) -> VkResult {
+auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene) -> VkResult {
   Shutdown();
   if (scene.Empty()) {
     ReportError("GpuScene: scene has no geometry");
@@ -581,7 +581,7 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
   }
 
   Uploader uploader;
-  if (const VkResult init_result = uploader.Init(context.Device(), context.GraphicsQueue());
+  if (const VkResult init_result = uploader.Init(dev, dev.GraphicsQueue());
       init_result != VK_SUCCESS) {
     Shutdown();
     return init_result;
@@ -708,8 +708,8 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
           .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
           .pNext = &format_properties,
       };
-      vkGetPhysicalDeviceFormatProperties2(context.PhysicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT,
-                                           &format_properties2);
+      dev.InstTable().vkGetPhysicalDeviceFormatProperties2(
+          dev.PhysicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT, &format_properties2);
       const VkFormatFeatureFlags2 features = format_properties.optimalTilingFeatures;
       const VkFormatFeatureFlags2 required =
           VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT
@@ -797,7 +797,7 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
       return result;
     }
     if (env_mips > 1) {
-      result = GenerateMipmaps(context, uploader, environment_image_, VK_IMAGE_LAYOUT_GENERAL,
+      result = GenerateMipmaps(dev, uploader, environment_image_, VK_IMAGE_LAYOUT_GENERAL,
                                VK_IMAGE_LAYOUT_GENERAL, VK_FILTER_LINEAR);
       if (result != VK_SUCCESS) {
         Shutdown();
@@ -816,8 +816,8 @@ auto GpuScene::Init(const Context &context, Allocator &allocator, const Scene &s
     return wait_result;
   }
 
-  SetObjectName(context.Device(), vertex_buffer_.Handle(), "scene.vertex_buffer");
-  SetObjectName(context.Device(), index_buffer_.Handle(), "scene.index_buffer");
+  SetObjectName(dev, vertex_buffer_.Handle(), "scene.vertex_buffer");
+  SetObjectName(dev, index_buffer_.Handle(), "scene.index_buffer");
   return VK_SUCCESS;
 }
 

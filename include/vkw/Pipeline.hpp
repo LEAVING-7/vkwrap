@@ -10,7 +10,7 @@
 
 namespace vkw {
 
-class Context;
+class Device;
 
 // Move-only RAII wrapper over a VkPipelineLayout.
 class PipelineLayout final {
@@ -24,7 +24,7 @@ class PipelineLayout final {
   auto operator=(PipelineLayout &&other) noexcept -> PipelineLayout & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
       push_constant_ranges_ = std::move(other.push_constant_ranges_);
     }
@@ -33,10 +33,10 @@ class PipelineLayout final {
 
   ~PipelineLayout() { Reset(); }
 
-  auto Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts = {},
+  auto Init(const Device &dev, std::span<const VkDescriptorSetLayout> set_layouts = {},
             std::span<const VkPushConstantRange> push_constant_ranges = {}) -> VkResult;
   // Convenience overload for a single push-constant block [0, push_size).
-  auto Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
+  auto Init(const Device &dev, std::span<const VkDescriptorSetLayout> set_layouts,
             VkShaderStageFlags push_stages, std::uint32_t push_size) -> VkResult;
   void Reset();
 
@@ -57,7 +57,7 @@ class PipelineLayout final {
   }
 
  private:
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   std::vector<VkPushConstantRange> push_constant_ranges_;
 };
@@ -77,9 +77,9 @@ struct ShaderModuleIdentifier {
 
 // Queries the driver-specific VK_EXT_shader_module_identifier identifier for
 // `spirv` without creating a VkShaderModule. Returns an empty identifier when
-// Context::ShaderModuleIdentifierSupported() is false.
+// Device::ShaderModuleIdentifierSupported() is false.
 [[nodiscard]]
-auto GetShaderModuleIdentifier(const Context &context, std::span<const std::uint32_t> spirv)
+auto GetShaderModuleIdentifier(const Device &dev, std::span<const std::uint32_t> spirv)
     -> ShaderModuleIdentifier;
 
 struct ShaderStage {
@@ -106,7 +106,7 @@ class GraphicsPipeline final {
   auto operator=(GraphicsPipeline &&other) noexcept -> GraphicsPipeline & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       pipeline_ = std::exchange(other.pipeline_, VK_NULL_HANDLE);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
       dynamic_vertex_input_ = std::exchange(other.dynamic_vertex_input_, false);
@@ -142,7 +142,7 @@ class GraphicsPipeline final {
  private:
   friend class GraphicsPipelineBuilder;
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;  // non-owning, shared with sibling pipelines
   bool dynamic_vertex_input_ = false;
@@ -155,12 +155,12 @@ class GraphicsPipeline final {
 // the WithCount helpers). Vertex input is selected with either
 // VertexInput(bindings, attributes) for a static pVertexInputState or
 // DynamicVertexInput() for VK_EXT_vertex_input_dynamic_state (requires
-// Context::VertexInputDynamicStateSupported()). When neither is called the
+// Device::VertexInputDynamicStateSupported()). When neither is called the
 // pipeline uses an empty static vertex input state. Everything else is baked
 // at pipeline creation by the builder methods.
 //
 // Additional dynamic states (Vulkan 1.3+ core extended dynamic state, or
-// extension states enabled through ContextCreateInfo::device_extensions /
+// extension states enabled through DeviceCreateInfo::device_extensions /
 // extra_features) are requested with DynamicState(); the caller is responsible
 // for calling the matching vkCmdSet* command before drawing. The SPIR-V
 // memory referenced by shader stages must stay alive until Build() returns.
@@ -309,11 +309,11 @@ class GraphicsPipelineBuilder final {
     return *this;
   }
 
-  // Creates the pipeline on `context.Device()`. For DynamicVertexInput(),
+  // Creates the pipeline on `dev.Handle()`. For DynamicVertexInput(),
   // returns VK_ERROR_FEATURE_NOT_PRESENT when
-  // context.VertexInputDynamicStateSupported() is false. On failure `pipeline`
+  // dev.VertexInputDynamicStateSupported() is false. On failure `pipeline`
   // is reset to an empty handle.
-  auto Build(const Context &context, GraphicsPipeline &pipeline,
+  auto Build(const Device &dev, GraphicsPipeline &pipeline,
              VkPipelineCache cache = VK_NULL_HANDLE) const -> VkResult;
 
  private:
@@ -362,7 +362,7 @@ class ComputePipeline final {
   auto operator=(ComputePipeline &&other) noexcept -> ComputePipeline & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       pipeline_ = std::exchange(other.pipeline_, VK_NULL_HANDLE);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
     }
@@ -371,13 +371,13 @@ class ComputePipeline final {
 
   ~ComputePipeline() { Reset(); }
 
-  auto Init(VkDevice device, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
+  auto Init(const Device &dev, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
             const char *entry_point = "main", const VkSpecializationInfo *specialization = nullptr,
             VkPipelineCache cache = VK_NULL_HANDLE, VkPipelineCreateFlags flags = 0) -> VkResult;
   // Tries `identifier` first when non-empty and
-  // Context::ShaderModuleIdentifierSupported(), then falls back to `spirv` when
+  // Device::ShaderModuleIdentifierSupported(), then falls back to `spirv` when
   // the driver reports VK_PIPELINE_COMPILE_REQUIRED.
-  auto Init(const Context &context, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
+  auto Init(const Device &dev, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
             ShaderModuleIdentifier identifier, const char *entry_point = "main",
             const VkSpecializationInfo *specialization = nullptr,
             VkPipelineCache cache = VK_NULL_HANDLE, VkPipelineCreateFlags flags = 0) -> VkResult;
@@ -399,12 +399,12 @@ class ComputePipeline final {
   }
 
  private:
-  auto InitImpl(VkDevice device, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
+  auto InitImpl(const Device &dev, VkPipelineLayout layout, std::span<const std::uint32_t> spirv,
                 ShaderModuleIdentifier identifier, bool try_identifier, const char *entry_point,
                 const VkSpecializationInfo *specialization, VkPipelineCache cache,
                 VkPipelineCreateFlags flags) -> VkResult;
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;  // non-owning, shared with sibling pipelines
 };

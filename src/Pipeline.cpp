@@ -7,8 +7,8 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 
 namespace vkw {
 namespace {
@@ -88,15 +88,14 @@ auto ShaderModuleIdentifier::operator==(const ShaderModuleIdentifier &other) con
   return true;
 }
 
-auto GetShaderModuleIdentifier(const Context &context, std::span<const std::uint32_t> spirv)
+auto GetShaderModuleIdentifier(const Device &dev, std::span<const std::uint32_t> spirv)
     -> ShaderModuleIdentifier {
   VKW_ASSERT(!spirv.empty());
-  if (!context.ShaderModuleIdentifierSupported()) {
+  if (!dev.ShaderModuleIdentifierSupported()) {
     return {};
   }
-  const VkDevice device = context.Device();
-  VKW_ASSERT(device != VK_NULL_HANDLE);
-  VKW_ASSERT(vkGetShaderModuleCreateInfoIdentifierEXT != nullptr);
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(dev->vkGetShaderModuleCreateInfoIdentifierEXT != nullptr);
   const VkShaderModuleCreateInfo create_info{
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = spirv.size_bytes(),
@@ -105,7 +104,7 @@ auto GetShaderModuleIdentifier(const Context &context, std::span<const std::uint
   VkShaderModuleIdentifierEXT raw_identifier{
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT,
   };
-  vkGetShaderModuleCreateInfoIdentifierEXT(device, &create_info, &raw_identifier);
+  dev->vkGetShaderModuleCreateInfoIdentifierEXT(dev.Handle(), &create_info, &raw_identifier);
   VKW_ASSERT(raw_identifier.identifierSize > 0
              && raw_identifier.identifierSize <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
   ShaderModuleIdentifier identifier;
@@ -114,9 +113,9 @@ auto GetShaderModuleIdentifier(const Context &context, std::span<const std::uint
   return identifier;
 }
 
-auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
+auto PipelineLayout::Init(const Device &dev, std::span<const VkDescriptorSetLayout> set_layouts,
                           std::span<const VkPushConstantRange> push_constant_ranges) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   Reset();
   const VkPipelineLayoutCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -125,30 +124,30 @@ auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout
       .pushConstantRangeCount = static_cast<std::uint32_t>(push_constant_ranges.size()),
       .pPushConstantRanges = push_constant_ranges.data(),
   };
-  VKW_ASSERT(vkCreatePipelineLayout(device, &info, nullptr, &layout_) == VK_SUCCESS);
-  device_ = device;
+  VKW_ASSERT(dev->vkCreatePipelineLayout(dev.Handle(), &info, nullptr, &layout_) == VK_SUCCESS);
+  dev_ = &dev;
   push_constant_ranges_.assign(push_constant_ranges.begin(), push_constant_ranges.end());
   return VK_SUCCESS;
 }
 
-auto PipelineLayout::Init(VkDevice device, std::span<const VkDescriptorSetLayout> set_layouts,
+auto PipelineLayout::Init(const Device &dev, std::span<const VkDescriptorSetLayout> set_layouts,
                           VkShaderStageFlags push_stages, std::uint32_t push_size) -> VkResult {
   if (push_size == 0) {
-    return Init(device, set_layouts, std::span<const VkPushConstantRange>{});
+    return Init(dev, set_layouts, std::span<const VkPushConstantRange>{});
   }
   const std::array<VkPushConstantRange, 1> ranges = {VkPushConstantRange{
       .stageFlags = push_stages,
       .offset = 0,
       .size = push_size,
   }};
-  return Init(device, set_layouts, ranges);
+  return Init(dev, set_layouts, ranges);
 }
 
 void PipelineLayout::Reset() {
-  if (device_ != VK_NULL_HANDLE && layout_ != VK_NULL_HANDLE) {
-    vkDestroyPipelineLayout(device_, layout_, nullptr);
+  if (dev_ != nullptr && layout_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyPipelineLayout(dev_->Handle(), layout_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   layout_ = VK_NULL_HANDLE;
   push_constant_ranges_.clear();
 }
@@ -165,17 +164,16 @@ GraphicsPipelineBuilder::GraphicsPipelineBuilder(VkPipelineLayout layout,
   stages_.push_back(ShaderStage{.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .spirv = frag_spirv});
 }
 
-auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &out,
+auto GraphicsPipelineBuilder::Build(const Device &dev, GraphicsPipeline &out,
                                     VkPipelineCache cache) const -> VkResult {
-  const VkDevice device = context.Device();
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(layout_ != VK_NULL_HANDLE);
   VKW_ASSERT(!stages_.empty());
   out.Reset();
 
   const bool dynamic_vertex_input = dynamic_vertex_input_;
-  if (dynamic_vertex_input && !context.VertexInputDynamicStateSupported()) {
-    ReportError("dynamic vertex input requires VK_EXT_vertex_input_dynamic_state");
+  if (dynamic_vertex_input && !dev.VertexInputDynamicStateSupported()) {
+    ReportError(dev, "dynamic vertex input requires VK_EXT_vertex_input_dynamic_state");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
 
@@ -183,7 +181,7 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
   // directly into VkPipelineShaderStageCreateInfo::pNext, so no intermediate
   // VkShaderModule object needs to be created or destroyed.
   const bool try_identifiers =
-      context.ShaderModuleIdentifierSupported()
+      dev.ShaderModuleIdentifierSupported()
       && std::all_of(stages_.begin(), stages_.end(),
                      [](const ShaderStage &stage) -> bool { return !stage.identifier.Empty(); });
   std::vector<VkShaderModuleCreateInfo> module_infos;
@@ -342,7 +340,8 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
     pipeline_info.stageCount = static_cast<std::uint32_t>(stages.size());
     pipeline_info.pStages = stages.data();
     out.pipeline_ = VK_NULL_HANDLE;
-    return vkCreateGraphicsPipelines(device, cache, 1, &pipeline_info, nullptr, &out.pipeline_);
+    return dev->vkCreateGraphicsPipelines(dev.Handle(), cache, 1, &pipeline_info, nullptr,
+                                          &out.pipeline_);
   };
   VkResult result = VK_SUCCESS;
   if (try_identifiers) {
@@ -356,48 +355,48 @@ auto GraphicsPipelineBuilder::Build(const Context &context, GraphicsPipeline &ou
   }
   if (result != VK_SUCCESS) {
     out.pipeline_ = VK_NULL_HANDLE;
-    ReportError("vkCreateGraphicsPipelines failed ({})", VkResultName(result));
+    ReportError(dev, "vkCreateGraphicsPipelines failed ({})", VkResultName(result));
     return result;
   }
-  out.device_ = device;
+  out.dev_ = &dev;
   out.layout_ = layout_;
   out.dynamic_vertex_input_ = dynamic_vertex_input;
   return VK_SUCCESS;
 }
 
 void GraphicsPipeline::Reset() {
-  if (device_ != VK_NULL_HANDLE && pipeline_ != VK_NULL_HANDLE) {
-    vkDestroyPipeline(device_, pipeline_, nullptr);
+  if (dev_ != nullptr && pipeline_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyPipeline(dev_->Handle(), pipeline_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   pipeline_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
   dynamic_vertex_input_ = false;
 }
 
-auto ComputePipeline::Init(VkDevice device, VkPipelineLayout layout,
+auto ComputePipeline::Init(const Device &dev, VkPipelineLayout layout,
                            std::span<const std::uint32_t> spirv, const char *entry_point,
                            const VkSpecializationInfo *specialization, VkPipelineCache cache,
                            VkPipelineCreateFlags flags) -> VkResult {
-  return InitImpl(device, layout, spirv, {}, false, entry_point, specialization, cache, flags);
+  return InitImpl(dev, layout, spirv, {}, false, entry_point, specialization, cache, flags);
 }
 
-auto ComputePipeline::Init(const Context &context, VkPipelineLayout layout,
+auto ComputePipeline::Init(const Device &dev, VkPipelineLayout layout,
                            std::span<const std::uint32_t> spirv, ShaderModuleIdentifier identifier,
                            const char *entry_point, const VkSpecializationInfo *specialization,
                            VkPipelineCache cache, VkPipelineCreateFlags flags) -> VkResult {
-  return InitImpl(context.Device(), layout, spirv, identifier,
-                  context.ShaderModuleIdentifierSupported() && !identifier.Empty(), entry_point,
+  return InitImpl(dev, layout, spirv, identifier,
+                  dev.ShaderModuleIdentifierSupported() && !identifier.Empty(), entry_point,
                   specialization, cache, flags);
 }
 
-auto ComputePipeline::InitImpl(VkDevice device, VkPipelineLayout layout,
+auto ComputePipeline::InitImpl(const Device &dev, VkPipelineLayout layout,
                                std::span<const std::uint32_t> spirv,
                                ShaderModuleIdentifier identifier, bool try_identifier,
                                const char *entry_point, const VkSpecializationInfo *specialization,
                                VkPipelineCache cache, VkPipelineCreateFlags flags) -> VkResult {
   Reset();
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(layout != VK_NULL_HANDLE);
   VKW_ASSERT(entry_point != nullptr);
   VKW_ASSERT(!spirv.empty());
@@ -427,7 +426,8 @@ auto ComputePipeline::InitImpl(VkDevice device, VkPipelineLayout layout,
         .layout = layout,
     };
     pipeline_ = VK_NULL_HANDLE;
-    return vkCreateComputePipelines(device, cache, 1, &pipeline_info, nullptr, &pipeline_);
+    return dev->vkCreateComputePipelines(dev.Handle(), cache, 1, &pipeline_info, nullptr,
+                                         &pipeline_);
   };
   VkResult result = VK_SUCCESS;
   if (try_identifier) {
@@ -441,19 +441,19 @@ auto ComputePipeline::InitImpl(VkDevice device, VkPipelineLayout layout,
   }
   if (result != VK_SUCCESS) {
     pipeline_ = VK_NULL_HANDLE;
-    ReportError("vkCreateComputePipelines failed ({})", VkResultName(result));
+    ReportError(dev, "vkCreateComputePipelines failed ({})", VkResultName(result));
     return result;
   }
-  device_ = device;
+  dev_ = &dev;
   layout_ = layout;
   return VK_SUCCESS;
 }
 
 void ComputePipeline::Reset() {
-  if (device_ != VK_NULL_HANDLE && pipeline_ != VK_NULL_HANDLE) {
-    vkDestroyPipeline(device_, pipeline_, nullptr);
+  if (dev_ != nullptr && pipeline_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyPipeline(dev_->Handle(), pipeline_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   pipeline_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
 }

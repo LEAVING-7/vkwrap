@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "vkw/Allocator.hpp"
-#include "vkw/Context.hpp"
+#include "vkw/Device.hpp"
 
 #include <volk.h>
 
@@ -225,7 +225,7 @@ class GpuScene final {
 
   ~GpuScene() { Shutdown(); }
 
-  auto Init(const Context &context, Allocator &allocator, const Scene &scene) -> VkResult;
+  auto Init(const Device &dev, Allocator &allocator, const Scene &scene) -> VkResult;
   void Shutdown();
 
   [[nodiscard]]

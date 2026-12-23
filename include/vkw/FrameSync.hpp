@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "vkw/Common.hpp"
-#include "vkw/Context.hpp"
+#include "vkw/Device.hpp"
 
 #include <volk.h>
 
@@ -23,7 +23,7 @@ class FrameSync final {
   auto operator=(const FrameSync &) -> FrameSync & = delete;
   ~FrameSync();
 
-  auto Init(VkDevice device, std::uint32_t frames_in_flight) -> VkResult;
+  auto Init(const Device &dev, std::uint32_t frames_in_flight) -> VkResult;
   void Shutdown();
 
   // Waits until the previous submission in `slot` completed on the GPU and
@@ -61,7 +61,7 @@ class FrameSync final {
   }
 
  private:
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkSemaphore timeline_ = VK_NULL_HANDLE;
   std::vector<std::uint64_t> slot_values_;
   std::uint64_t next_value_ = 1;

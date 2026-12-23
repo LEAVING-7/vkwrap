@@ -11,7 +11,7 @@
 
 ### 固定 Vulkan 1.4
 
-`Context` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用 Vulkan 1.4 必需的核心特性：
+`Instance` / `Device` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用 Vulkan 1.4 必需的核心特性：
 
 - 动态渲染（`dynamicRendering`，无 `VkRenderPass` / `VkFramebuffer`）
 - `synchronization2`（`vkCmdPipelineBarrier2` / `vkQueueSubmit2`）
@@ -30,7 +30,7 @@
   `binding_flags` 透传；legacy 设备缺少对应位时需由使用方自行避免使用这些特性
 - `shaderDrawParameters`
 - `VK_EXT_vertex_input_dynamic_state`：设备支持时自动启用并可通过
-  `Context::VertexInputDynamicStateSupported()` 查询；`GraphicsPipelineBuilder`
+  `Device::VertexInputDynamicStateSupported()` 查询；`GraphicsPipelineBuilder`
   默认使用静态 `pVertexInputState`（不需要该扩展），只有显式调用
   `DynamicVertexInput()` 时才要求它，并在绘制前通过 `CmdSetVertexInput` /
   `vkCmdSetVertexInputEXT` 动态绑定完整顶点输入状态
@@ -45,11 +45,11 @@
   - host copy 路径不与 GPU 同步，只适用于新创建图像的首次上传；对可能仍在
     GPU 使用的图像请传 `allow_host_copy = false` 强制走同步的 staging 路径
 - `VK_EXT_shader_module_identifier`：设备支持时自动启用，可通过
-  `Context::ShaderModuleIdentifierSupported()` 与 `ShaderModuleIdentifierAlgorithmUUID()`
-  查询；`GetShaderModuleIdentifier(context, spirv)` 在不创建 `VkShaderModule` 的前提下返回短标识符
+  `Device::ShaderModuleIdentifierSupported()` 与 `ShaderModuleIdentifierAlgorithmUUID()`
+  查询；`GetShaderModuleIdentifier(device, spirv)` 在不创建 `VkShaderModule` 的前提下返回短标识符
   （不支持时为空）。`ShaderStage::identifier` 或 `ComputePipeline::Init(context, ..., identifier)`
   会先用标识符探测驱动缓存，若返回 `VK_PIPELINE_COMPILE_REQUIRED` 则自动回退完整 SPIR-V 创建。
-- 任意额外扩展可通过 `ContextCreateInfo::device_extensions` 与
+- 任意额外扩展可通过 `DeviceCreateInfo::device_extensions` 与
   `extra_features`（pNext 特性链）按需开启
 
 ### 图形管线构建（GraphicsPipelineBuilder）
@@ -114,23 +114,27 @@ vkw::SpirvReflection reflection;
 reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv);
 reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT, frag_spirv);
 std::vector<vkw::DescriptorSetLayout> set_layouts;
-reflection.InitDescriptorSetLayouts(context.Device(), set_layouts,
+reflection.InitDescriptorSetLayouts(device, set_layouts,
                                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
 vkw::PipelineLayout layout;
-reflection.InitPipelineLayout(context.Device(), set_layouts, layout);
+reflection.InitPipelineLayout(device, set_layouts, layout);
 if (!reflection.Validate(set_layouts, layout)) return 1;
 ```
 
 ### 队列选择与跨队列协作
 
-- `Context` 支持两阶段初始化：
-  1. `InitInstance(info)`：创建 instance / debug messenger 并选择物理设备；
+- `Instance` 与 `Device` 分离：`Instance` 持有 `VkInstance` / `VolkInstanceTable` / debug
+  messenger，`Device` 持有 `VkDevice` / `VolkDeviceTable` / queues，每个设备有独立的
+  volk 函数表，支持多个 `Device`（以及多个 `Instance`）并存；`Device::operator->()` 可直接
+  访问该设备的 `vk*` 函数指针。
+- `Device` 支持两阶段初始化：
+  1. `SelectPhysicalDevice(instance, create_info)`：选择物理设备并查询扩展 / 特性 / 队列族；
   2. `QueueFamilies()`：查询 `QueueFamilyInfo`（flags、queue_count、
      timestamp_valid_bits、min_image_transfer_granularity）；
   3. 用户自行构造 `QueueSelection` 列表（同一 family 可出现多次，队列数按 family
      聚合校验），调用 `InitDevice(selections)` 创建逻辑设备；
   4. `Queue(selection_index, queue_index = 0)` 取对应已解析队列。
-  一键 `Init(info)` 仍保留，内部自动按 `ContextCreateInfo::queues` 选择队列。
+  一键 `Device::Init(instance, info)` 仍保留，内部自动按 `DeviceCreateInfo::queues` 选择队列。
 - `BufferDesc` 增加 `sharing_mode` 与 `queue_families`，跨 queue family 的
   buffer 可用 `VK_SHARING_MODE_CONCURRENT` 在多队列间共享。
 
@@ -166,7 +170,7 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   仍通过 `ReportError` + `VkResult` / 空句柄返回。
 - 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后调用
   **`vkSubmitDebugUtilsMessageEXT`** 提交给 Vulkan（传入调试工具 / 验证层 / RenderDoc）；
-  `Context` 注册的 debug messenger 回调会把它打印到 stderr。
+  `Instance` 注册的 debug messenger 回调会把它打印到 stderr。
   在没有 `VkInstance` 或 `VK_EXT_debug_utils` 的极早期阶段自动回退到 stderr。
   框架本身不包含独立的日志模块 / 头文件。
 - Debug 构建默认开启 `VK_LAYER_KHRONOS_validation` 与
@@ -202,14 +206,15 @@ include/vkw/
   Common.hpp        VkResultName
   DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
                     ReportError / ReportWarning / SubmitDebugMessage
-  Context.hpp       Context：instance / physical device / device / queues
-  Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector<vkFn>(out, ...)
+  Instance.hpp      Instance：VkInstance / VolkInstanceTable / debug messenger / 物理设备枚举
+  Device.hpp        Device：VkDevice / VolkDeviceTable / queues / 物理设备选择与特性
+  Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector(out, fn, prefix_args...)
   Allocator.hpp     Allocator、Buffer、Image、ImageView、Sampler、
                     UploadBuffer、UploadImageData、MipLevelCount、GenerateMipmaps
   Commands.hpp      CommandPool、ImmediateSubmit、Sync2 屏障、动态渲染、
                     viewport/scissor、动态顶点输入、push constants / push descriptors
-  Stages.hpp        VK_PIPELINE_STAGE_2_* 常量别名（vkw::stage）
-  Access.hpp        VK_ACCESS_2_* 常量别名（vkw::access）
+  Enum.hpp          VK_PIPELINE_STAGE_2_* / VK_ACCESS_2_* 常量别名
+                    （vkw::stage / vkw::access）
   Descriptors.hpp   DescriptorSetLayout（支持 binding flags 自动链接）
   Pipeline.hpp      PipelineLayout、GraphicsPipeline、GraphicsPipelineBuilder、
                     ComputePipeline
@@ -220,7 +225,7 @@ include/vkw/
 src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
 tests/              vkw_tests：计算（BDA+push constants）、离屏图形
                     （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
-                    FrameSync、Context 两阶段队列选择、SPIR-V 反射布局/顶点输入/
+                    FrameSync、Device 两阶段队列选择、多设备并存、SPIR-V 反射布局/顶点输入/
                     特化常量生成与校验、mipmap 生成
 examples/
   common/           Win32Window（窗口类注册、创建、消息循环、ESC 关闭、鼠标输入捕获）+
@@ -309,27 +314,30 @@ cmake --build build/win-clang-release
 
 #include "vkw/Allocator.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/Context.hpp"
+#include "vkw/Device.hpp"
+#include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 
-vkw::Context context;
-if (context.Init({.app_name = "app"}) != VK_SUCCESS) return 1;
+vkw::Instance inst;
+if (inst.Init({.app_name = "app"}) != VK_SUCCESS) return 1;
+vkw::Device dev;
+if (dev.Init(inst, {}) != VK_SUCCESS) return 1;
 
 vkw::Allocator allocator;
-allocator.Init(context);
+allocator.Init(dev);
 
 // 设备本地缓冲 + 暂存上传（返回 Buffer，失败为空句柄）
 vkw::Buffer buffer = vkw::UploadBuffer(
-    context, allocator,
+    dev, allocator,
     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
     std::as_bytes(std::span(data)));
 
 // 着色器与计算管线（SPIR-V 由使用方自行读入 std::vector<std::uint32_t>）
 std::vector<std::uint32_t> spirv = /* read "shader.comp.spv" */;
 vkw::PipelineLayout layout;
-layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(PushData));
+layout.Init(dev, {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(PushData));
 vkw::ComputePipeline pipeline;
-pipeline.Init(context.Device(), layout.Handle(), spirv);
+pipeline.Init(dev, layout.Handle(), spirv);
 
 // 图形管线唯一入口：GraphicsPipelineBuilder（默认静态空顶点输入；可选静态或动态）
 std::vector<std::uint32_t> vert_spirv = /* read "shader.vert.spv" */;
@@ -340,29 +348,29 @@ if ((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
          .ColorFormats(color_formats)
          // .VertexInput(bindings, attributes)   // 静态 pVertexInputState
          // .DynamicVertexInput()                // 动态顶点输入（需设备支持）
-         .Build(context, graphics))
+         .Build(dev, graphics))
     != VK_SUCCESS) {
   return 1;
 }
 
 // 录制与提交
 vkw::CommandPool pool;
-pool.Init(context.Device(), context.GraphicsQueue().family_index);
+pool.Init(dev, dev.GraphicsQueue().family_index);
 const VkCommandBuffer cmd = pool.Allocate();
-// ... vkBeginCommandBuffer / vkCmdBindPipeline / vkw::CmdPushConstants /
-//     vkCmdDispatch / vkEndCommandBuffer ...
+// ... dev->vkBeginCommandBuffer / vkw::CmdBindPipeline / vkw::CmdPushConstants /
+//     vkw::CmdDispatch / dev->vkEndCommandBuffer ...
 ```
 
 ## 文件分工速览
 
 | 模块 | 主要内容 |
 | --- | --- |
-| `Context` | 校验 Vulkan 1.4 必需核心特性；可选能力（host image copy、vertex input dynamic state、shader module identifier 等）支持时自动启用；提供 `ShaderModuleIdentifierSupported()` / `ShaderModuleIdentifierAlgorithmUUID()` 查询；选择最佳物理设备（优先独显）；支持一键 `Init` 与两阶段 `InitInstance` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；支持额外 `instance_layers` 与经 `VK_EXT_layer_settings` 传入 `layer_settings`；验证层设置、`extra_features` 扩展特性链；队列命名。 |
-| `Enumerate` | 两阶段 vector 枚举模板 `EnumerateVector<vkFn>(out, prefix_args...)`：`vkFn` 是 volk 函数指针变量名（`template <auto &Fn>` 非类型模板实参），元素类型 `T` 从 `std::vector<T> &out` 推导，自动查询 count、resize、填充并处理 `VK_INCOMPLETE`，兼容返回 `VkResult` 或 `void` 的枚举接口（如 queue family properties）。 |
+| `Instance` / `Device` | `Instance` 持有 `VkInstance`、`VolkInstanceTable`、debug messenger、实例层/扩展/验证配置与物理设备枚举；`Device` 持有 `VkDevice`、`VolkDeviceTable`（每设备独立函数表，支持多 device 并存）、队列、物理设备选择与设备特性（host image copy、vertex input dynamic state、shader module identifier 等）；支持一键 `Init` 与两阶段 `SelectPhysicalDevice` → `QueueFamilies` → `InitDevice(selections)` → `Queue(index)` 显式队列选择；`Device::operator->()` 直接调用该设备的 `vk*` 函数指针；支持额外 `instance_layers`、`layer_settings`、`extra_features` 扩展特性链与队列命名。 |
+| `Enumerate` | 两阶段 vector 枚举模板 `EnumerateVector(out, fn, prefix_args...)`：`fn` 为 volk 函数指针（全局函数或 `InstTable()` / `DevTable()` 成员），元素类型从 `std::vector<T> &out` 推导，自动查询 count、resize、填充并处理 `VK_INCOMPLETE`，兼容返回 `VkResult` 或 `void` 的枚举接口（如 queue family properties）。 |
 | `Allocator` | VMA 初始化（BDA + maintenance4/5 flags）；`Buffer` / `Image` / `ImageView` / `Sampler` 为 move-only RAII；`Image` 记录 imageType / tiling / samples 元数据；`Buffer` 自动查询 BDA 并提供 `Write` / `Flush` / `Invalidate`；`BufferDesc` 支持共享模式 `sharing_mode` / `queue_families`；`CreateImage` 在可用/安全时为图像启用 `VK_IMAGE_USAGE_HOST_TRANSFER_BIT`；`UploadBuffer` 基于 `ImmediateSubmit`；`UploadImageData` 优先 host image copy，失败/不适用时回退 staging 路径；`MipLevelCount` 计算完整 mip 链层数，`GenerateMipmaps` 通过逐级 blit 生成 mip 并对全部层做最终布局转换。 |
 | `Commands` | `CommandPool` RAII；`ImmediateSubmit`；`MakeColorAttachment` / `MakeDepthAttachment`；`CmdBeginRendering` / `CmdEndRendering`；`CmdPipelineBarrier2` / `CmdMemoryBarrier` / `CmdBufferBarrier` / `CmdImageBarrier`；`CmdBindPipeline`、`CmdDraw` / `CmdDrawIndexed` / `CmdDispatch`、`CmdCopyBuffer` / `CmdCopyBufferToImage` / `CmdCopyImageToBuffer` / `CmdBlitImage`（数组参数用 `std::span`）；`CmdBindVertexBuffers` / `CmdBindVertexBuffers2`（`std::span`）、`CmdBindVertexBuffer` / `CmdBindVertexBuffer2`、`CmdBindIndexBuffer`；`CmdSetViewport` / `CmdSetScissor` / `CmdSetViewportWithCount` / `CmdSetScissorWithCount`（`std::span`）、`CmdSetViewportScissor`；动态状态 `CmdSet*` 封装（开关用 `bool`）；`CmdSetVertexInput` + `VertexInputBinding` / `VertexInputAttribute`；`CmdPushConstants`（类型化值或 `std::span<const std::byte>`）；`CmdPushDescriptors`。 |
-| `Stages` / `Access` | `vkw::stage::k...`：`VK_PIPELINE_STAGE_2_*` 的 `VkPipelineStageFlags2` 常量别名；`vkw::access::k...`：`VK_ACCESS_2_*` 的 `VkAccessFlags2` 常量别名，均可直接用 `|` 组合。 |
-| `Pipeline` | `PipelineLayout`（保留 `PushConstantRanges()` 供校验）；`ShaderModuleIdentifier` 与 `GetShaderModuleIdentifier(context, spirv)`；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`；`ShaderStage::identifier` 非空时先探测驱动缓存并在 `VK_PIPELINE_COMPILE_REQUIRED` 时回退 SPIR-V）；`ComputePipeline`（支持带 `ShaderModuleIdentifier` 的 `Init(context, ...)` 重载与自动回退）。 |
+| `Enum`（`vkw::stage` / `vkw::access`） | `vkw::stage::k...`：`VK_PIPELINE_STAGE_2_*` 的 `VkPipelineStageFlags2` 常量别名；`vkw::access::k...`：`VK_ACCESS_2_*` 的 `VkAccessFlags2` 常量别名，均可直接用 `|` 组合。 |
+| `Pipeline` | `PipelineLayout`（保留 `PushConstantRanges()` 供校验）；`ShaderModuleIdentifier` 与 `GetShaderModuleIdentifier(device, spirv)`；`GraphicsPipeline`（RAII 句柄）与唯一创建入口 `GraphicsPipelineBuilder`（动态渲染 `VkPipelineRenderingCreateInfo`，viewport/scissor 始终动态，静态 `pVertexInputState` 或动态顶点输入可选，支持额外 `DynamicState(token)`、自定义 blend attachment、stencil、depth bounds；通过 maintenance5 内联 `VkShaderModuleCreateInfo`，不创建 `VkShaderModule`；`ShaderStage::identifier` 非空时先探测驱动缓存并在 `VK_PIPELINE_COMPILE_REQUIRED` 时回退 SPIR-V）；`ComputePipeline`（支持带 `ShaderModuleIdentifier` 的 `Init(device, ...)` 重载与自动回退）。 |
 | `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `SpirvReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit` / `Wait`；`SlotValue` 查询。 |
@@ -375,8 +383,9 @@ const VkCommandBuffer cmd = pool.Allocate();
   clang-tidy 23 的 `readability-trailing-comma` 对默认参数等场景存在误报，当前暂未强制
   通过 tidy；`clang-format` 已统一执行。
 - Win32 示例共用 `examples/common/Win32Window`（窗口与消息循环封装）和
-  `CreateWin32Surface`；后者内部直接调用 `vkCreateWin32SurfaceKHR`（`vkwrap_volk`
-  在 Windows 下公开定义 `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
+  `CreateWin32Surface`；后者接受 `const Instance&` 并从 `InstTable()` 调用
+  `vkCreateWin32SurfaceKHR`（`vkwrap_volk` 在 Windows 下公开定义
+  `VK_USE_PLATFORM_WIN32_KHR`，volk 会加载对应入口点）。
   `Win32Window::TakeMouseInput()` 返回上一帧以来累计的鼠标位移、滚轮步数与按键状态
   并清零累计值；按住鼠标键时自动捕获鼠标，释放全部按键后归还捕获。
 - `gltf_renderer` 默认使用 `examples/common/FpsCamera`（位置 + yaw/pitch 自由视角，
@@ -387,7 +396,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 - 生成 mipmap 时，在 `Allocator::CreateImage` 中用 `MipLevelCount(width, height)`
   设置 `mipLevels`，并确保 `usage` 含 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
   VK_IMAGE_USAGE_TRANSFER_DST_BIT` 且为单采样；`UploadImageData` 上传 mip 0 后调用
-  `GenerateMipmaps(context, image, initial_layout, final_layout, filter)` 逐级 blit
+  `GenerateMipmaps(device, image, initial_layout, final_layout, filter)` 逐级 blit
   生成其余层并把全部层转换到 `final_layout`。格式必须支持 blit 目标/源，`VK_FILTER_LINEAR`
   还要求线性过滤支持，否则返回 `VK_ERROR_FORMAT_NOT_SUPPORTED`。
 - 示例的 glTF 场景管理在 `examples/common/Scene`：`Scene` 通过 cgltf 解析 glTF/GLB、
@@ -397,8 +406,8 @@ const VkCommandBuffer cmd = pool.Allocate();
   场景顶点/材质/实例矩阵与 `gltf_renderer` 的相机、透视、lookAt 计算均使用 glm 类型；
   Vulkan NDC 与 OpenGL 的 Y 方向相反，透视矩阵在 `gltf_renderer` 中翻转 Y 分量。
 - 示例抓帧走 `VK_LAYER_LUNARG_screenshot`：`examples/common/Screenshot` 把层名与
-  `frames` / `dir` / `format` 设置填入 `ContextCreateInfo::instance_layers` /
-  `layer_settings`，由 `Context` 通过 `VK_EXT_layer_settings` 链入 instance 创建，
+  `frames` / `dir` / `format` 设置填入 `InstanceCreateInfo::instance_layers` /
+  `layer_settings`，由 `Instance` 通过 `VK_EXT_layer_settings` 链入 instance 创建，
   无需在示例内实现 GPU→CPU 回读或额外同步。
 - Stage / access mask 使用 `vkw::stage` / `vkw::access` 下的
   `VkPipelineStageFlags2` / `VkAccessFlags2` 常量别名：例如

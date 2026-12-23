@@ -10,6 +10,7 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 
 #include <spirv_reflect.h>
 #include <vulkan/vk_enum_string_helper.h>
@@ -837,10 +838,10 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
 }
 
 auto SpirvReflection::InitDescriptorSetLayout(
-    VkDevice device, std::uint32_t set, DescriptorSetLayout &out,
+    const Device &dev, std::uint32_t set, DescriptorSetLayout &out,
     VkDescriptorSetLayoutCreateFlags flags,
     std::span<const VkDescriptorBindingFlags> binding_flags) const -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   auto bindings = DescriptorSetBindings(set);
   for (const VkDescriptorSetLayoutBinding &binding : bindings) {
     if (binding.descriptorCount == 0) {
@@ -852,18 +853,18 @@ auto SpirvReflection::InitDescriptorSetLayout(
       return VK_ERROR_INITIALIZATION_FAILED;
     }
   }
-  return out.Init(device, bindings, flags, binding_flags);
+  return out.Init(dev, bindings, flags, binding_flags);
 }
 
-auto SpirvReflection::InitDescriptorSetLayouts(VkDevice device,
+auto SpirvReflection::InitDescriptorSetLayouts(const Device &dev,
                                                std::vector<DescriptorSetLayout> &out_layouts,
                                                VkDescriptorSetLayoutCreateFlags flags) const
     -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   out_layouts.clear();
   out_layouts.resize(DescriptorSetCount());
   for (std::uint32_t set = 0; set < static_cast<std::uint32_t>(out_layouts.size()); ++set) {
-    if (const VkResult result = InitDescriptorSetLayout(device, set, out_layouts[set], flags);
+    if (const VkResult result = InitDescriptorSetLayout(dev, set, out_layouts[set], flags);
         result != VK_SUCCESS) {
       out_layouts.clear();
       return result;
@@ -872,10 +873,10 @@ auto SpirvReflection::InitDescriptorSetLayouts(VkDevice device,
   return VK_SUCCESS;
 }
 
-auto SpirvReflection::InitPipelineLayout(VkDevice device,
+auto SpirvReflection::InitPipelineLayout(const Device &dev,
                                          std::span<const DescriptorSetLayout> set_layouts,
                                          PipelineLayout &out) const -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   std::vector<VkDescriptorSetLayout> handles;
   handles.reserve(set_layouts.size());
   for (const DescriptorSetLayout &layout : set_layouts) {
@@ -883,7 +884,7 @@ auto SpirvReflection::InitPipelineLayout(VkDevice device,
     handles.push_back(layout.Handle());
   }
   const auto push_constant_ranges = PushConstantRanges();
-  return out.Init(device, handles, push_constant_ranges);
+  return out.Init(dev, handles, push_constant_ranges);
 }
 
 auto SpirvReflection::ValidateDescriptorSetBindings(

@@ -17,7 +17,7 @@ constexpr const char *kFormatSettingName = "format";
 
 }  // namespace
 
-auto ScreenshotConfig::Configure(vkw::ContextCreateInfo &create_info) -> bool {
+auto ScreenshotConfig::Configure(vkw::InstanceCreateInfo &create_info) -> bool {
   setting_count_ = 0;
   if (!Enabled()) {
     return true;

@@ -9,6 +9,8 @@
 
 namespace vkw {
 
+class Device;
+
 // Move-only RAII wrapper over a VkDescriptorSetLayout. When `binding_flags` is
 // non-empty, VkDescriptorSetLayoutBindingFlagsCreateInfo is chained
 // automatically (descriptor indexing: UPDATE_AFTER_BIND, PARTIALLY_BOUND, ...).
@@ -23,7 +25,7 @@ class DescriptorSetLayout final {
   auto operator=(DescriptorSetLayout &&other) noexcept -> DescriptorSetLayout & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
       bindings_ = std::move(other.bindings_);
       binding_flags_ = std::move(other.binding_flags_);
@@ -33,7 +35,7 @@ class DescriptorSetLayout final {
 
   ~DescriptorSetLayout() { Reset(); }
 
-  auto Init(VkDevice device, std::span<const VkDescriptorSetLayoutBinding> bindings,
+  auto Init(const Device &dev, std::span<const VkDescriptorSetLayoutBinding> bindings,
             VkDescriptorSetLayoutCreateFlags flags = 0,
             std::span<const VkDescriptorBindingFlags> binding_flags = {}) -> VkResult;
   void Reset();
@@ -60,7 +62,7 @@ class DescriptorSetLayout final {
   }
 
  private:
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
   std::vector<VkDescriptorSetLayoutBinding> bindings_;
   std::vector<VkDescriptorBindingFlags> binding_flags_;
@@ -80,7 +82,7 @@ class DescriptorSet final {
   auto operator=(DescriptorSet &&other) noexcept -> DescriptorSet & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
       set_ = std::exchange(other.set_, VK_NULL_HANDLE);
     }
@@ -112,10 +114,10 @@ class DescriptorSet final {
  private:
   friend class DescriptorPool;
 
-  DescriptorSet(VkDevice device, VkDescriptorPool pool, VkDescriptorSet set)
-      : device_(device), pool_(pool), set_(set) {}
+  DescriptorSet(const Device &dev, VkDescriptorPool pool, VkDescriptorSet set)
+      : dev_(&dev), pool_(pool), set_(set) {}
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
   VkDescriptorSet set_ = VK_NULL_HANDLE;
 };
@@ -132,7 +134,7 @@ class DescriptorPool final {
   auto operator=(DescriptorPool &&other) noexcept -> DescriptorPool & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
     }
     return *this;
@@ -140,7 +142,7 @@ class DescriptorPool final {
 
   ~DescriptorPool() { Reset(); }
 
-  auto Init(VkDevice device, std::span<const VkDescriptorPoolSize> sizes, std::uint32_t max_sets,
+  auto Init(const Device &dev, std::span<const VkDescriptorPoolSize> sizes, std::uint32_t max_sets,
             VkDescriptorPoolCreateFlags flags = 0) -> VkResult;
   void Reset();
 
@@ -168,7 +170,7 @@ class DescriptorPool final {
   auto AllocateImpl(const DescriptorSetLayout &layout, const std::uint32_t *variable_count) const
       -> DescriptorSet;
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
 };
 
@@ -192,7 +194,7 @@ class BindlessTextures final {
   auto operator=(BindlessTextures &&other) noexcept -> BindlessTextures & {
     if (this != &other) {
       Shutdown();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       dummy_view_ = std::exchange(other.dummy_view_, VK_NULL_HANDLE);
       dummy_sampler_ = std::exchange(other.dummy_sampler_, VK_NULL_HANDLE);
       capacity_ = std::exchange(other.capacity_, 0);
@@ -209,7 +211,7 @@ class BindlessTextures final {
 
   // `capacity` counts both arrays including the dummy slot 0, which is
   // written from `dummy_view`/`dummy_sampler`.
-  auto Init(VkDevice device, std::uint32_t capacity, VkImageView dummy_view,
+  auto Init(const Device &dev, std::uint32_t capacity, VkImageView dummy_view,
             VkSampler dummy_sampler, VkShaderStageFlags stages = VK_SHADER_STAGE_FRAGMENT_BIT)
       -> VkResult;
   void Shutdown();
@@ -247,7 +249,7 @@ class BindlessTextures final {
   }
 
  private:
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkImageView dummy_view_ = VK_NULL_HANDLE;
   VkSampler dummy_sampler_ = VK_NULL_HANDLE;
   std::uint32_t capacity_ = 0;

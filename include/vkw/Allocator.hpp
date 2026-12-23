@@ -18,7 +18,7 @@
 
 namespace vkw {
 
-class Context;
+class Device;
 
 // Move-only RAII wrapper over a VMA-allocated buffer. When created with
 // VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT the device address is queried
@@ -270,7 +270,7 @@ class ImageView final {
   auto operator=(ImageView &&other) noexcept -> ImageView & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       view_ = std::exchange(other.view_, VK_NULL_HANDLE);
     }
     return *this;
@@ -279,10 +279,10 @@ class ImageView final {
   ~ImageView() { Reset(); }
 
   void Reset() {
-    if (device_ != VK_NULL_HANDLE && view_ != VK_NULL_HANDLE) {
-      vkDestroyImageView(device_, view_, nullptr);
+    if (dev_ != nullptr && view_ != VK_NULL_HANDLE) {
+      dev_->DevTable().vkDestroyImageView(dev_->Handle(), view_, nullptr);
     }
-    device_ = VK_NULL_HANDLE;
+    dev_ = nullptr;
     view_ = VK_NULL_HANDLE;
   }
 
@@ -299,9 +299,9 @@ class ImageView final {
  private:
   friend class Allocator;
 
-  ImageView(VkDevice device, VkImageView view) noexcept : device_(device), view_(view) {}
+  ImageView(const Device &dev, VkImageView view) noexcept : dev_(&dev), view_(view) {}
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkImageView view_ = VK_NULL_HANDLE;
 };
 
@@ -317,7 +317,7 @@ class Sampler final {
   auto operator=(Sampler &&other) noexcept -> Sampler & {
     if (this != &other) {
       Reset();
-      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      dev_ = std::exchange(other.dev_, nullptr);
       sampler_ = std::exchange(other.sampler_, VK_NULL_HANDLE);
     }
     return *this;
@@ -326,10 +326,10 @@ class Sampler final {
   ~Sampler() { Reset(); }
 
   void Reset() {
-    if (device_ != VK_NULL_HANDLE && sampler_ != VK_NULL_HANDLE) {
-      vkDestroySampler(device_, sampler_, nullptr);
+    if (dev_ != nullptr && sampler_ != VK_NULL_HANDLE) {
+      dev_->DevTable().vkDestroySampler(dev_->Handle(), sampler_, nullptr);
     }
-    device_ = VK_NULL_HANDLE;
+    dev_ = nullptr;
     sampler_ = VK_NULL_HANDLE;
   }
 
@@ -346,9 +346,9 @@ class Sampler final {
  private:
   friend class Allocator;
 
-  Sampler(VkDevice device, VkSampler sampler) noexcept : device_(device), sampler_(sampler) {}
+  Sampler(const Device &dev, VkSampler sampler) noexcept : dev_(&dev), sampler_(sampler) {}
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   VkSampler sampler_ = VK_NULL_HANDLE;
 };
 
@@ -366,7 +366,7 @@ struct BufferDesc {
   std::span<const std::uint32_t> queue_families;
 };
 
-// Owns the VmaAllocator created against the Context device and provides the
+// Owns the VmaAllocator created against the Device and provides the
 // resource factories so Buffer/Image/ImageView/Sampler never need to know how
 // they were created.
 class Allocator final {
@@ -376,7 +376,7 @@ class Allocator final {
   auto operator=(const Allocator &) -> Allocator & = delete;
   ~Allocator();
 
-  auto Init(const Context &context) -> VkResult;
+  auto Init(const ::vkw::Device &dev) -> VkResult;
   void Shutdown();
 
   auto CreateBuffer(const BufferDesc &desc) -> Buffer;
@@ -396,11 +396,11 @@ class Allocator final {
 
   [[nodiscard]]
   auto Device() const -> VkDevice {
-    return device_;
+    return dev_ != nullptr ? dev_->Handle() : VK_NULL_HANDLE;
   }
 
   // True when VK_EXT_host_image_copy (core Vulkan 1.4 feature `hostImageCopy`)
-  // is enabled for this allocator's context.
+  // is enabled for this allocator's device.
   [[nodiscard]]
   auto HostImageCopyEnabled() const -> bool {
     return host_image_copy_;
@@ -414,8 +414,7 @@ class Allocator final {
   auto ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -> bool;
 
   VmaAllocator allocator_ = nullptr;
-  VkDevice device_ = VK_NULL_HANDLE;
-  VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+  const ::vkw::Device *dev_ = nullptr;
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   std::vector<VkImageLayout> host_copy_dst_layouts_;
   bool host_image_copy_ = false;
@@ -432,10 +431,10 @@ class Allocator final {
 // when eligible; the Image overload checks it). Returns
 // VK_ERROR_FEATURE_NOT_PRESENT when host copy is unavailable for this
 // image/layout; there is no staging fallback.
-auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, const Image &image,
+auto UploadImageDataHostCopy(const Device &dev, Allocator &allocator, const Image &image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
-auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkImage image,
+auto UploadImageDataHostCopy(const Device &dev, Allocator &allocator, VkImage image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) -> VkResult;
 
@@ -451,7 +450,7 @@ auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkIma
 // pool and performs no immediate submits.
 //
 // The queue is supplied by the caller in Init() and is never selected
-// internally; `device` must be the device the queue and the Allocator uploads
+// internally; `dev` must be the device the queue and the Allocator uploads
 // belong to. Staging buffers for a batch stay alive until that batch's value
 // has been waited on (or Shutdown()), so flush large loads in several batches
 // rather than recording everything into one batch.
@@ -462,7 +461,7 @@ class Uploader final {
   auto operator=(const Uploader &) -> Uploader & = delete;
   ~Uploader();
 
-  auto Init(VkDevice device, const QueueInfo &queue) -> VkResult;
+  auto Init(const ::vkw::Device &dev, const QueueInfo &queue) -> VkResult;
   void Shutdown();
 
   // Records a staging-buffer copy. Returns an empty Buffer only when a buffer
@@ -517,7 +516,7 @@ class Uploader final {
 
   auto BeginRecording() -> VkResult;
 
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   QueueInfo queue_{};
   CommandPool pool_;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -543,7 +542,7 @@ auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t dept
 // For VK_FILTER_LINEAR the format must support linear filtering; unsupported
 // formats return VK_ERROR_FORMAT_NOT_SUPPORTED. Single-level images only
 // record the layout transition (if any).
-auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &image,
+auto GenerateMipmaps(const Device &dev, Uploader &uploader, const Image &image,
                      VkImageLayout initial_layout = VK_IMAGE_LAYOUT_GENERAL,
                      VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL,
                      VkFilter filter = VK_FILTER_LINEAR) -> VkResult;

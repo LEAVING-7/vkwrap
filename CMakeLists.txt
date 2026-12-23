@@ -96,7 +96,8 @@ endfunction()
 add_library(vkwrap STATIC
     src/Common.cpp
     src/DebugUtils.cpp
-    src/Context.cpp
+    src/Instance.cpp
+    src/Device.cpp
     src/Allocator.cpp
     src/Commands.cpp
     src/Descriptors.cpp

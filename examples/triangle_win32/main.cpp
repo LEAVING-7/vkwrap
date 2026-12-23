@@ -13,9 +13,10 @@
 #include "triangle_vert_spv.h"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 #include "vkw/FrameSync.hpp"
+#include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 #include "vkw/Swapchain.hpp"
 
@@ -23,8 +24,8 @@
 
 namespace {
 
-auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window &window,
-         int max_frames) -> bool {
+auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &window, int max_frames)
+    -> bool {
   const auto initial_size = window.ClientSize();
   const VkExtent2D initial_extent{
       .width = initial_size.width,
@@ -32,14 +33,12 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   };
 
   vkw::Swapchain swapchain;
-  if (swapchain.Init(context.PhysicalDevice(), context.Device(), context.GraphicsQueue(), surface,
-                     initial_extent, true)
-      != VK_SUCCESS) {
+  if (swapchain.Init(dev, dev.GraphicsQueue(), surface, initial_extent, true) != VK_SUCCESS) {
     return false;
   }
 
   vkw::PipelineLayout pipeline_layout;
-  if (pipeline_layout.Init(context.Device()) != VK_SUCCESS) {
+  if (pipeline_layout.Init(dev) != VK_SUCCESS) {
     return false;
   }
   const std::array<VkFormat, 1> color_formats = {swapchain.Format()};
@@ -48,26 +47,25 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
                                    std::span<const std::uint32_t>(triangle_vert_spv),
                                    std::span<const std::uint32_t>(triangle_frag_spv))
           .ColorFormats(color_formats)
-          .Build(context, pipeline)
+          .Build(dev, pipeline)
       != VK_SUCCESS) {
     return false;
   }
-  vkw::SetObjectName(context.Device(), pipeline.Handle(), "triangle.pipeline");
+  vkw::SetObjectName(dev, pipeline.Handle(), "triangle.pipeline");
 
   vkw::FrameSync frame_sync;
-  if (frame_sync.Init(context.Device(), swapchain.FramesInFlight()) != VK_SUCCESS) {
+  if (frame_sync.Init(dev, swapchain.FramesInFlight()) != VK_SUCCESS) {
     return false;
   }
 
-  const auto device = context.Device();
-  const auto queue_family = context.GraphicsQueue().family_index;
+  const auto queue_family = dev.GraphicsQueue().family_index;
   std::vector<vkw::CommandPool> pools;
   std::vector<VkCommandBuffer> command_buffers;
 
   const auto ensure_frame_resources = [&](std::uint32_t count) -> bool {
     while (pools.size() < count) {
       pools.emplace_back();
-      if (pools.back().Init(device, queue_family) != VK_SUCCESS) {
+      if (pools.back().Init(dev, queue_family) != VK_SUCCESS) {
         return false;
       }
       const VkCommandBuffer cmd = pools.back().Allocate();
@@ -92,13 +90,13 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
 
     if (swapchain.NeedRebuild() || width != swapchain.Extent().width
         || height != swapchain.Extent().height) {
-      vkDeviceWaitIdle(device);
+      dev->vkDeviceWaitIdle(dev.Handle());
       if (swapchain.Recreate({.width = width, .height = height}, true) != VK_SUCCESS) {
         ok = false;
         break;
       }
       frame_sync.Shutdown();
-      if (frame_sync.Init(device, swapchain.FramesInFlight()) != VK_SUCCESS) {
+      if (frame_sync.Init(dev, swapchain.FramesInFlight()) != VK_SUCCESS) {
         ok = false;
         break;
       }
@@ -126,24 +124,24 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
     }
 
     const VkCommandBuffer cmd = command_buffers[slot];
-    VKW_ASSERT(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+    VKW_ASSERT(dev->vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+    VKW_ASSERT(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
 
-    vkw::CmdTransitionSwapchainToGeneral(cmd, swapchain.Image());
+    vkw::CmdTransitionSwapchainToGeneral(dev, cmd, swapchain.Image());
     const std::array<VkRenderingAttachmentInfo, 1> attachments = {
         vkw::MakeColorAttachment(swapchain.ImageView(), vkw::ClearColor(0.08F, 0.09F, 0.12F)),
     };
-    vkw::CmdBeginRendering(cmd, swapchain.Extent(), attachments);
-    vkw::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
-    vkw::CmdSetViewportScissor(cmd, swapchain.Extent());
-    vkw::CmdDraw(cmd, 3, 1, 0, 0);
-    vkw::CmdEndRendering(cmd);
-    vkw::CmdTransitionSwapchainToPresent(cmd, swapchain.Image());
-    VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    vkw::CmdBeginRendering(dev, cmd, swapchain.Extent(), attachments);
+    vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle());
+    vkw::CmdSetViewportScissor(dev, cmd, swapchain.Extent());
+    vkw::CmdDraw(dev, cmd, 3, 1, 0, 0);
+    vkw::CmdEndRendering(dev, cmd);
+    vkw::CmdTransitionSwapchainToPresent(dev, cmd, swapchain.Image());
+    VKW_ASSERT(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
     const VkSemaphoreSubmitInfo wait_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -168,7 +166,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
         .signalSemaphoreInfoCount = 1,
         .pSignalSemaphoreInfos = &render_done_info,
     };
-    if (frame_sync.Submit(slot, signal_value, context.GraphicsQueue(), submit_info) != VK_SUCCESS) {
+    if (frame_sync.Submit(slot, signal_value, dev.GraphicsQueue(), submit_info) != VK_SUCCESS) {
       ok = false;
       break;
     }
@@ -191,7 +189,7 @@ auto Run(vkw::Context &context, VkSurfaceKHR surface, vkw::example::Win32Window 
   if (ok) {
     std::printf("presented %llu frames\n", static_cast<unsigned long long>(frames_presented));
   }
-  vkDeviceWaitIdle(device);
+  dev->vkDeviceWaitIdle(dev.Handle());
   return ok;
 }
 
@@ -225,25 +223,28 @@ auto main(int argc, char **argv) -> int {
       VK_KHR_SWAPCHAIN_EXTENSION_NAME,
   };
 
-  vkw::ContextCreateInfo context_info{
+  vkw::InstanceCreateInfo inst_info{
       .app_name = "vkw_triangle",
       .instance_extensions = kInstanceExtensions,
-      .device_extensions = kDeviceExtensions,
   };
-  if (!screenshot.Configure(context_info)) {
+  if (!screenshot.Configure(inst_info)) {
     return 1;
   }
-  vkw::Context context;
-  if (context.Init(context_info) != VK_SUCCESS) {
+  vkw::Instance inst;
+  if (inst.Init(inst_info) != VK_SUCCESS) {
+    return 1;
+  }
+  vkw::Device dev;
+  if (dev.Init(inst, vkw::DeviceCreateInfo{.device_extensions = kDeviceExtensions}) != VK_SUCCESS) {
     return 1;
   }
 
-  const VkSurfaceKHR surface = vkw::example::CreateWin32Surface(context.Instance(), window);
+  const VkSurfaceKHR surface = vkw::example::CreateWin32Surface(inst, window);
   if (surface == VK_NULL_HANDLE) {
     return 1;
   }
 
-  const bool ok = Run(context, surface, window, max_frames);
-  vkDestroySurfaceKHR(context.Instance(), surface, nullptr);
+  const bool ok = Run(dev, surface, window, max_frames);
+  inst.InstTable().vkDestroySurfaceKHR(inst.Handle(), surface, nullptr);
   return ok ? 0 : 1;
 }

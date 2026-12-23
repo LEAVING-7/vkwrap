@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "vkw/Common.hpp"
-#include "vkw/Context.hpp"
+#include "vkw/Device.hpp"
 
 #include <volk.h>
 
@@ -24,8 +24,8 @@ class Swapchain final {
   auto operator=(const Swapchain &) -> Swapchain & = delete;
   ~Swapchain();
 
-  auto Init(VkPhysicalDevice physical_device, VkDevice device, const QueueInfo &queue,
-            VkSurfaceKHR surface, VkExtent2D window_extent, bool vsync = true,
+  auto Init(const Device &dev, const QueueInfo &queue, VkSurfaceKHR surface,
+            VkExtent2D window_extent, bool vsync = true,
             std::uint32_t preferred_frames_in_flight = 2) -> VkResult;
   // Waits for the queue to go idle, destroys the old swapchain resources and
   // creates a new one with the requested extent / vsync setting.
@@ -119,8 +119,7 @@ class Swapchain final {
   auto InitResources(VkExtent2D window_extent, bool vsync) -> VkResult;
   void DestroyResources();
 
-  VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
-  VkDevice device_ = VK_NULL_HANDLE;
+  const Device *dev_ = nullptr;
   QueueInfo queue_{};
   VkSurfaceKHR surface_ = VK_NULL_HANDLE;
   VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;

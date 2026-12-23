@@ -8,6 +8,7 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 #include "vkw/Enumerate.hpp"
 
 namespace vkw {
@@ -61,16 +62,15 @@ auto SelectPresentMode(const std::vector<VkPresentModeKHR> &modes, bool vsync) -
 
 Swapchain::~Swapchain() { Shutdown(); }
 
-auto Swapchain::Init(VkPhysicalDevice physical_device, VkDevice device, const QueueInfo &queue,
-                     VkSurfaceKHR surface, VkExtent2D window_extent, bool vsync,
-                     std::uint32_t preferred_frames_in_flight) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+auto Swapchain::Init(const Device &dev, const QueueInfo &queue, VkSurfaceKHR surface,
+                     VkExtent2D window_extent, bool vsync, std::uint32_t preferred_frames_in_flight)
+    -> VkResult {
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(surface != VK_NULL_HANDLE);
   VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
   VKW_ASSERT(preferred_frames_in_flight > 0);
   Shutdown();
-  physical_device_ = physical_device;
-  device_ = device;
+  dev_ = &dev;
   queue_ = queue;
   surface_ = surface;
   preferred_frames_in_flight_ = preferred_frames_in_flight;
@@ -82,8 +82,8 @@ auto Swapchain::Init(VkPhysicalDevice physical_device, VkDevice device, const Qu
 }
 
 auto Swapchain::Recreate(VkExtent2D window_extent, bool vsync) -> VkResult {
-  VKW_ASSERT(device_ != VK_NULL_HANDLE);
-  vkQueueWaitIdle(queue_.queue);
+  VKW_ASSERT(dev_ != nullptr);
+  dev_->DevTable().vkQueueWaitIdle(queue_.queue);
   DestroyResources();
   const VkResult result = InitResources(window_extent, vsync);
   if (result != VK_SUCCESS) {
@@ -99,26 +99,32 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
   // Surface queries can fail at runtime (VK_ERROR_SURFACE_LOST_KHR when the
   // underlying window/session goes away, or OOM); report and propagate so the
   // caller can drop the surface and recreate it instead of aborting.
-  if (const VkResult result =
-          vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &capabilities);
+  VKW_ASSERT(dev_ != nullptr);
+  const VolkInstanceTable &inst_table = dev_->InstTable();
+  if (const VkResult result = inst_table.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+          dev_->PhysicalDevice(), surface_, &capabilities);
       result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed ({})",
+                VkResultName(result));
     return result;
   }
 
   std::vector<VkSurfaceFormatKHR> formats;
-  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfaceFormatsKHR>(
-          formats, physical_device_, surface_);
+  if (const VkResult result =
+          EnumerateVector(formats, inst_table.vkGetPhysicalDeviceSurfaceFormatsKHR,
+                          dev_->PhysicalDevice(), surface_);
       result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfaceFormatsKHR failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkGetPhysicalDeviceSurfaceFormatsKHR failed ({})", VkResultName(result));
     return result;
   }
 
   std::vector<VkPresentModeKHR> modes;
-  if (const VkResult result = EnumerateVector<vkGetPhysicalDeviceSurfacePresentModesKHR>(
-          modes, physical_device_, surface_);
+  if (const VkResult result =
+          EnumerateVector(modes, inst_table.vkGetPhysicalDeviceSurfacePresentModesKHR,
+                          dev_->PhysicalDevice(), surface_);
       result != VK_SUCCESS) {
-    ReportError("vkGetPhysicalDeviceSurfacePresentModesKHR failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkGetPhysicalDeviceSurfacePresentModesKHR failed ({})",
+                VkResultName(result));
     return result;
   }
 
@@ -158,15 +164,17 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
       .presentMode = present_mode,
       .clipped = VK_TRUE,
   };
-  if (const VkResult result = vkCreateSwapchainKHR(device_, &create_info, nullptr, &swapchain_);
+  if (const VkResult result =
+          dev_->DevTable().vkCreateSwapchainKHR(dev_->Handle(), &create_info, nullptr, &swapchain_);
       result != VK_SUCCESS) {
     swapchain_ = VK_NULL_HANDLE;
-    ReportError("vkCreateSwapchainKHR failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkCreateSwapchainKHR failed ({})", VkResultName(result));
     return result;
   }
 
   std::vector<VkImage> swap_images;
-  VKW_ASSERT(EnumerateVector<vkGetSwapchainImagesKHR>(swap_images, device_, swapchain_)
+  VKW_ASSERT(EnumerateVector(swap_images, dev_->DevTable().vkGetSwapchainImagesKHR, dev_->Handle(),
+                             swapchain_)
              == VK_SUCCESS);
   VKW_ASSERT(!swap_images.empty());
   const std::uint32_t image_count = static_cast<std::uint32_t>(swap_images.size());
@@ -202,15 +210,18 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
     image.image = swap_images[i];
     VkImageViewCreateInfo image_view_info = view_info;
     image_view_info.image = image.image;
-    VKW_ASSERT(vkCreateImageView(device_, &image_view_info, nullptr, &image.image_view)
+    VKW_ASSERT(dev_->DevTable().vkCreateImageView(dev_->Handle(), &image_view_info, nullptr,
+                                                  &image.image_view)
                == VK_SUCCESS);
-    VKW_ASSERT(vkCreateSemaphore(device_, &semaphore_info, nullptr, &image.present_semaphore)
+    VKW_ASSERT(dev_->DevTable().vkCreateSemaphore(dev_->Handle(), &semaphore_info, nullptr,
+                                                  &image.present_semaphore)
                == VK_SUCCESS);
   }
 
   slots_.resize(frames_in_flight_);
   for (InFlightSlot &slot : slots_) {
-    VKW_ASSERT(vkCreateSemaphore(device_, &semaphore_info, nullptr, &slot.acquire_semaphore)
+    VKW_ASSERT(dev_->DevTable().vkCreateSemaphore(dev_->Handle(), &semaphore_info, nullptr,
+                                                  &slot.acquire_semaphore)
                == VK_SUCCESS);
   }
   return VK_SUCCESS;
@@ -219,24 +230,24 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
 void Swapchain::DestroyResources() {
   for (SwapchainImage &image : images_) {
     if (image.image_view != VK_NULL_HANDLE) {
-      vkDestroyImageView(device_, image.image_view, nullptr);
+      dev_->DevTable().vkDestroyImageView(dev_->Handle(), image.image_view, nullptr);
       image.image_view = VK_NULL_HANDLE;
     }
     if (image.present_semaphore != VK_NULL_HANDLE) {
-      vkDestroySemaphore(device_, image.present_semaphore, nullptr);
+      dev_->DevTable().vkDestroySemaphore(dev_->Handle(), image.present_semaphore, nullptr);
       image.present_semaphore = VK_NULL_HANDLE;
     }
   }
   images_.clear();
   for (InFlightSlot &slot : slots_) {
     if (slot.acquire_semaphore != VK_NULL_HANDLE) {
-      vkDestroySemaphore(device_, slot.acquire_semaphore, nullptr);
+      dev_->DevTable().vkDestroySemaphore(dev_->Handle(), slot.acquire_semaphore, nullptr);
       slot.acquire_semaphore = VK_NULL_HANDLE;
     }
   }
   slots_.clear();
   if (swapchain_ != VK_NULL_HANDLE) {
-    vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    dev_->DevTable().vkDestroySwapchainKHR(dev_->Handle(), swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
   }
   image_count_ = 0;
@@ -247,11 +258,10 @@ void Swapchain::DestroyResources() {
 }
 
 void Swapchain::Shutdown() {
-  if (device_ != VK_NULL_HANDLE) {
+  if (dev_ != nullptr) {
     DestroyResources();
   }
-  physical_device_ = VK_NULL_HANDLE;
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   surface_ = VK_NULL_HANDLE;
   queue_ = {};
 }
@@ -260,9 +270,9 @@ auto Swapchain::AcquireNextImage() -> VkResult {
   VKW_ASSERT(swapchain_ != VK_NULL_HANDLE);
   VKW_ASSERT(!slots_.empty());
   const VkSemaphore acquire_semaphore = slots_[frame_resource_index_].acquire_semaphore;
-  const VkResult result =
-      vkAcquireNextImageKHR(device_, swapchain_, std::numeric_limits<std::uint64_t>::max(),
-                            acquire_semaphore, VK_NULL_HANDLE, &current_image_index_);
+  const VkResult result = dev_->DevTable().vkAcquireNextImageKHR(
+      dev_->Handle(), swapchain_, std::numeric_limits<std::uint64_t>::max(), acquire_semaphore,
+      VK_NULL_HANDLE, &current_image_index_);
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     need_rebuild_ = true;
   }
@@ -281,11 +291,11 @@ auto Swapchain::Present() -> VkResult {
       .pSwapchains = &swapchain_,
       .pImageIndices = &current_image_index_,
   };
-  const VkResult result = vkQueuePresentKHR(queue_.queue, &present_info);
+  const VkResult result = dev_->DevTable().vkQueuePresentKHR(queue_.queue, &present_info);
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     need_rebuild_ = true;
   } else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-    ReportError("vkQueuePresentKHR failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkQueuePresentKHR failed ({})", VkResultName(result));
   }
   if (frames_in_flight_ > 0) {
     frame_resource_index_ = (frame_resource_index_ + 1) % frames_in_flight_;

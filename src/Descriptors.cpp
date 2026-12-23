@@ -3,15 +3,16 @@
 #include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 
 namespace vkw {
 
-auto DescriptorSetLayout::Init(VkDevice device,
+auto DescriptorSetLayout::Init(const Device &dev,
                                std::span<const VkDescriptorSetLayoutBinding> bindings,
                                VkDescriptorSetLayoutCreateFlags flags,
                                std::span<const VkDescriptorBindingFlags> binding_flags)
     -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(binding_flags.empty() || binding_flags.size() == bindings.size());
   Reset();
   const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{
@@ -26,28 +27,29 @@ auto DescriptorSetLayout::Init(VkDevice device,
       .bindingCount = static_cast<std::uint32_t>(bindings.size()),
       .pBindings = bindings.data(),
   };
-  VKW_ASSERT(vkCreateDescriptorSetLayout(device, &info, nullptr, &layout_) == VK_SUCCESS);
-  device_ = device;
+  VKW_ASSERT(dev->vkCreateDescriptorSetLayout(dev.Handle(), &info, nullptr, &layout_)
+             == VK_SUCCESS);
+  dev_ = &dev;
   bindings_.assign(bindings.begin(), bindings.end());
   binding_flags_.assign(binding_flags.begin(), binding_flags.end());
   return VK_SUCCESS;
 }
 
 void DescriptorSetLayout::Reset() {
-  if (device_ != VK_NULL_HANDLE && layout_ != VK_NULL_HANDLE) {
-    vkDestroyDescriptorSetLayout(device_, layout_, nullptr);
+  if (dev_ != nullptr && layout_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyDescriptorSetLayout(dev_->Handle(), layout_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   layout_ = VK_NULL_HANDLE;
   bindings_.clear();
   binding_flags_.clear();
 }
 
 void DescriptorSet::Reset() {
-  if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE && set_ != VK_NULL_HANDLE) {
-    vkFreeDescriptorSets(device_, pool_, 1, &set_);
+  if (dev_ != nullptr && pool_ != VK_NULL_HANDLE && set_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkFreeDescriptorSets(dev_->Handle(), pool_, 1, &set_);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   pool_ = VK_NULL_HANDLE;
   set_ = VK_NULL_HANDLE;
 }
@@ -56,14 +58,15 @@ void DescriptorSet::Update(std::span<const VkWriteDescriptorSet> writes) const {
   if (writes.empty()) {
     return;
   }
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(set_ != VK_NULL_HANDLE);
-  vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0,
-                         nullptr);
+  dev_->DevTable().vkUpdateDescriptorSets(dev_->Handle(), static_cast<std::uint32_t>(writes.size()),
+                                          writes.data(), 0, nullptr);
 }
 
-auto DescriptorPool::Init(VkDevice device, std::span<const VkDescriptorPoolSize> sizes,
+auto DescriptorPool::Init(const Device &dev, std::span<const VkDescriptorPoolSize> sizes,
                           std::uint32_t max_sets, VkDescriptorPoolCreateFlags flags) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   Reset();
   const VkDescriptorPoolCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -73,16 +76,16 @@ auto DescriptorPool::Init(VkDevice device, std::span<const VkDescriptorPoolSize>
       .poolSizeCount = static_cast<std::uint32_t>(sizes.size()),
       .pPoolSizes = sizes.data(),
   };
-  VKW_ASSERT(vkCreateDescriptorPool(device, &info, nullptr, &pool_) == VK_SUCCESS);
-  device_ = device;
+  VKW_ASSERT(dev->vkCreateDescriptorPool(dev.Handle(), &info, nullptr, &pool_) == VK_SUCCESS);
+  dev_ = &dev;
   return VK_SUCCESS;
 }
 
 void DescriptorPool::Reset() {
-  if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE) {
-    vkDestroyDescriptorPool(device_, pool_, nullptr);
+  if (dev_ != nullptr && pool_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyDescriptorPool(dev_->Handle(), pool_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   pool_ = VK_NULL_HANDLE;
 }
 
@@ -98,6 +101,7 @@ auto DescriptorPool::AllocateVariable(const DescriptorSetLayout &layout,
 
 auto DescriptorPool::AllocateImpl(const DescriptorSetLayout &layout,
                                   const std::uint32_t *variable_count) const -> DescriptorSet {
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(pool_ != VK_NULL_HANDLE);
   VKW_ASSERT(layout.Handle() != VK_NULL_HANDLE);
   VkDescriptorSetVariableDescriptorCountAllocateInfo variable_info{};
@@ -115,22 +119,23 @@ auto DescriptorPool::AllocateImpl(const DescriptorSetLayout &layout,
       .pSetLayouts = &layout_handle,
   };
   VkDescriptorSet set = VK_NULL_HANDLE;
-  if (const VkResult result = vkAllocateDescriptorSets(device_, &info, &set);
+  if (const VkResult result =
+          dev_->DevTable().vkAllocateDescriptorSets(dev_->Handle(), &info, &set);
       result != VK_SUCCESS) {
-    ReportError("vkAllocateDescriptorSets failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkAllocateDescriptorSets failed ({})", VkResultName(result));
     return {};
   }
-  return DescriptorSet(device_, pool_, set);
+  return DescriptorSet(*dev_, pool_, set);
 }
 
-auto BindlessTextures::Init(VkDevice device, std::uint32_t capacity, VkImageView dummy_view,
+auto BindlessTextures::Init(const Device &dev, std::uint32_t capacity, VkImageView dummy_view,
                             VkSampler dummy_sampler, VkShaderStageFlags stages) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(capacity > 0);
   VKW_ASSERT(dummy_view != VK_NULL_HANDLE);
   VKW_ASSERT(dummy_sampler != VK_NULL_HANDLE);
   Shutdown();
-  device_ = device;
+  dev_ = &dev;
   dummy_view_ = dummy_view;
   dummy_sampler_ = dummy_sampler;
   capacity_ = capacity;
@@ -156,7 +161,7 @@ auto BindlessTextures::Init(VkDevice device, std::uint32_t capacity, VkImageView
   const std::array<VkDescriptorBindingFlags, 2> all_binding_flags = {
       {binding_flags, binding_flags}};
   if (const VkResult result =
-          layout_.Init(device, bindings, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+          layout_.Init(dev, bindings, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
                        all_binding_flags);
       result != VK_SUCCESS) {
     Shutdown();
@@ -168,7 +173,7 @@ auto BindlessTextures::Init(VkDevice device, std::uint32_t capacity, VkImageView
       VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_SAMPLER, capacity},
   }};
   if (const VkResult result =
-          pool_.Init(device, sizes, 1, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT);
+          pool_.Init(dev, sizes, 1, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT);
       result != VK_SUCCESS) {
     Shutdown();
     return result;
@@ -194,7 +199,7 @@ void BindlessTextures::Shutdown() {
   next_index_ = 1;
   dummy_view_ = VK_NULL_HANDLE;
   dummy_sampler_ = VK_NULL_HANDLE;
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
 }
 
 auto BindlessTextures::Register(VkImageView view, VkSampler sampler) -> std::uint32_t {

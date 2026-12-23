@@ -6,14 +6,14 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/DebugUtils.hpp"
-#include "vkw/Stages.hpp"
+#include "vkw/Enum.hpp"
 
 namespace vkw {
 
 FrameSync::~FrameSync() { Shutdown(); }
 
-auto FrameSync::Init(VkDevice device, std::uint32_t frames_in_flight) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+auto FrameSync::Init(const Device &dev, std::uint32_t frames_in_flight) -> VkResult {
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(frames_in_flight > 0);
   Shutdown();
   const VkSemaphoreTypeCreateInfo type_info{
@@ -25,18 +25,18 @@ auto FrameSync::Init(VkDevice device, std::uint32_t frames_in_flight) -> VkResul
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
       .pNext = &type_info,
   };
-  VKW_ASSERT(vkCreateSemaphore(device, &create_info, nullptr, &timeline_) == VK_SUCCESS);
-  device_ = device;
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &timeline_) == VK_SUCCESS);
+  dev_ = &dev;
   slot_values_.assign(frames_in_flight, 0);
   next_value_ = 1;
   return VK_SUCCESS;
 }
 
 void FrameSync::Shutdown() {
-  if (device_ != VK_NULL_HANDLE && timeline_ != VK_NULL_HANDLE) {
-    vkDestroySemaphore(device_, timeline_, nullptr);
+  if (dev_ != nullptr && timeline_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroySemaphore(dev_->Handle(), timeline_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   timeline_ = VK_NULL_HANDLE;
   slot_values_.clear();
   next_value_ = 1;
@@ -51,9 +51,10 @@ auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult 
       .pSemaphores = &timeline_,
       .pValues = &value,
   };
-  const VkResult result = vkWaitSemaphores(device_, &wait_info, timeout_ns);
+  VKW_ASSERT(dev_ != nullptr);
+  const VkResult result = dev_->DevTable().vkWaitSemaphores(dev_->Handle(), &wait_info, timeout_ns);
   if (result != VK_SUCCESS && result != VK_TIMEOUT) {
-    ReportError("vkWaitSemaphores failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkWaitSemaphores failed ({})", VkResultName(result));
   }
   return result;
 }
@@ -87,9 +88,10 @@ auto FrameSync::Submit(std::uint32_t slot, std::uint64_t value, const QueueInfo 
   VkSubmitInfo2 info = submit_info;
   info.signalSemaphoreInfoCount = static_cast<std::uint32_t>(signals.size());
   info.pSignalSemaphoreInfos = signals.data();
-  const VkResult result = vkQueueSubmit2(queue.queue, 1, &info, fence);
+  VKW_ASSERT(dev_ != nullptr);
+  const VkResult result = dev_->DevTable().vkQueueSubmit2(queue.queue, 1, &info, fence);
   if (result != VK_SUCCESS) {
-    ReportError("vkQueueSubmit2 failed ({})", VkResultName(result));
+    ReportError(*dev_, "vkQueueSubmit2 failed ({})", VkResultName(result));
     return result;
   }
   slot_values_[slot] = value;

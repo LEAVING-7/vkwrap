@@ -12,6 +12,8 @@
 
 namespace vkw {
 
+class Device;
+
 // One descriptor binding merged across all reflected shader stages. Bindings
 // are sorted by (set, binding). `descriptor_count` is 0 for runtime-sized
 // descriptor arrays, where the caller chooses the layout descriptorCount.
@@ -139,19 +141,19 @@ class SpirvReflection final {
   // `flags` and `binding_flags` are forwarded to DescriptorSetLayout::Init.
   // Fails with VK_ERROR_INITIALIZATION_FAILED when the set contains a
   // runtime-sized descriptor array (explicit descriptorCount required).
-  auto InitDescriptorSetLayout(VkDevice device, std::uint32_t set, DescriptorSetLayout &out,
+  auto InitDescriptorSetLayout(const Device &dev, std::uint32_t set, DescriptorSetLayout &out,
                                VkDescriptorSetLayoutCreateFlags flags = 0,
                                std::span<const VkDescriptorBindingFlags> binding_flags = {}) const
       -> VkResult;
 
   // Creates layouts for descriptor sets 0 .. DescriptorSetCount()-1, including
   // empty layouts for gaps. On failure `out_layouts` is cleared.
-  auto InitDescriptorSetLayouts(VkDevice device, std::vector<DescriptorSetLayout> &out_layouts,
+  auto InitDescriptorSetLayouts(const Device &dev, std::vector<DescriptorSetLayout> &out_layouts,
                                 VkDescriptorSetLayoutCreateFlags flags = 0) const -> VkResult;
 
   // Creates a pipeline layout using the given set layouts and the reflected
   // push constant ranges.
-  auto InitPipelineLayout(VkDevice device, std::span<const DescriptorSetLayout> set_layouts,
+  auto InitPipelineLayout(const Device &dev, std::span<const DescriptorSetLayout> set_layouts,
                           PipelineLayout &out) const -> VkResult;
 
   // Checks that `bindings` provide every descriptor required in `set` with a

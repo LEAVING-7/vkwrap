@@ -10,8 +10,9 @@
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
+#include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 
 #include <volk.h>
@@ -32,23 +33,23 @@ static_assert(offsetof(ComputePush, out_address) == 8);
 static_assert(offsetof(ComputePush, count) == 16);
 
 struct SemaphoreHolder {
-  VkDevice device = VK_NULL_HANDLE;
+  const vkw::Device *dev = nullptr;
   VkSemaphore handle = VK_NULL_HANDLE;
 
   ~SemaphoreHolder() {
-    if (handle != VK_NULL_HANDLE) {
-      vkDestroySemaphore(device, handle, nullptr);
+    if (dev != nullptr && handle != VK_NULL_HANDLE) {
+      dev->DevTable().vkDestroySemaphore(dev->Handle(), handle, nullptr);
     }
   }
 };
 
 struct FenceHolder {
-  VkDevice device = VK_NULL_HANDLE;
+  const vkw::Device *dev = nullptr;
   VkFence handle = VK_NULL_HANDLE;
 
   ~FenceHolder() {
-    if (handle != VK_NULL_HANDLE) {
-      vkDestroyFence(device, handle, nullptr);
+    if (dev != nullptr && handle != VK_NULL_HANDLE) {
+      dev->DevTable().vkDestroyFence(dev->Handle(), handle, nullptr);
     }
   }
 };
@@ -56,13 +57,17 @@ struct FenceHolder {
 }  // namespace
 
 auto main() -> int {
-  vkw::Context context;
-  if (context.InitInstance(vkw::ContextCreateInfo{.app_name = "vkw_queue_coop"}) != VK_SUCCESS) {
+  vkw::Instance inst;
+  if (inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_queue_coop"}) != VK_SUCCESS) {
     return 1;
   }
-  std::printf("device: %s\n", context.Properties().deviceName);
+  vkw::Device dev;
+  if (dev.SelectPhysicalDevice(inst, vkw::DeviceCreateInfo{}) != VK_SUCCESS) {
+    return 1;
+  }
+  std::printf("device: %s\n", dev.Properties().deviceName);
 
-  const auto families = context.QueueFamilies();
+  const auto families = dev.QueueFamilies();
   for (const vkw::QueueFamilyInfo &family : families) {
     std::printf("queue family %u: flags=0x%x queues=%u\n",
                 static_cast<unsigned>(family.family_index), static_cast<unsigned>(family.flags),
@@ -120,12 +125,12 @@ auto main() -> int {
     selections.push_back(vkw::QueueSelection{.family_index = compute_family, .queue_count = 1});
     separate_transfer_queue = true;
   }
-  if (context.InitDevice(selections) != VK_SUCCESS) {
+  if (dev.InitDevice(selections) != VK_SUCCESS) {
     return 1;
   }
 
-  const vkw::QueueInfo compute_queue = context.Queue(0);
-  const vkw::QueueInfo transfer_queue = separate_transfer_queue ? context.Queue(1) : compute_queue;
+  const vkw::QueueInfo compute_queue = dev.Queue(0);
+  const vkw::QueueInfo transfer_queue = separate_transfer_queue ? dev.Queue(1) : compute_queue;
   const char *transfer_mode = "shared queue (fallback)";
   if (separate_transfer_family) {
     transfer_mode = "separate transfer family";
@@ -140,7 +145,7 @@ auto main() -> int {
               static_cast<unsigned>(transfer_queue.queue_index), transfer_mode);
 
   vkw::Allocator allocator;
-  if (allocator.Init(context) != VK_SUCCESS) {
+  if (allocator.Init(dev) != VK_SUCCESS) {
     return 1;
   }
 
@@ -200,21 +205,19 @@ auto main() -> int {
   VKW_ASSERT(staging_in.Write(input_values.data(), kBufferSize));
 
   vkw::PipelineLayout layout;
-  if (layout.Init(context.Device(), {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush))
-      != VK_SUCCESS) {
+  if (layout.Init(dev, {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)) != VK_SUCCESS) {
     return 1;
   }
   vkw::ComputePipeline pipeline;
-  if (pipeline.Init(context.Device(), layout.Handle(),
-                    std::span<const std::uint32_t>(queue_coop_comp_spv))
+  if (pipeline.Init(dev, layout.Handle(), std::span<const std::uint32_t>(queue_coop_comp_spv))
       != VK_SUCCESS) {
     return 1;
   }
 
   vkw::CommandPool transfer_pool;
   vkw::CommandPool compute_pool;
-  if (transfer_pool.Init(context.Device(), transfer_queue.family_index) != VK_SUCCESS
-      || compute_pool.Init(context.Device(), compute_queue.family_index) != VK_SUCCESS) {
+  if (transfer_pool.Init(dev, transfer_queue.family_index) != VK_SUCCESS
+      || compute_pool.Init(dev, compute_queue.family_index) != VK_SUCCESS) {
     return 1;
   }
   const VkCommandBuffer cmd_transfer_in = transfer_pool.Allocate();
@@ -225,15 +228,15 @@ auto main() -> int {
     return 1;
   }
 
-  const auto record_copy = [](VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
-                              VkDeviceSize size) -> void {
+  const auto record_copy = [&](VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
+                               VkDeviceSize size) -> void {
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
-    vkw::CmdCopyBuffer(cmd, src, dst, size);
-    VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VKW_ASSERT(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+    vkw::CmdCopyBuffer(dev, cmd, src, dst, size);
+    VKW_ASSERT(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
   };
   record_copy(cmd_transfer_in, staging_in.Handle(), input_buffer.Handle(), kBufferSize);
   record_copy(cmd_transfer_out, output_buffer.Handle(), readback.Handle(), kBufferSize);
@@ -242,28 +245,28 @@ auto main() -> int {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VKW_ASSERT(vkBeginCommandBuffer(cmd_compute, &begin_info) == VK_SUCCESS);
-    vkw::CmdBindPipeline(cmd_compute, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
+    VKW_ASSERT(dev->vkBeginCommandBuffer(cmd_compute, &begin_info) == VK_SUCCESS);
+    vkw::CmdBindPipeline(dev, cmd_compute, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Handle());
     const ComputePush push{
         .in_address = input_buffer.Address(),
         .out_address = output_buffer.Address(),
         .count = kCount,
     };
-    vkw::CmdPushConstants(cmd_compute, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
-    vkw::CmdDispatch(cmd_compute, (kCount + 63) / 64);
-    VKW_ASSERT(vkEndCommandBuffer(cmd_compute) == VK_SUCCESS);
+    vkw::CmdPushConstants(dev, cmd_compute, layout.Handle(), VK_SHADER_STAGE_COMPUTE_BIT, push);
+    vkw::CmdDispatch(dev, cmd_compute, (kCount + 63) / 64);
+    VKW_ASSERT(dev->vkEndCommandBuffer(cmd_compute) == VK_SUCCESS);
   }
 
-  SemaphoreHolder input_ready{.device = context.Device()};
-  SemaphoreHolder output_ready{.device = context.Device()};
-  FenceHolder done_fence{.device = context.Device()};
+  SemaphoreHolder input_ready{.dev = &dev};
+  SemaphoreHolder output_ready{.dev = &dev};
+  FenceHolder done_fence{.dev = &dev};
   const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-  VKW_ASSERT(vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &input_ready.handle)
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &semaphore_info, nullptr, &input_ready.handle)
              == VK_SUCCESS);
-  VKW_ASSERT(vkCreateSemaphore(context.Device(), &semaphore_info, nullptr, &output_ready.handle)
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &semaphore_info, nullptr, &output_ready.handle)
              == VK_SUCCESS);
   const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VKW_ASSERT(vkCreateFence(context.Device(), &fence_info, nullptr, &done_fence.handle)
+  VKW_ASSERT(dev->vkCreateFence(dev.Handle(), &fence_info, nullptr, &done_fence.handle)
              == VK_SUCCESS);
 
   // 1. Transfer queue: staging -> input_buffer, signal input_ready.
@@ -283,7 +286,8 @@ auto main() -> int {
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &transfer_in_signal,
   };
-  if (vkQueueSubmit2(transfer_queue.queue, 1, &transfer_in_submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+  if (dev->vkQueueSubmit2(transfer_queue.queue, 1, &transfer_in_submit, VK_NULL_HANDLE)
+      != VK_SUCCESS) {
     vkw::ReportError("transfer input submit failed");
     return 1;
   }
@@ -312,7 +316,7 @@ auto main() -> int {
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &compute_signal,
   };
-  if (vkQueueSubmit2(compute_queue.queue, 1, &compute_submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+  if (dev->vkQueueSubmit2(compute_queue.queue, 1, &compute_submit, VK_NULL_HANDLE) != VK_SUCCESS) {
     vkw::ReportError("compute submit failed");
     return 1;
   }
@@ -334,12 +338,13 @@ auto main() -> int {
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &transfer_out_cmd,
   };
-  if (vkQueueSubmit2(transfer_queue.queue, 1, &transfer_out_submit, done_fence.handle)
+  if (dev->vkQueueSubmit2(transfer_queue.queue, 1, &transfer_out_submit, done_fence.handle)
       != VK_SUCCESS) {
     vkw::ReportError("transfer output submit failed");
     return 1;
   }
-  if (vkWaitForFences(context.Device(), 1, &done_fence.handle, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+  if (dev->vkWaitForFences(dev.Handle(), 1, &done_fence.handle, VK_TRUE, UINT64_MAX)
+      != VK_SUCCESS) {
     vkw::ReportError("vkWaitForFences failed");
     return 1;
   }

@@ -3,48 +3,85 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <limits>
 #include <utility>
 #include <vector>
 
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/Context.hpp"
 #include "vkw/DebugUtils.hpp"
+#include "vkw/Device.hpp"
 
 namespace vkw {
+namespace {
+
+auto FillVmaVulkanFunctions(const ::vkw::Device &dev, VmaVulkanFunctions &functions) -> void {
+  functions = {};
+  const VolkInstanceTable &inst_table = dev.InstTable();
+  const VolkDeviceTable &dev_table = dev.DevTable();
+  functions.vkGetInstanceProcAddr = ::vkGetInstanceProcAddr;
+  functions.vkGetDeviceProcAddr = inst_table.vkGetDeviceProcAddr;
+  functions.vkGetPhysicalDeviceProperties = inst_table.vkGetPhysicalDeviceProperties;
+  functions.vkGetPhysicalDeviceMemoryProperties = inst_table.vkGetPhysicalDeviceMemoryProperties;
+  functions.vkAllocateMemory = dev_table.vkAllocateMemory;
+  functions.vkFreeMemory = dev_table.vkFreeMemory;
+  functions.vkMapMemory = dev_table.vkMapMemory;
+  functions.vkUnmapMemory = dev_table.vkUnmapMemory;
+  functions.vkFlushMappedMemoryRanges = dev_table.vkFlushMappedMemoryRanges;
+  functions.vkInvalidateMappedMemoryRanges = dev_table.vkInvalidateMappedMemoryRanges;
+  functions.vkBindBufferMemory = dev_table.vkBindBufferMemory;
+  functions.vkBindImageMemory = dev_table.vkBindImageMemory;
+  functions.vkGetBufferMemoryRequirements = dev_table.vkGetBufferMemoryRequirements;
+  functions.vkGetImageMemoryRequirements = dev_table.vkGetImageMemoryRequirements;
+  functions.vkCreateBuffer = dev_table.vkCreateBuffer;
+  functions.vkDestroyBuffer = dev_table.vkDestroyBuffer;
+  functions.vkCreateImage = dev_table.vkCreateImage;
+  functions.vkDestroyImage = dev_table.vkDestroyImage;
+  functions.vkCmdCopyBuffer = dev_table.vkCmdCopyBuffer;
+#if VMA_VULKAN_VERSION >= 1001000
+  functions.vkGetPhysicalDeviceMemoryProperties2KHR =
+      inst_table.vkGetPhysicalDeviceMemoryProperties2;
+  functions.vkGetBufferMemoryRequirements2KHR = dev_table.vkGetBufferMemoryRequirements2;
+  functions.vkGetImageMemoryRequirements2KHR = dev_table.vkGetImageMemoryRequirements2;
+  functions.vkBindBufferMemory2KHR = dev_table.vkBindBufferMemory2;
+  functions.vkBindImageMemory2KHR = dev_table.vkBindImageMemory2;
+#endif
+#if VMA_VULKAN_VERSION >= 1003000
+  functions.vkGetDeviceBufferMemoryRequirements = dev_table.vkGetDeviceBufferMemoryRequirements;
+  functions.vkGetDeviceImageMemoryRequirements = dev_table.vkGetDeviceImageMemoryRequirements;
+#endif
+}
+
+}  // namespace
 
 Allocator::~Allocator() { Shutdown(); }
 
-auto Allocator::Init(const Context &context) -> VkResult {
+auto Allocator::Init(const ::vkw::Device &dev) -> VkResult {
   VKW_ASSERT(allocator_ == nullptr);
+  VKW_ASSERT(static_cast<bool>(dev));
   VmaAllocatorCreateInfo info{};
   info.flags = static_cast<VmaAllocatorCreateFlags>(VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
                | static_cast<VmaAllocatorCreateFlags>(VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT)
                | static_cast<VmaAllocatorCreateFlags>(VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT);
-  info.physicalDevice = context.PhysicalDevice();
-  info.device = context.Device();
-  info.instance = context.Instance();
-  info.vulkanApiVersion = context.ApiVersion();
+  info.physicalDevice = dev.PhysicalDevice();
+  info.device = dev.Handle();
+  info.instance = dev.Inst().Handle();
+  info.vulkanApiVersion = dev.Inst().ApiVersion();
   VmaVulkanFunctions functions{};
-  if (const VkResult result = vmaImportVulkanFunctionsFromVolk(&info, &functions);
-      result != VK_SUCCESS) {
-    ReportError("vmaImportVulkanFunctionsFromVolk failed ({})", VkResultName(result));
-    return result;
-  }
+  FillVmaVulkanFunctions(dev, functions);
   info.pVulkanFunctions = &functions;
   const VkResult result = vmaCreateAllocator(&info, &allocator_);
   if (result != VK_SUCCESS) {
     allocator_ = nullptr;
-    ReportError("vmaCreateAllocator failed ({})", VkResultName(result));
+    ReportError(dev, "vmaCreateAllocator failed ({})", VkResultName(result));
     return result;
   }
-  device_ = context.Device();
-  physical_device_ = context.PhysicalDevice();
-  host_image_copy_ = context.HostImageCopySupported();
+  dev_ = &dev;
+  host_image_copy_ = dev.HostImageCopySupported();
   host_copy_dst_layouts_.clear();
   host_copy_identical_memory_types_ = false;
   memory_properties_ = {};
-  vkGetPhysicalDeviceMemoryProperties(physical_device_, &memory_properties_);
+  dev.InstTable().vkGetPhysicalDeviceMemoryProperties(dev.PhysicalDevice(), &memory_properties_);
 
   if (host_image_copy_) {
     // Query the layouts that vkCopyMemoryToImage accepts as a destination.
@@ -55,13 +92,13 @@ auto Allocator::Init(const Context &context) -> VkResult {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
         .pNext = &host_properties,
     };
-    vkGetPhysicalDeviceProperties2(physical_device_, &properties2);
+    dev.InstTable().vkGetPhysicalDeviceProperties2(dev.PhysicalDevice(), &properties2);
     std::vector<VkImageLayout> layouts(host_properties.copyDstLayoutCount);
     if (host_properties.copyDstLayoutCount > 0) {
       host_properties.copySrcLayoutCount = 0;
       host_properties.pCopySrcLayouts = nullptr;
       host_properties.pCopyDstLayouts = layouts.data();
-      vkGetPhysicalDeviceProperties2(physical_device_, &properties2);
+      dev.InstTable().vkGetPhysicalDeviceProperties2(dev.PhysicalDevice(), &properties2);
     }
     host_copy_dst_layouts_ = std::move(layouts);
     host_copy_identical_memory_types_ = host_properties.identicalMemoryTypeRequirements == VK_TRUE;
@@ -74,8 +111,7 @@ void Allocator::Shutdown() {
     vmaDestroyAllocator(allocator_);
     allocator_ = nullptr;
   }
-  device_ = VK_NULL_HANDLE;
-  physical_device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   memory_properties_ = {};
   host_copy_dst_layouts_.clear();
   host_image_copy_ = false;
@@ -113,7 +149,8 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
       .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
       .pNext = &format_properties3,
   };
-  vkGetPhysicalDeviceFormatProperties2(physical_device_, info.format, &format_properties2);
+  dev_->InstTable().vkGetPhysicalDeviceFormatProperties2(dev_->PhysicalDevice(), info.format,
+                                                         &format_properties2);
   const VkFormatFeatureFlags2 features = info.tiling == VK_IMAGE_TILING_LINEAR
                                              ? format_properties3.linearTilingFeatures
                                              : format_properties3.optimalTilingFeatures;
@@ -134,7 +171,8 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
         .pCreateInfo = &candidate,
     };
     VkMemoryRequirements2 requirements{.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-    vkGetDeviceImageMemoryRequirements(device_, &requirement_info, &requirements);
+    dev_->DevTable().vkGetDeviceImageMemoryRequirements(dev_->Handle(), &requirement_info,
+                                                        &requirements);
     std::uint32_t heaps = 0;
     for (std::uint32_t i = 0; i < memory_properties_.memoryTypeCount; ++i) {
       const std::uint32_t heap_index = memory_properties_.memoryTypes[i].heapIndex;
@@ -156,6 +194,7 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
 
 auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
   VKW_ASSERT(allocator_ != nullptr);
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(desc.size > 0);
   VKW_ASSERT(desc.sharing_mode != VK_SHARING_MODE_CONCURRENT || !desc.queue_families.empty());
   const bool wants_address =
@@ -187,7 +226,7 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
                                          &allocation, &out)
           : vmaCreateBuffer(allocator_, &info, &alloc_info, &buffer, &allocation, &out);
   if (result != VK_SUCCESS) {
-    ReportError("vmaCreateBuffer failed ({})", VkResultName(result));
+    ReportError(*dev_, "vmaCreateBuffer failed ({})", VkResultName(result));
     return Buffer{};
   }
   VkDeviceAddress address = 0;
@@ -196,7 +235,7 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
         .buffer = buffer,
     };
-    address = vkGetBufferDeviceAddress(device_, &address_info);
+    address = dev_->DevTable().vkGetBufferDeviceAddress(dev_->Handle(), &address_info);
   }
   return Buffer(allocator_, buffer, allocation, desc.size, address, out.pMappedData);
 }
@@ -213,7 +252,7 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
   if (const VkResult result =
           vmaCreateImage(allocator_, &create_info, &alloc_info, &image, &allocation, nullptr);
       result != VK_SUCCESS) {
-    ReportError("vmaCreateImage failed ({})", VkResultName(result));
+    ReportError(*dev_, "vmaCreateImage failed ({})", VkResultName(result));
     return Image{};
   }
   return Image(allocator_, image, allocation, create_info.format, create_info.extent,
@@ -222,17 +261,19 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
 }
 
 auto Allocator::CreateImageView(const VkImageViewCreateInfo &info) -> ImageView {
-  VKW_ASSERT(device_ != VK_NULL_HANDLE);
+  VKW_ASSERT(dev_ != nullptr);
   VkImageView view = VK_NULL_HANDLE;
-  VKW_ASSERT(vkCreateImageView(device_, &info, nullptr, &view) == VK_SUCCESS);
-  return ImageView(device_, view);
+  VKW_ASSERT(dev_->DevTable().vkCreateImageView(dev_->Handle(), &info, nullptr, &view)
+             == VK_SUCCESS);
+  return ImageView(*dev_, view);
 }
 
 auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
-  VKW_ASSERT(device_ != VK_NULL_HANDLE);
+  VKW_ASSERT(dev_ != nullptr);
   VkSampler sampler = VK_NULL_HANDLE;
-  VKW_ASSERT(vkCreateSampler(device_, &info, nullptr, &sampler) == VK_SUCCESS);
-  return Sampler(device_, sampler);
+  VKW_ASSERT(dev_->DevTable().vkCreateSampler(dev_->Handle(), &info, nullptr, &sampler)
+             == VK_SUCCESS);
+  return Sampler(*dev_, sampler);
 }
 
 namespace {
@@ -250,14 +291,14 @@ auto CreateStagingBuffer(Allocator &allocator, VkDeviceSize size) -> Buffer {
   });
 }
 
-void RecordBufferUpload(VkCommandBuffer cmd, const Buffer &staging, const Buffer &dst,
-                        VkDeviceSize size) {
-  CmdCopyBuffer(cmd, staging.Handle(), dst.Handle(), size);
+void RecordBufferUpload(const ::vkw::Device &dev, VkCommandBuffer cmd, const Buffer &staging,
+                        const Buffer &dst, VkDeviceSize size) {
+  CmdCopyBuffer(dev, cmd, staging.Handle(), dst.Handle(), size);
 }
 
-void RecordImageUpload(VkCommandBuffer cmd, VkImage image, const Buffer &staging, VkExtent2D extent,
-                       VkImageLayout final_layout) {
-  CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+void RecordImageUpload(const ::vkw::Device &dev, VkCommandBuffer cmd, VkImage image,
+                       const Buffer &staging, VkExtent2D extent, VkImageLayout final_layout) {
+  CmdImageBarrier(dev, cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
                   stage::kTransfer, access::kTransferWrite, 0, 1, 0, 1);
   const VkBufferImageCopy region{
@@ -271,8 +312,9 @@ void RecordImageUpload(VkCommandBuffer cmd, VkImage image, const Buffer &staging
       .imageOffset = {0, 0, 0},
       .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
   };
-  CmdCopyBufferToImage(cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
-  CmdImageBarrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+  CmdCopyBufferToImage(dev, cmd, staging.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       region);
+  CmdImageBarrier(dev, cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                   final_layout, stage::kTransfer, access::kTransferWrite,
                   stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
                   access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, 1);
@@ -280,18 +322,19 @@ void RecordImageUpload(VkCommandBuffer cmd, VkImage image, const Buffer &staging
 
 }  // namespace
 
-auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkImage image,
+auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, VkImage image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout) -> VkResult {
   VKW_ASSERT(image != VK_NULL_HANDLE);
   VKW_ASSERT(!data.empty());
-  const VkDevice device = context.Device();
+  const VkDevice vk_device = dev.Handle();
 
-  const bool supported = context.HostImageCopySupported() && allocator.HostImageCopyEnabled()
+  const bool supported = dev.HostImageCopySupported() && allocator.HostImageCopyEnabled()
                          && allocator.SupportsHostImageCopyLayout(final_layout)
-                         && vkTransitionImageLayout != nullptr && vkCopyMemoryToImage != nullptr;
+                         && dev->vkTransitionImageLayout != nullptr
+                         && dev->vkCopyMemoryToImage != nullptr;
   if (!supported) {
-    ReportError("host image copy is not available for this image/layout");
+    ReportError(dev, "host image copy is not available for this image/layout");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
 
@@ -306,9 +349,9 @@ auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkIma
                            .baseArrayLayer = 0,
                            .layerCount = 1},
   };
-  if (const VkResult result = vkTransitionImageLayout(device, 1, &transition);
+  if (const VkResult result = dev->vkTransitionImageLayout(vk_device, 1, &transition);
       result != VK_SUCCESS) {
-    ReportError("vkTransitionImageLayout failed ({})", VkResultName(result));
+    ReportError(dev, "vkTransitionImageLayout failed ({})", VkResultName(result));
     return result;
   }
   const VkMemoryToImageCopy region{
@@ -330,37 +373,38 @@ auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, VkIma
       .regionCount = 1,
       .pRegions = &region,
   };
-  const VkResult result = vkCopyMemoryToImage(device, &copy_info);
+  const VkResult result = dev->vkCopyMemoryToImage(vk_device, &copy_info);
   if (result != VK_SUCCESS) {
-    ReportError("vkCopyMemoryToImage failed ({})", VkResultName(result));
+    ReportError(dev, "vkCopyMemoryToImage failed ({})", VkResultName(result));
   }
   return result;
 }
 
-auto UploadImageDataHostCopy(const Context &context, Allocator &allocator, const Image &image,
+auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, const Image &image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout) -> VkResult {
   if ((image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) == 0) {
-    ReportError("UploadImageDataHostCopy: image lacks VK_IMAGE_USAGE_HOST_TRANSFER_BIT");
+    ReportError(dev, "UploadImageDataHostCopy: image lacks VK_IMAGE_USAGE_HOST_TRANSFER_BIT");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
-  return UploadImageDataHostCopy(context, allocator, image.Handle(), extent, data, final_layout);
+  return UploadImageDataHostCopy(dev, allocator, image.Handle(), extent, data, final_layout);
 }
 
 Uploader::~Uploader() { Shutdown(); }
 
-auto Uploader::Init(VkDevice device, const QueueInfo &queue) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+auto Uploader::Init(const ::vkw::Device &dev, const QueueInfo &queue) -> VkResult {
+  VKW_ASSERT(static_cast<bool>(dev));
   if (queue.queue == VK_NULL_HANDLE) {
-    ReportError("Uploader: no queue supplied");
+    ReportError(dev, "Uploader: no queue supplied");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   Shutdown();
-  device_ = device;
+  dev_ = &dev;
   queue_ = queue;
   if (const VkResult result =
-          pool_.Init(device, queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+          pool_.Init(dev, queue.family_index, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
       result != VK_SUCCESS) {
+    dev_ = nullptr;
     return result;
   }
   const VkSemaphoreTypeCreateInfo type_info{
@@ -372,7 +416,7 @@ auto Uploader::Init(VkDevice device, const QueueInfo &queue) -> VkResult {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
       .pNext = &type_info,
   };
-  VKW_ASSERT(vkCreateSemaphore(device, &create_info, nullptr, &timeline_) == VK_SUCCESS);
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &timeline_) == VK_SUCCESS);
   next_value_ = 1;
   last_value_ = 0;
   recording_ = false;
@@ -380,26 +424,28 @@ auto Uploader::Init(VkDevice device, const QueueInfo &queue) -> VkResult {
 }
 
 void Uploader::Shutdown() {
-  if (timeline_ != VK_NULL_HANDLE && last_value_ > 0) {
+  if (dev_ != nullptr && timeline_ != VK_NULL_HANDLE && last_value_ > 0) {
     static_cast<void>(Wait(last_value_));
   }
   current_.staging_buffers.clear();
-  if (cmd_ != VK_NULL_HANDLE) {
-    vkFreeCommandBuffers(device_, pool_.Handle(), 1, &cmd_);
+  if (dev_ != nullptr && cmd_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkFreeCommandBuffers(dev_->Handle(), pool_.Handle(), 1, &cmd_);
     cmd_ = VK_NULL_HANDLE;
   }
-  for (PendingBatch &batch : pending_) {
-    if (batch.cmd != VK_NULL_HANDLE) {
-      vkFreeCommandBuffers(device_, pool_.Handle(), 1, &batch.cmd);
-      batch.cmd = VK_NULL_HANDLE;
+  if (dev_ != nullptr) {
+    for (PendingBatch &batch : pending_) {
+      if (batch.cmd != VK_NULL_HANDLE) {
+        dev_->DevTable().vkFreeCommandBuffers(dev_->Handle(), pool_.Handle(), 1, &batch.cmd);
+        batch.cmd = VK_NULL_HANDLE;
+      }
     }
   }
   pending_.clear();
   pool_.Shutdown();
-  if (device_ != VK_NULL_HANDLE && timeline_ != VK_NULL_HANDLE) {
-    vkDestroySemaphore(device_, timeline_, nullptr);
+  if (dev_ != nullptr && timeline_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroySemaphore(dev_->Handle(), timeline_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   queue_ = {};
   cmd_ = VK_NULL_HANDLE;
   timeline_ = VK_NULL_HANDLE;
@@ -416,14 +462,14 @@ auto Uploader::BeginRecording() -> VkResult {
   // batch is waited on, so it cannot be reset and reused right after Flush.
   cmd_ = pool_.Allocate();
   if (cmd_ == VK_NULL_HANDLE) {
-    ReportError("Uploader: failed to allocate command buffer");
+    ReportError(*dev_, "Uploader: failed to allocate command buffer");
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
   const VkCommandBufferBeginInfo begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  VKW_ASSERT(vkBeginCommandBuffer(cmd_, &begin_info) == VK_SUCCESS);
+  VKW_ASSERT(dev_->DevTable().vkBeginCommandBuffer(cmd_, &begin_info) == VK_SUCCESS);
   recording_ = true;
   return VK_SUCCESS;
 }
@@ -446,7 +492,7 @@ auto Uploader::UploadBuffer(Allocator &allocator, VkBufferUsageFlags2 usage,
   if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
     return Buffer{};
   }
-  RecordBufferUpload(cmd_, staging, buffer, data.size());
+  RecordBufferUpload(*dev_, cmd_, staging, buffer, data.size());
   current_.staging_buffers.push_back(std::move(staging));
   return buffer;
 }
@@ -464,18 +510,19 @@ auto Uploader::UploadImageData(Allocator &allocator, const Image &image, VkExten
   if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
     return result;
   }
-  RecordImageUpload(cmd_, image.Handle(), staging, extent, final_layout);
+  RecordImageUpload(*dev_, cmd_, image.Handle(), staging, extent, final_layout);
   current_.staging_buffers.push_back(std::move(staging));
   return VK_SUCCESS;
 }
 
 auto Uploader::Flush(std::uint64_t &timeline_value) -> VkResult {
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(timeline_ != VK_NULL_HANDLE);
   timeline_value = last_value_;
   if (!recording_) {
     return VK_SUCCESS;
   }
-  VKW_ASSERT(vkEndCommandBuffer(cmd_) == VK_SUCCESS);
+  VKW_ASSERT(dev_->DevTable().vkEndCommandBuffer(cmd_) == VK_SUCCESS);
   recording_ = false;
   const std::uint64_t value = next_value_++;
   const VkSemaphoreSubmitInfo signal_info{
@@ -496,11 +543,12 @@ auto Uploader::Flush(std::uint64_t &timeline_value) -> VkResult {
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &signal_info,
   };
-  const VkResult result = vkQueueSubmit2(queue_.queue, 1, &submit_info, VK_NULL_HANDLE);
+  const VkResult result =
+      dev_->DevTable().vkQueueSubmit2(queue_.queue, 1, &submit_info, VK_NULL_HANDLE);
   if (result != VK_SUCCESS) {
-    ReportError("Uploader::Flush vkQueueSubmit2 failed ({})", VkResultName(result));
+    ReportError(*dev_, "Uploader::Flush vkQueueSubmit2 failed ({})", VkResultName(result));
     current_.staging_buffers.clear();
-    vkFreeCommandBuffers(device_, pool_.Handle(), 1, &cmd_);
+    dev_->DevTable().vkFreeCommandBuffers(dev_->Handle(), pool_.Handle(), 1, &cmd_);
     cmd_ = VK_NULL_HANDLE;
     return result;
   }
@@ -518,6 +566,7 @@ auto Uploader::Wait(std::uint64_t value) -> VkResult {
   if (value == 0) {
     return VK_SUCCESS;
   }
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(timeline_ != VK_NULL_HANDLE);
   VKW_ASSERT(value <= last_value_);
   const VkSemaphoreWaitInfo wait_info{
@@ -527,15 +576,16 @@ auto Uploader::Wait(std::uint64_t value) -> VkResult {
       .pSemaphores = &timeline_,
       .pValues = &value,
   };
-  const VkResult result =
-      vkWaitSemaphores(device_, &wait_info, std::numeric_limits<std::uint64_t>::max());
+  const VkResult result = dev_->DevTable().vkWaitSemaphores(
+      dev_->Handle(), &wait_info, std::numeric_limits<std::uint64_t>::max());
   if (result != VK_SUCCESS) {
-    ReportError("Uploader::Wait vkWaitSemaphores failed ({})", VkResultName(result));
+    ReportError(*dev_, "Uploader::Wait vkWaitSemaphores failed ({})", VkResultName(result));
     return result;
   }
   while (!pending_.empty() && pending_.front().value <= value) {
     if (pending_.front().cmd != VK_NULL_HANDLE) {
-      vkFreeCommandBuffers(device_, pool_.Handle(), 1, &pending_.front().cmd);
+      dev_->DevTable().vkFreeCommandBuffers(dev_->Handle(), pool_.Handle(), 1,
+                                            &pending_.front().cmd);
     }
     pending_.erase(pending_.begin());
   }
@@ -548,10 +598,10 @@ auto MipLevelCount(std::uint32_t width, std::uint32_t height, std::uint32_t dept
   return static_cast<std::uint32_t>(std::bit_width(std::max({width, height, depth})));
 }
 
-auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &image,
+auto GenerateMipmaps(const ::vkw::Device &dev, Uploader &uploader, const Image &image,
                      VkImageLayout initial_layout, VkImageLayout final_layout, VkFilter filter)
     -> VkResult {
-  VKW_ASSERT(context.Device() != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(image.Handle() != VK_NULL_HANDLE);
   VKW_ASSERT(image.MipLevels() > 0);
   VKW_ASSERT(image.ArrayLayers() > 0);
@@ -564,8 +614,8 @@ auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &im
       return VK_SUCCESS;
     }
     return uploader.Record([&](VkCommandBuffer cmd) -> void {
-      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout, final_layout,
-                      stage::kAllCommands, access::kMemoryRead | access::kMemoryWrite,
+      CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout,
+                      final_layout, stage::kAllCommands, access::kMemoryRead | access::kMemoryWrite,
                       stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,
                       access::kMemoryRead | access::kMemoryWrite, 0, 1, 0, array_layers);
     });
@@ -578,7 +628,8 @@ auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &im
   VKW_ASSERT(image.Samples() == VK_SAMPLE_COUNT_1_BIT);
 
   VkFormatProperties properties{};
-  vkGetPhysicalDeviceFormatProperties(context.PhysicalDevice(), image.Format(), &properties);
+  dev.InstTable().vkGetPhysicalDeviceFormatProperties(dev.PhysicalDevice(), image.Format(),
+                                                      &properties);
   const auto features = image.Tiling() == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures
                                                                  : properties.optimalTilingFeatures;
   auto required_features = static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_SRC_BIT)
@@ -588,17 +639,17 @@ auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &im
         static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
   }
   if ((features & required_features) != required_features) {
-    ReportError("GenerateMipmaps: image format {} does not support required blit features",
+    ReportError(dev, "GenerateMipmaps: image format {} does not support required blit features",
                 static_cast<std::uint32_t>(image.Format()));
     return VK_ERROR_FORMAT_NOT_SUPPORTED;
   }
 
   return uploader.Record([&](VkCommandBuffer cmd) -> void {
-    CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout,
+    CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, initial_layout,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage::kAllCommands,
                     access::kMemoryRead | access::kMemoryWrite, stage::kTransfer,
                     access::kTransferRead, 0, 1, 0, array_layers);
-    CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+    CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage::kTopOfPipe, access::kNone,
                     stage::kTransfer, access::kTransferWrite, 1, mip_levels - 1, 0, array_layers);
 
@@ -634,17 +685,17 @@ auto GenerateMipmaps(const Context &context, Uploader &uploader, const Image &im
                             static_cast<std::int32_t>(dst_extent.height),
                             static_cast<std::int32_t>(dst_extent.depth)}},
         };
-        CmdBlitImage(cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.Handle(),
+        CmdBlitImage(dev, cmd, image.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.Handle(),
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, filter);
       }
-      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+      CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                       stage::kTransfer, access::kTransferWrite, stage::kTransfer,
                       access::kTransferRead, level, 1, 0, array_layers);
       src_extent = dst_extent;
     }
     if (final_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-      CmdImageBarrier(cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
+      CmdImageBarrier(dev, cmd, image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, final_layout, stage::kTransfer,
                       access::kTransferRead | access::kTransferWrite,
                       stage::kAllGraphics | stage::kComputeShader | stage::kTransfer,

@@ -9,30 +9,31 @@ namespace vkw {
 
 CommandPool::~CommandPool() { Shutdown(); }
 
-auto CommandPool::Init(VkDevice device, std::uint32_t queue_family_index,
+auto CommandPool::Init(const Device &dev, std::uint32_t queue_family_index,
                        VkCommandPoolCreateFlags flags) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   Shutdown();
   const VkCommandPoolCreateInfo info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags = flags,
       .queueFamilyIndex = queue_family_index,
   };
-  VKW_ASSERT(vkCreateCommandPool(device, &info, nullptr, &pool_) == VK_SUCCESS);
-  device_ = device;
+  VKW_ASSERT(dev->vkCreateCommandPool(dev.Handle(), &info, nullptr, &pool_) == VK_SUCCESS);
+  dev_ = &dev;
   return VK_SUCCESS;
 }
 
 void CommandPool::Shutdown() {
-  if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE) {
-    vkDestroyCommandPool(device_, pool_, nullptr);
+  if (dev_ != nullptr && pool_ != VK_NULL_HANDLE) {
+    dev_->DevTable().vkDestroyCommandPool(dev_->Handle(), pool_, nullptr);
   }
-  device_ = VK_NULL_HANDLE;
+  dev_ = nullptr;
   pool_ = VK_NULL_HANDLE;
 }
 
 auto CommandPool::AllocateMany(VkCommandBufferLevel level, std::uint32_t count)
     -> std::vector<VkCommandBuffer> {
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(pool_ != VK_NULL_HANDLE);
   VKW_ASSERT(count > 0);
   std::vector<VkCommandBuffer> buffers(count, VK_NULL_HANDLE);
@@ -42,7 +43,8 @@ auto CommandPool::AllocateMany(VkCommandBufferLevel level, std::uint32_t count)
       .level = level,
       .commandBufferCount = count,
   };
-  VKW_ASSERT(vkAllocateCommandBuffers(device_, &info, buffers.data()) == VK_SUCCESS);
+  VKW_ASSERT(dev_->DevTable().vkAllocateCommandBuffers(dev_->Handle(), &info, buffers.data())
+             == VK_SUCCESS);
   return buffers;
 }
 
@@ -52,25 +54,26 @@ auto CommandPool::Allocate(VkCommandBufferLevel level) -> VkCommandBuffer {
 }
 
 auto CommandPool::Reset(VkCommandPoolResetFlags flags) -> VkResult {
+  VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(pool_ != VK_NULL_HANDLE);
-  VKW_ASSERT(vkResetCommandPool(device_, pool_, flags) == VK_SUCCESS);
+  VKW_ASSERT(dev_->DevTable().vkResetCommandPool(dev_->Handle(), pool_, flags) == VK_SUCCESS);
   return VK_SUCCESS;
 }
 
-auto ImmediateSubmit(VkDevice device, const QueueInfo &queue, CommandPool &pool,
+auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &pool,
                      VkCommandBuffer cmd, VkFence fence,
                      const std::function<void(VkCommandBuffer)> &record) -> VkResult {
-  VKW_ASSERT(device != VK_NULL_HANDLE);
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(pool.Handle() != VK_NULL_HANDLE);
   VKW_ASSERT(cmd != VK_NULL_HANDLE);
   VKW_ASSERT(fence != VK_NULL_HANDLE);
   if (queue.queue == VK_NULL_HANDLE) {
-    ReportError("ImmediateSubmit: no queue supplied");
+    ReportError(dev, "ImmediateSubmit: no queue supplied");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 
-  if (const VkResult result = vkResetFences(device, 1, &fence); result != VK_SUCCESS) {
-    ReportError("ImmediateSubmit vkResetFences failed ({})", VkResultName(result));
+  if (const VkResult result = dev->vkResetFences(dev.Handle(), 1, &fence); result != VK_SUCCESS) {
+    ReportError(dev, "ImmediateSubmit vkResetFences failed ({})", VkResultName(result));
     return result;
   }
 
@@ -78,9 +81,9 @@ auto ImmediateSubmit(VkDevice device, const QueueInfo &queue, CommandPool &pool,
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  VKW_ASSERT(vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
+  VKW_ASSERT(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
   record(cmd);
-  VKW_ASSERT(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  VKW_ASSERT(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
   const VkCommandBufferSubmitInfo cmd_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -91,16 +94,16 @@ auto ImmediateSubmit(VkDevice device, const QueueInfo &queue, CommandPool &pool,
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd_info,
   };
-  VkResult result = vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
+  VkResult result = dev->vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
   if (result == VK_SUCCESS) {
-    result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    result = dev->vkWaitForFences(dev.Handle(), 1, &fence, VK_TRUE, UINT64_MAX);
   }
   if (result != VK_SUCCESS) {
-    ReportError("ImmediateSubmit failed ({})", VkResultName(result));
-    static_cast<void>(vkResetCommandBuffer(cmd, 0));
+    ReportError(dev, "ImmediateSubmit failed ({})", VkResultName(result));
+    static_cast<void>(dev->vkResetCommandBuffer(cmd, 0));
     return result;
   }
-  VKW_ASSERT(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+  VKW_ASSERT(dev->vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
   return VK_SUCCESS;
 }
 

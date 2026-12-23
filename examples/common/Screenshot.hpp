@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-#include "vkw/Context.hpp"
+#include "vkw/Instance.hpp"
 
 namespace vkw::example {
 
@@ -26,8 +26,8 @@ struct ScreenshotConfig {
   }
 
   // Adds the screenshot layer and its layer settings to `create_info`. Call
-  // before Context::Init(); this object must stay alive until it returns.
-  auto Configure(vkw::ContextCreateInfo &create_info) -> bool;
+  // before Instance::Init(); this object must stay alive until it returns.
+  auto Configure(vkw::InstanceCreateInfo &create_info) -> bool;
 
  private:
   std::array<const char *, 1> layers_{"VK_LAYER_LUNARG_screenshot"};

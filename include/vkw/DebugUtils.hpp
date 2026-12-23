@@ -11,6 +11,9 @@
 
 namespace vkw {
 
+class Device;
+class Instance;
+
 // Maps a Vulkan handle type to its VkObjectType for debug naming.
 template <typename T>
 constexpr auto GetObjectType() -> VkObjectType {
@@ -87,24 +90,38 @@ auto HandleToUint64(T handle) -> std::uint64_t {
   }
 }
 
-// Registers the VkInstance used by SubmitDebugMessage()/ReportError().
-// Called by Context on init/shutdown.
-void SetDebugInstance(VkInstance instance);
-
 }  // namespace detail
 
-// Submits a debug message to Vulkan through vkSubmitDebugUtilsMessageEXT
-// (needs the VK_EXT_debug_utils instance extension and an active VkInstance).
-// Falls back to stderr when no debug instance is registered. `message` must be
-// null-terminated.
+// Submits a debug message through vkSubmitDebugUtilsMessageEXT when a
+// instance/device is supplied; the contextless overload writes to stderr.
+// `message` must be null-terminated.
 void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
+void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
+void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
 
-// Formats an error / warning and submits it through vkSubmitDebugUtilsMessageEXT.
+// Formats an error / warning and submits it through vkSubmitDebugUtilsMessageEXT
+// (or stderr without an instance/device).
 template <typename... Args>
 void ReportError(std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
   SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
+}
+
+template <typename... Args>
+void ReportError(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
+}
+
+template <typename... Args>
+void ReportError(const Device &dev, std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  SubmitDebugMessage(dev, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
@@ -115,71 +132,47 @@ void ReportWarning(std::format_string<Args...> fmt, Args &&...args) {
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
+template <typename... Args>
+void ReportWarning(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
+}
+
+template <typename... Args>
+void ReportWarning(const Device &dev, std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  SubmitDebugMessage(dev, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
+}
+
 // Names a Vulkan object for debuggers / validation messages. No-op when the
 // VK_EXT_debug_utils functions are unavailable. `name` must be null-terminated
 // and stay alive for the duration of this call.
+void SetObjectName(const Device &dev, VkObjectType object_type, std::uint64_t object_handle,
+                   const char *name);
+
 template <typename T>
-void SetObjectName(VkDevice device, T object, const char *name) {
+void SetObjectName(const Device &dev, T object, const char *name) {
   constexpr VkObjectType kObjectType = GetObjectType<T>();
   static_assert(kObjectType != VK_OBJECT_TYPE_UNKNOWN, "Unsupported handle type for naming");
-  if (device == VK_NULL_HANDLE || object == VK_NULL_HANDLE || name == nullptr
-      || vkSetDebugUtilsObjectNameEXT == nullptr) {
-    return;
-  }
-  const VkDebugUtilsObjectNameInfoEXT info{
-      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
-      .objectType = kObjectType,
-      .objectHandle = detail::HandleToUint64(object),
-      .pObjectName = name,
-  };
-  (void)vkSetDebugUtilsObjectNameEXT(device, &info);
+  SetObjectName(dev, kObjectType, detail::HandleToUint64(object), name);
 }
 
-inline void CmdBeginLabel(VkCommandBuffer cmd, const char *name,
-                          std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F}) {
-  if (vkCmdBeginDebugUtilsLabelEXT == nullptr) {
-    return;
-  }
-  const VkDebugUtilsLabelEXT label{
-      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
-      .pLabelName = name,
-      .color = {color[0], color[1], color[2], color[3]},
-  };
-  vkCmdBeginDebugUtilsLabelEXT(cmd, &label);
-}
-
-inline void CmdEndLabel(VkCommandBuffer cmd) {
-  if (vkCmdEndDebugUtilsLabelEXT != nullptr) {
-    vkCmdEndDebugUtilsLabelEXT(cmd);
-  }
-}
-
-inline void CmdInsertLabel(VkCommandBuffer cmd, const char *name,
-                           std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F}) {
-  if (vkCmdInsertDebugUtilsLabelEXT == nullptr) {
-    return;
-  }
-  const VkDebugUtilsLabelEXT label{
-      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
-      .pLabelName = name,
-      .color = {color[0], color[1], color[2], color[3]},
-  };
-  vkCmdInsertDebugUtilsLabelEXT(cmd, &label);
-}
+void CmdBeginLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
+                   std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F});
+void CmdEndLabel(const Device &dev, VkCommandBuffer cmd);
+void CmdInsertLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
+                    std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F});
 
 // RAII command-buffer debug label.
 class ScopedCmdLabel final {
  public:
-  ScopedCmdLabel(VkCommandBuffer cmd, const char *name,
-                 std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F})
-      : cmd_(cmd) {
-    CmdBeginLabel(cmd_, name, color);
-  }
-
+  ScopedCmdLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
+                 std::array<float, 4> color = {1.0F, 1.0F, 1.0F, 1.0F});
   ScopedCmdLabel(const ScopedCmdLabel &) = delete;
   auto operator=(const ScopedCmdLabel &) -> ScopedCmdLabel & = delete;
-
-  ~ScopedCmdLabel() { CmdEndLabel(cmd_); }
+  ~ScopedCmdLabel();
 
   [[nodiscard]]
   explicit operator bool() const noexcept {
@@ -187,6 +180,7 @@ class ScopedCmdLabel final {
   }
 
  private:
+  const Device *dev_ = nullptr;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
 };
 
