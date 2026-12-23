@@ -181,6 +181,11 @@ class ScopedCmdLabel final {
 
   ~ScopedCmdLabel() { CmdEndLabel(cmd_); }
 
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return cmd_ != VK_NULL_HANDLE;
+  }
+
  private:
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
 };

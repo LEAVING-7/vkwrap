@@ -43,6 +43,11 @@ class DescriptorSetLayout final {
     return layout_;
   }
 
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return layout_ != VK_NULL_HANDLE;
+  }
+
   // Binding descriptions passed to the last successful Init().
   [[nodiscard]]
   auto Bindings() const -> std::span<const VkDescriptorSetLayoutBinding> {
@@ -92,6 +97,11 @@ class DescriptorSet final {
   [[nodiscard]]
   auto Handle() const -> VkDescriptorSet {
     return set_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return set_ != VK_NULL_HANDLE;
   }
 
   [[nodiscard]]
@@ -147,6 +157,11 @@ class DescriptorPool final {
   [[nodiscard]]
   auto Handle() const -> VkDescriptorPool {
     return pool_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return pool_ != VK_NULL_HANDLE;
   }
 
  private:
@@ -217,6 +232,13 @@ class BindlessTextures final {
   [[nodiscard]]
   auto Set() const -> const DescriptorSet & {
     return set_;
+  }
+
+  // True while initialized: the backing descriptor set and all its owning
+  // objects exist (cleared by Shutdown()).
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return set_.Handle() != VK_NULL_HANDLE;
   }
 
   [[nodiscard]]

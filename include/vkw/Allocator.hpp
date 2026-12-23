@@ -64,6 +64,11 @@ class Buffer final {
   }
 
   [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return buffer_ != VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
   auto Size() const -> VkDeviceSize {
     return size_;
   }
@@ -174,6 +179,11 @@ class Image final {
   }
 
   [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return image_ != VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
   auto Format() const -> VkFormat {
     return format_;
   }
@@ -281,6 +291,11 @@ class ImageView final {
     return view_;
   }
 
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return view_ != VK_NULL_HANDLE;
+  }
+
  private:
   friend class Allocator;
 
@@ -321,6 +336,11 @@ class Sampler final {
   [[nodiscard]]
   auto Handle() const -> VkSampler {
     return sampler_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return sampler_ != VK_NULL_HANDLE;
   }
 
  private:
@@ -367,6 +387,11 @@ class Allocator final {
   [[nodiscard]]
   auto Raw() const -> VmaAllocator {
     return allocator_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return allocator_ != nullptr;
   }
 
   [[nodiscard]]
@@ -476,6 +501,11 @@ class Uploader final {
   [[nodiscard]]
   auto Timeline() const -> VkSemaphore {
     return timeline_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return timeline_ != VK_NULL_HANDLE;
   }
 
  private:

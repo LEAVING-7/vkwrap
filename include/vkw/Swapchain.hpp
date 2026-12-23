@@ -46,6 +46,11 @@ class Swapchain final {
   }
 
   [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return swapchain_ != VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
   auto Image() const -> VkImage {
     return images_.empty() ? VK_NULL_HANDLE : images_[current_image_index_].image;
   }

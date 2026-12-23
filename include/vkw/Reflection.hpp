@@ -75,6 +75,13 @@ class SpirvReflection final {
 
   void Reset();
 
+  // False only after being moved from; a default-constructed reflection is
+  // valid and simply has no reflected stages yet.
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return impl_ != nullptr;
+  }
+
   // Merged descriptor bindings, sorted by (set, binding).
   [[nodiscard]]
   auto Bindings() const -> std::span<const ReflectedBinding>;

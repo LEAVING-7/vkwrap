@@ -53,6 +53,11 @@ class CommandPool final {
     return pool_;
   }
 
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return pool_ != VK_NULL_HANDLE;
+  }
+
  private:
   VkDevice device_ = VK_NULL_HANDLE;
   VkCommandPool pool_ = VK_NULL_HANDLE;

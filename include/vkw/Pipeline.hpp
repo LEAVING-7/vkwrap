@@ -45,6 +45,11 @@ class PipelineLayout final {
     return layout_;
   }
 
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return layout_ != VK_NULL_HANDLE;
+  }
+
   // Push constant ranges passed to the last successful Init().
   [[nodiscard]]
   auto PushConstantRanges() const -> std::span<const VkPushConstantRange> {
@@ -116,6 +121,11 @@ class GraphicsPipeline final {
   [[nodiscard]]
   auto Handle() const -> VkPipeline {
     return pipeline_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return pipeline_ != VK_NULL_HANDLE;
   }
 
   [[nodiscard]]
@@ -376,6 +386,11 @@ class ComputePipeline final {
   [[nodiscard]]
   auto Handle() const -> VkPipeline {
     return pipeline_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return pipeline_ != VK_NULL_HANDLE;
   }
 
   [[nodiscard]]

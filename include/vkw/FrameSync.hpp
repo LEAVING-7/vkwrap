@@ -45,6 +45,11 @@ class FrameSync final {
   }
 
   [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return timeline_ != VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
   auto FramesInFlight() const -> std::uint32_t {
     return static_cast<std::uint32_t>(slot_values_.size());
   }

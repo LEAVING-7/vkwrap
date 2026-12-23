@@ -131,6 +131,13 @@ class Context final {
     return instance_;
   }
 
+  // True once the instance exists (after Init()/InitInstance()); cleared by
+  // Shutdown(). A failed InitDevice() in two-phase init leaves this true.
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return instance_ != VK_NULL_HANDLE;
+  }
+
   [[nodiscard]]
   auto PhysicalDevice() const -> VkPhysicalDevice {
     return physical_device_;
