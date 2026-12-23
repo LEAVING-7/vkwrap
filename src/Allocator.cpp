@@ -407,16 +407,7 @@ auto Uploader::Init(const ::vkw::Device &dev, const QueueInfo &queue) -> VkResul
     dev_ = nullptr;
     return result;
   }
-  const VkSemaphoreTypeCreateInfo type_info{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-      .initialValue = 0,
-  };
-  const VkSemaphoreCreateInfo create_info{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-      .pNext = &type_info,
-  };
-  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &timeline_) == VK_SUCCESS);
+  timeline_ = CreateVkTimelineSemaphore(dev);
   next_value_ = 1;
   last_value_ = 0;
   recording_ = false;
@@ -481,7 +472,7 @@ auto Uploader::UploadBuffer(Allocator &allocator, VkBufferUsageFlags2 usage,
   if (staging.Handle() == VK_NULL_HANDLE) {
     return Buffer{};
   }
-  VKW_ASSERT(staging.Write(data.data(), data.size()));
+  VKW_ASSERT(staging.Write(data));
   Buffer buffer = allocator.CreateBuffer(BufferDesc{
       .size = data.size(),
       .usage = usage | static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_DST_BIT),
@@ -506,7 +497,7 @@ auto Uploader::UploadImageData(Allocator &allocator, const Image &image, VkExten
   if (staging.Handle() == VK_NULL_HANDLE) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
-  VKW_ASSERT(staging.Write(data.data(), data.size()));
+  VKW_ASSERT(staging.Write(data));
   if (const VkResult result = BeginRecording(); result != VK_SUCCESS) {
     return result;
   }
@@ -536,17 +527,9 @@ auto Uploader::Flush(std::uint64_t &timeline_value) -> VkResult {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
       .commandBuffer = cmd_,
   };
-  const VkSubmitInfo2 submit_info{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &cmd_info,
-      .signalSemaphoreInfoCount = 1,
-      .pSignalSemaphoreInfos = &signal_info,
-  };
   const VkResult result =
-      dev_->DevTable().vkQueueSubmit2(queue_.queue, 1, &submit_info, VK_NULL_HANDLE);
+      QueueSubmit2(*dev_, queue_, {}, std::span(&cmd_info, 1), std::span(&signal_info, 1));
   if (result != VK_SUCCESS) {
-    ReportError(*dev_, "Uploader::Flush vkQueueSubmit2 failed ({})", VkResultName(result));
     current_.staging_buffers.clear();
     dev_->DevTable().vkFreeCommandBuffers(dev_->Handle(), pool_.Handle(), 1, &cmd_);
     cmd_ = VK_NULL_HANDLE;

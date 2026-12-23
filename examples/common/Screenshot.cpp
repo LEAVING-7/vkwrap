@@ -54,7 +54,7 @@ auto ScreenshotConfig::Configure(vkw::InstanceCreateInfo &create_info) -> bool {
   }
 
   create_info.instance_layers = layers_;
-  create_info.layer_settings = std::span<const vkw::LayerSetting>(settings_.data(), setting_count_);
+  create_info.layer_settings = std::span(settings_).first(setting_count_);
   return true;
 }
 

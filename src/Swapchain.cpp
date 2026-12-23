@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "vkw/Assert.hpp"
+#include "vkw/Commands.hpp"
 #include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Enumerate.hpp"
@@ -202,7 +203,6 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
                            .baseArrayLayer = 0,
                            .layerCount = 1},
   };
-  const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
 
   images_.resize(image_count_);
   for (std::uint32_t i = 0; i < image_count_; ++i) {
@@ -213,16 +213,12 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
     VKW_ASSERT(dev_->DevTable().vkCreateImageView(dev_->Handle(), &image_view_info, nullptr,
                                                   &image.image_view)
                == VK_SUCCESS);
-    VKW_ASSERT(dev_->DevTable().vkCreateSemaphore(dev_->Handle(), &semaphore_info, nullptr,
-                                                  &image.present_semaphore)
-               == VK_SUCCESS);
+    image.present_semaphore = CreateVkSemaphore(*dev_);
   }
 
   slots_.resize(frames_in_flight_);
   for (InFlightSlot &slot : slots_) {
-    VKW_ASSERT(dev_->DevTable().vkCreateSemaphore(dev_->Handle(), &semaphore_info, nullptr,
-                                                  &slot.acquire_semaphore)
-               == VK_SUCCESS);
+    slot.acquire_semaphore = CreateVkSemaphore(*dev_);
   }
   return VK_SUCCESS;
 }

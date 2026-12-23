@@ -167,8 +167,8 @@ auto main() -> int {
   const bool cross_family = compute_queue.family_index != transfer_queue.family_index;
   const VkSharingMode device_sharing =
       cross_family ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
-  const auto device_families = cross_family ? std::span<const std::uint32_t>(shared_families)
-                                            : std::span<const std::uint32_t>{};
+  const auto device_families =
+      cross_family ? std::span(shared_families) : std::span<const std::uint32_t>{};
 
   vkw::Buffer input_buffer = allocator.CreateBuffer(vkw::BufferDesc{
       .size = kBufferSize,
@@ -202,15 +202,14 @@ auto main() -> int {
   for (std::uint32_t i = 0; i < kCount; ++i) {
     input_values[i] = static_cast<float>(i) * 0.5F;
   }
-  VKW_ASSERT(staging_in.Write(input_values.data(), kBufferSize));
+  VKW_ASSERT(staging_in.Write(std::span(input_values)));
 
   vkw::PipelineLayout layout;
   if (layout.Init(dev, {}, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(ComputePush)) != VK_SUCCESS) {
     return 1;
   }
   vkw::ComputePipeline pipeline;
-  if (pipeline.Init(dev, layout.Handle(), std::span<const std::uint32_t>(queue_coop_comp_spv))
-      != VK_SUCCESS) {
+  if (pipeline.Init(dev, layout.Handle(), std::span(queue_coop_comp_spv)) != VK_SUCCESS) {
     return 1;
   }
 
@@ -260,87 +259,72 @@ auto main() -> int {
   SemaphoreHolder input_ready{.dev = &dev};
   SemaphoreHolder output_ready{.dev = &dev};
   FenceHolder done_fence{.dev = &dev};
-  const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &semaphore_info, nullptr, &input_ready.handle)
-             == VK_SUCCESS);
-  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &semaphore_info, nullptr, &output_ready.handle)
-             == VK_SUCCESS);
-  const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VKW_ASSERT(dev->vkCreateFence(dev.Handle(), &fence_info, nullptr, &done_fence.handle)
-             == VK_SUCCESS);
+  input_ready.handle = vkw::CreateVkSemaphore(dev);
+  output_ready.handle = vkw::CreateVkSemaphore(dev);
+  done_fence.handle = vkw::CreateVkFence(dev);
 
   // 1. Transfer queue: staging -> input_buffer, signal input_ready.
-  const VkSemaphoreSubmitInfo transfer_in_signal{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = input_ready.handle,
-      .stageMask = vkw::stage::kAllCommands,
+  const std::array<VkSemaphoreSubmitInfo, 1> transfer_in_signals = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = input_ready.handle,
+          .stageMask = vkw::stage::kAllCommands,
+      },
   };
-  const VkCommandBufferSubmitInfo transfer_in_cmd{
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-      .commandBuffer = cmd_transfer_in,
+  const std::array<VkCommandBufferSubmitInfo, 1> transfer_in_commands = {
+      VkCommandBufferSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = cmd_transfer_in,
+      },
   };
-  const VkSubmitInfo2 transfer_in_submit{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &transfer_in_cmd,
-      .signalSemaphoreInfoCount = 1,
-      .pSignalSemaphoreInfos = &transfer_in_signal,
-  };
-  if (dev->vkQueueSubmit2(transfer_queue.queue, 1, &transfer_in_submit, VK_NULL_HANDLE)
+  if (vkw::QueueSubmit2(dev, transfer_queue, {}, transfer_in_commands, transfer_in_signals)
       != VK_SUCCESS) {
-    vkw::ReportError("transfer input submit failed");
     return 1;
   }
 
   // 2. Compute queue: wait input_ready, dispatch compute, signal output_ready.
-  const VkSemaphoreSubmitInfo compute_wait{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = input_ready.handle,
-      .stageMask = vkw::stage::kComputeShader,
+  const std::array<VkSemaphoreSubmitInfo, 1> compute_waits = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = input_ready.handle,
+          .stageMask = vkw::stage::kComputeShader,
+      },
   };
-  const VkSemaphoreSubmitInfo compute_signal{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = output_ready.handle,
-      .stageMask = vkw::stage::kAllCommands,
+  const std::array<VkSemaphoreSubmitInfo, 1> compute_signals = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = output_ready.handle,
+          .stageMask = vkw::stage::kAllCommands,
+      },
   };
-  const VkCommandBufferSubmitInfo compute_cmd{
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-      .commandBuffer = cmd_compute,
+  const std::array<VkCommandBufferSubmitInfo, 1> compute_commands = {
+      VkCommandBufferSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = cmd_compute,
+      },
   };
-  const VkSubmitInfo2 compute_submit{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .waitSemaphoreInfoCount = 1,
-      .pWaitSemaphoreInfos = &compute_wait,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &compute_cmd,
-      .signalSemaphoreInfoCount = 1,
-      .pSignalSemaphoreInfos = &compute_signal,
-  };
-  if (dev->vkQueueSubmit2(compute_queue.queue, 1, &compute_submit, VK_NULL_HANDLE) != VK_SUCCESS) {
-    vkw::ReportError("compute submit failed");
+  if (vkw::QueueSubmit2(dev, compute_queue, compute_waits, compute_commands, compute_signals)
+      != VK_SUCCESS) {
     return 1;
   }
 
   // 3. Transfer queue: wait output_ready, copy output_buffer -> readback, signal fence.
-  const VkSemaphoreSubmitInfo transfer_out_wait{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = output_ready.handle,
-      .stageMask = vkw::stage::kTransfer,
+  const std::array<VkSemaphoreSubmitInfo, 1> transfer_out_waits = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = output_ready.handle,
+          .stageMask = vkw::stage::kTransfer,
+      },
   };
-  const VkCommandBufferSubmitInfo transfer_out_cmd{
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-      .commandBuffer = cmd_transfer_out,
+  const std::array<VkCommandBufferSubmitInfo, 1> transfer_out_commands = {
+      VkCommandBufferSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = cmd_transfer_out,
+      },
   };
-  const VkSubmitInfo2 transfer_out_submit{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .waitSemaphoreInfoCount = 1,
-      .pWaitSemaphoreInfos = &transfer_out_wait,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &transfer_out_cmd,
-  };
-  if (dev->vkQueueSubmit2(transfer_queue.queue, 1, &transfer_out_submit, done_fence.handle)
+  if (vkw::QueueSubmit2(dev, transfer_queue, transfer_out_waits, transfer_out_commands, {},
+                        done_fence.handle)
       != VK_SUCCESS) {
-    vkw::ReportError("transfer output submit failed");
     return 1;
   }
   if (dev->vkWaitForFences(dev.Handle(), 1, &done_fence.handle, VK_TRUE, UINT64_MAX)

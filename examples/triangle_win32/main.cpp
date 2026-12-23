@@ -43,9 +43,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   }
   const std::array<VkFormat, 1> color_formats = {swapchain.Format()};
   vkw::GraphicsPipeline pipeline;
-  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(triangle_vert_spv),
-                                   std::span<const std::uint32_t>(triangle_frag_spv))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(triangle_vert_spv),
+                                   std::span(triangle_frag_spv))
           .ColorFormats(color_formats)
           .Build(dev, pipeline)
       != VK_SUCCESS) {
@@ -157,16 +156,9 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = cmd,
     };
-    const VkSubmitInfo2 submit_info{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1,
-        .pWaitSemaphoreInfos = &wait_info,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmd_info,
-        .signalSemaphoreInfoCount = 1,
-        .pSignalSemaphoreInfos = &render_done_info,
-    };
-    if (frame_sync.Submit(slot, signal_value, dev.GraphicsQueue(), submit_info) != VK_SUCCESS) {
+    if (frame_sync.Submit(slot, signal_value, dev.GraphicsQueue(), std::span(&wait_info, 1),
+                          std::span(&cmd_info, 1), std::span(&render_done_info, 1))
+        != VK_SUCCESS) {
       ok = false;
       break;
     }

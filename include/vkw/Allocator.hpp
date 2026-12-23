@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -83,16 +84,20 @@ class Buffer final {
     return mapped_;
   }
 
-  // Copies into a persistently mapped allocation and flushes the written range
-  // for non-coherent memory. Returns false when the buffer is not mapped or the
-  // write would overflow.
-  auto Write(const void *data, std::size_t size, std::size_t offset = 0) -> bool {
+  // Copies `data` into a persistently mapped allocation and flushes the written
+  // range for non-coherent memory. Returns false when the buffer is not mapped
+  // or the write would overflow.
+  template <typename T>
+  auto Write(std::span<T> data, std::size_t offset = 0) -> bool {
+    static_assert(std::is_trivially_copyable_v<std::remove_cv_t<T>>,
+                  "Buffer::Write requires trivially copyable elements");
+    const std::size_t size = data.size_bytes();
     if (mapped_ == nullptr || static_cast<VkDeviceSize>(offset) > size_
         || static_cast<VkDeviceSize>(size) > size_ - static_cast<VkDeviceSize>(offset)) {
       return false;
     }
     if (size > 0) {
-      std::memcpy(static_cast<std::uint8_t *>(mapped_) + offset, data, size);
+      std::memcpy(static_cast<std::uint8_t *>(mapped_) + offset, data.data(), size);
     }
     return Flush(static_cast<VkDeviceSize>(offset), static_cast<VkDeviceSize>(size));
   }

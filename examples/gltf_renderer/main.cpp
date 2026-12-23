@@ -363,15 +363,13 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         .reserved = glm::uvec2(0),
     });
   }
-  vkw::Buffer material_buffer =
-      uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
-                            std::as_bytes(std::span<const MaterialData>(materials)));
+  vkw::Buffer material_buffer = uploader.UploadBuffer(
+      allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT, std::as_bytes(std::span(materials)));
   if (material_buffer.Handle() == VK_NULL_HANDLE) {
     return false;
   }
-  vkw::Buffer point_light_buffer =
-      uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
-                            std::as_bytes(std::span<const PointLightData>(point_lights)));
+  vkw::Buffer point_light_buffer = uploader.UploadBuffer(
+      allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT, std::as_bytes(std::span(point_lights)));
   if (point_light_buffer.Handle() == VK_NULL_HANDLE) {
     return false;
   }
@@ -522,10 +520,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
 
   // --- Pipelines.
   vkw::SpirvReflection forward_reflection;
-  if (!forward_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT,
-                                   std::span<const std::uint32_t>(forward_vert_spv))
-      || !forward_reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT,
-                                      std::span<const std::uint32_t>(forward_frag_spv))
+  if (!forward_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, std::span(forward_vert_spv))
+      || !forward_reflection.AddStage(VK_SHADER_STAGE_FRAGMENT_BIT, std::span(forward_frag_spv))
       || !forward_reflection.ValidateVertexInput(forward_reflection.VertexInputBindings(),
                                                  forward_reflection.VertexInputAttributes())) {
     return false;
@@ -548,9 +544,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
             .offset = 0,
         },
     }};
-    if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                     std::span<const std::uint32_t>(shadow_vert_spv),
-                                     std::span<const std::uint32_t>(shadow_frag_spv))
+    if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(shadow_vert_spv),
+                                     std::span(shadow_frag_spv))
             .DepthFormat(kDepthFormat)
             .DepthTest(true)
             .DepthWrite(true)
@@ -566,9 +561,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   // Forward+ depth prepass: MSAA depth only (empty fragment shader), later
   // resolved to the single-sampled depth image the culling pass reads.
   vkw::GraphicsPipeline depth_pipeline;
-  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(forward_vert_spv),
-                                   std::span<const std::uint32_t>(shadow_frag_spv))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(forward_vert_spv),
+                                   std::span(shadow_frag_spv))
           .DepthFormat(kDepthFormat)
           .DepthTest(true)
           .DepthWrite(true)
@@ -589,9 +583,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   // (The former fullscreen lighting pass is replaced by the compute
   // culling pipeline below plus per-fragment tile-light evaluation.)
   vkw::GraphicsPipeline forward_pipeline;
-  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(forward_vert_spv),
-                                   std::span<const std::uint32_t>(forward_frag_spv))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(forward_vert_spv),
+                                   std::span(forward_frag_spv))
           .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
           .DepthFormat(kDepthFormat)
           .DepthTest(true)
@@ -609,9 +602,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   // Transparent pass pipeline: same forward shading, but alpha-blended and
   // without depth writes. Drawn back-to-front after the opaque pass.
   vkw::GraphicsPipeline transparent_pipeline;
-  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(forward_vert_spv),
-                                   std::span<const std::uint32_t>(forward_frag_spv))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(forward_vert_spv),
+                                   std::span(forward_frag_spv))
           .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
           .DepthFormat(kDepthFormat)
           .DepthTest(true)
@@ -632,9 +624,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   // gradient otherwise; see sky.frag). No depth state and no depth
   // attachment in its rendering instance.
   vkw::GraphicsPipeline sky_pipeline;
-  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(),
-                                   std::span<const std::uint32_t>(sky_vert_spv),
-                                   std::span<const std::uint32_t>(sky_frag_spv))
+  if (vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), std::span(sky_vert_spv),
+                                   std::span(sky_frag_spv))
           .ColorFormats(std::array<VkFormat, 1>{swapchain.Format()})
           .CullMode(VK_CULL_MODE_NONE)
           .Samples(VK_SAMPLE_COUNT_4_BIT)
@@ -644,8 +635,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   }
 
   vkw::ComputePipeline cull_pipeline;
-  if (cull_pipeline.Init(dev, pipeline_layout.Handle(),
-                         std::span<const std::uint32_t>(light_cull_comp_spv))
+  if (cull_pipeline.Init(dev, pipeline_layout.Handle(), std::span(light_cull_comp_spv))
       != VK_SUCCESS) {
     return false;
   }
@@ -906,7 +896,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
           || tile_light_buffers.back().Handle() == VK_NULL_HANDLE) {
         return false;
       }
-      VKW_ASSERT(lighting_buffers.back().Write(&lighting_data, sizeof(LightingData)));
+      VKW_ASSERT(lighting_buffers.back().Write(std::span(&lighting_data, 1)));
 
       frame_sets.push_back(frame_pool.Allocate(frame_layout));
       if (frame_sets.back().Handle() == VK_NULL_HANDLE) {
@@ -1186,7 +1176,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         .inv_view_proj = glm::inverse(view_proj),
         .camera_pos = glm::vec4(camera_position, 1.0F),
     };
-    VKW_ASSERT(camera_buffers[slot].Write(&camera_data, sizeof(CameraData)));
+    VKW_ASSERT(camera_buffers[slot].Write(std::span(&camera_data, 1)));
     const FrameData frame_data{
         .frame_index = static_cast<std::uint32_t>(frames_presented),
         .time = static_cast<float>(frames_presented) / 60.0F,
@@ -1194,7 +1184,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
             glm::vec2(static_cast<float>(extent.width), static_cast<float>(extent.height)),
         .light_count = static_cast<std::uint32_t>(point_lights.size()),
     };
-    VKW_ASSERT(frame_buffers[slot].Write(&frame_data, sizeof(FrameData)));
+    VKW_ASSERT(frame_buffers[slot].Write(std::span(&frame_data, 1)));
 
     const VkCommandBuffer cmd = command_buffers[slot];
     VKW_ASSERT(dev->vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
@@ -1403,16 +1393,9 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = cmd,
     };
-    const VkSubmitInfo2 submit_info{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1,
-        .pWaitSemaphoreInfos = &wait_info,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmd_info,
-        .signalSemaphoreInfoCount = 1,
-        .pSignalSemaphoreInfos = &render_done_info,
-    };
-    if (frame_sync.Submit(slot, signal_value, dev.GraphicsQueue(), submit_info) != VK_SUCCESS) {
+    if (frame_sync.Submit(slot, signal_value, dev.GraphicsQueue(), std::span(&wait_info, 1),
+                          std::span(&cmd_info, 1), std::span(&render_done_info, 1))
+        != VK_SUCCESS) {
       ok = false;
       break;
     }

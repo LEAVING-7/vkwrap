@@ -783,13 +783,11 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
   }
   const auto entries = specialization->mapEntryCount == 0
                            ? std::span<const VkSpecializationMapEntry>{}
-                           : std::span<const VkSpecializationMapEntry>(
-                                 specialization->pMapEntries, specialization->mapEntryCount);
-  const auto data =
-      specialization->dataSize == 0
-          ? std::span<const std::byte>{}
-          : std::span<const std::byte>(static_cast<const std::byte *>(specialization->pData),
-                                       specialization->dataSize);
+                           : std::span(specialization->pMapEntries, specialization->mapEntryCount);
+  const auto data = specialization->dataSize == 0
+                        ? std::span<const std::byte>{}
+                        : std::span(static_cast<const std::byte *>(specialization->pData),
+                                    specialization->dataSize);
   return ValidateSpecialization(stage, entries, data);
 }
 

@@ -668,10 +668,9 @@ auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene)
   };
 
   constexpr std::array<std::uint8_t, 4> kWhitePixel = {255, 255, 255, 255};
-  VkResult result =
-      create_texture(1, 1, std::span<const std::uint8_t>(kWhitePixel), false, VK_FILTER_NEAREST,
-                     VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, default_texture_);
+  VkResult result = create_texture(1, 1, std::span(kWhitePixel), false, VK_FILTER_NEAREST,
+                                   VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, default_texture_);
   if (result != VK_SUCCESS) {
     Shutdown();
     return result;
@@ -681,10 +680,9 @@ auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene)
   textures_.reserve(scene_textures.size());
   for (const SceneTexture &texture : scene_textures) {
     textures_.emplace_back();
-    result =
-        create_texture(texture.width, texture.height, std::span<const std::uint8_t>(texture.rgba8),
-                       texture.srgb, texture.mag_filter, texture.min_filter, texture.address_u,
-                       texture.address_v, textures_.back());
+    result = create_texture(texture.width, texture.height, std::span(texture.rgba8), texture.srgb,
+                            texture.mag_filter, texture.min_filter, texture.address_u,
+                            texture.address_v, textures_.back());
     if (result != VK_SUCCESS) {
       Shutdown();
       return result;
@@ -791,7 +789,7 @@ auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene)
     }
     result = uploader.UploadImageData(allocator, environment_image_,
                                       {.width = env_width, .height = env_height},
-                                      std::as_bytes(std::span<const std::uint16_t>(env_half)));
+                                      std::as_bytes(std::span(env_half)));
     if (result != VK_SUCCESS) {
       Shutdown();
       return result;

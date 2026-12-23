@@ -209,9 +209,8 @@ class Device final {
   // between devices with the same algorithm UUID.
   [[nodiscard]]
   auto ShaderModuleIdentifierAlgorithmUUID() const -> std::span<const std::uint8_t> {
-    return shader_module_identifier_
-               ? std::span<const std::uint8_t>(shader_module_identifier_algorithm_uuid_)
-               : std::span<const std::uint8_t>{};
+    return shader_module_identifier_ ? std::span(shader_module_identifier_algorithm_uuid_)
+                                     : std::span<const std::uint8_t>{};
   }
 
  private:

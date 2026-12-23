@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "vkw/Assert.hpp"
+#include "vkw/Common.hpp"
+#include "vkw/DebugUtils.hpp"
 #include "vkw/Descriptors.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Enum.hpp"
@@ -72,6 +74,70 @@ class CommandPool final {
 auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &pool,
                      VkCommandBuffer cmd, VkFence fence,
                      const std::function<void(VkCommandBuffer)> &record) -> VkResult;
+
+inline auto CreateVkSemaphore(const Device &dev, VkSemaphoreCreateFlags flags = 0) -> VkSemaphore {
+  VKW_ASSERT(static_cast<bool>(dev));
+  const VkSemaphoreCreateInfo create_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .flags = flags,
+  };
+  VkSemaphore semaphore = VK_NULL_HANDLE;
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &semaphore) == VK_SUCCESS);
+  return semaphore;
+}
+
+inline auto CreateVkTimelineSemaphore(const Device &dev, std::uint64_t initial_value = 0)
+    -> VkSemaphore {
+  VKW_ASSERT(static_cast<bool>(dev));
+  const VkSemaphoreTypeCreateInfo type_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+      .initialValue = initial_value,
+  };
+  const VkSemaphoreCreateInfo create_info{
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &type_info,
+  };
+  VkSemaphore semaphore = VK_NULL_HANDLE;
+  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &semaphore) == VK_SUCCESS);
+  return semaphore;
+}
+
+inline auto CreateVkFence(const Device &dev, VkFenceCreateFlags flags = 0) -> VkFence {
+  VKW_ASSERT(static_cast<bool>(dev));
+  const VkFenceCreateInfo create_info{
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+      .flags = flags,
+  };
+  VkFence fence = VK_NULL_HANDLE;
+  VKW_ASSERT(dev->vkCreateFence(dev.Handle(), &create_info, nullptr, &fence) == VK_SUCCESS);
+  return fence;
+}
+
+// Submits one batch through vkQueueSubmit2. Callers pass already populated
+// Vulkan submit structs via vectors or arrays (converted to spans).
+inline auto QueueSubmit2(const Device &dev, const QueueInfo &queue,
+                         std::span<const VkSemaphoreSubmitInfo> waits,
+                         std::span<const VkCommandBufferSubmitInfo> commands,
+                         std::span<const VkSemaphoreSubmitInfo> signals = {},
+                         VkFence fence = VK_NULL_HANDLE) -> VkResult {
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
+  const VkSubmitInfo2 submit_info{
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = static_cast<std::uint32_t>(waits.size()),
+      .pWaitSemaphoreInfos = waits.empty() ? nullptr : waits.data(),
+      .commandBufferInfoCount = static_cast<std::uint32_t>(commands.size()),
+      .pCommandBufferInfos = commands.empty() ? nullptr : commands.data(),
+      .signalSemaphoreInfoCount = static_cast<std::uint32_t>(signals.size()),
+      .pSignalSemaphoreInfos = signals.empty() ? nullptr : signals.data(),
+  };
+  const VkResult result = dev->vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
+  if (result != VK_SUCCESS) {
+    ReportError(dev, "vkQueueSubmit2 failed ({})", VkResultName(result));
+  }
+  return result;
+}
 
 // ---------------------------------------------------------------------------
 // Dynamic rendering helpers (no render passes / framebuffers).

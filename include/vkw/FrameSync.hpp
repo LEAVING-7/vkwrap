@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "vkw/Common.hpp"
@@ -31,10 +32,13 @@ class FrameSync final {
   // Returns 0 on failure (the error is reported through vkSubmitDebugUtilsMessageEXT).
   auto BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns = UINT64_MAX) -> std::uint64_t;
 
-  // Submits through vkQueueSubmit2, appending a timeline signal with `value`
-  // (returned by BeginFrame) alongside the signals already in `submit_info`.
+  // Submits through QueueSubmit2, appending a timeline signal with `value`
+  // (returned by BeginFrame) alongside `signals`.
   auto Submit(std::uint32_t slot, std::uint64_t value, const QueueInfo &queue,
-              const VkSubmitInfo2 &submit_info, VkFence fence = VK_NULL_HANDLE) -> VkResult;
+              std::span<const VkSemaphoreSubmitInfo> waits,
+              std::span<const VkCommandBufferSubmitInfo> commands,
+              std::span<const VkSemaphoreSubmitInfo> signals = {}, VkFence fence = VK_NULL_HANDLE)
+      -> VkResult;
 
   // Waits on the CPU until the timeline semaphore reaches `value`.
   auto Wait(std::uint64_t value, std::uint64_t timeout_ns = UINT64_MAX) -> VkResult;

@@ -1,10 +1,12 @@
 #include "vkw/FrameSync.hpp"
 
 #include <format>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "vkw/Assert.hpp"
+#include "vkw/Commands.hpp"
 #include "vkw/DebugUtils.hpp"
 #include "vkw/Enum.hpp"
 
@@ -16,16 +18,7 @@ auto FrameSync::Init(const Device &dev, std::uint32_t frames_in_flight) -> VkRes
   VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(frames_in_flight > 0);
   Shutdown();
-  const VkSemaphoreTypeCreateInfo type_info{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-      .initialValue = 0,
-  };
-  const VkSemaphoreCreateInfo create_info{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-      .pNext = &type_info,
-  };
-  VKW_ASSERT(dev->vkCreateSemaphore(dev.Handle(), &create_info, nullptr, &timeline_) == VK_SUCCESS);
+  timeline_ = CreateVkTimelineSemaphore(dev);
   dev_ = &dev;
   slot_values_.assign(frames_in_flight, 0);
   next_value_ = 1;
@@ -70,28 +63,24 @@ auto FrameSync::BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns) -> std:
 }
 
 auto FrameSync::Submit(std::uint32_t slot, std::uint64_t value, const QueueInfo &queue,
-                       const VkSubmitInfo2 &submit_info, VkFence fence) -> VkResult {
+                       std::span<const VkSemaphoreSubmitInfo> waits,
+                       std::span<const VkCommandBufferSubmitInfo> commands,
+                       std::span<const VkSemaphoreSubmitInfo> signals, VkFence fence) -> VkResult {
   VKW_ASSERT(slot < slot_values_.size());
   VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
-  std::vector<VkSemaphoreSubmitInfo> signals;
-  signals.reserve(submit_info.signalSemaphoreInfoCount + 1);
-  for (std::uint32_t i = 0; i < submit_info.signalSemaphoreInfoCount; ++i) {
-    signals.push_back(submit_info.pSignalSemaphoreInfos[i]);
-  }
-  signals.push_back(VkSemaphoreSubmitInfo{
+  VKW_ASSERT(dev_ != nullptr);
+  std::vector<VkSemaphoreSubmitInfo> all_signals;
+  all_signals.reserve(signals.size() + 1);
+  all_signals.insert(all_signals.end(), signals.begin(), signals.end());
+  all_signals.push_back(VkSemaphoreSubmitInfo{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = timeline_,
       .value = value,
       .stageMask = stage::kAllCommands,
       .deviceIndex = 0,
   });
-  VkSubmitInfo2 info = submit_info;
-  info.signalSemaphoreInfoCount = static_cast<std::uint32_t>(signals.size());
-  info.pSignalSemaphoreInfos = signals.data();
-  VKW_ASSERT(dev_ != nullptr);
-  const VkResult result = dev_->DevTable().vkQueueSubmit2(queue.queue, 1, &info, fence);
+  const VkResult result = QueueSubmit2(*dev_, queue, waits, commands, all_signals, fence);
   if (result != VK_SUCCESS) {
-    ReportError(*dev_, "vkQueueSubmit2 failed ({})", VkResultName(result));
     return result;
   }
   slot_values_[slot] = value;

@@ -107,23 +107,13 @@ auto CheckVk(VkResult result, const char *expression,
 
 auto SubmitAndWait(vkw::Device &dev, VkCommandBuffer cmd) -> VkResult {
   const VkDevice vk_device = dev.Handle();
-  const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VkFence fence = VK_NULL_HANDLE;
-  VkResult result = dev->vkCreateFence(vk_device, &fence_info, nullptr, &fence);
-  if (result != VK_SUCCESS) {
-    PrintError("vkCreateFence failed ({})", vkw::VkResultName(result));
-    return result;
-  }
+  const VkFence fence = vkw::CreateVkFence(dev);
   const VkCommandBufferSubmitInfo cmd_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
       .commandBuffer = cmd,
   };
-  const VkSubmitInfo2 submit_info{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &cmd_info,
-  };
-  result = dev->vkQueueSubmit2(dev.GraphicsQueue().queue, 1, &submit_info, fence);
+  VkResult result =
+      vkw::QueueSubmit2(dev, dev.GraphicsQueue(), {}, std::span(&cmd_info, 1), {}, fence);
   if (result == VK_SUCCESS) {
     result = dev->vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX);
   }
@@ -173,7 +163,7 @@ auto TestComputeBda() -> void {
   REQUIRE_OK(uploader.Init(dev, dev.GraphicsQueue()));
   vkw::Buffer input_buffer = uploader.UploadBuffer(
       allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
-      std::as_bytes(std::span<const float>(input.data(), input.size())));
+      std::as_bytes(std::span(input)));
   REQUIRE_TRUE(input_buffer.Handle() != VK_NULL_HANDLE);
   std::uint64_t upload_value = 0;
   REQUIRE_OK(uploader.Flush(upload_value));
@@ -443,8 +433,7 @@ auto TestOffscreenGraphics() -> void {
       .descriptorCount = 1,
       .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
   };
-  REQUIRE_TRUE(!reflection.ValidateDescriptorSetBindings(
-      0, std::span<const VkDescriptorSetLayoutBinding>(&wrong_binding, 1)));
+  REQUIRE_TRUE(!reflection.ValidateDescriptorSetBindings(0, std::span(&wrong_binding, 1)));
 
   const std::array<VkFormat, 1> color_formats = {kColorFormat};
   vkw::GraphicsPipeline pipeline;
@@ -514,7 +503,7 @@ auto TestOffscreenGraphics() -> void {
         .pImageInfo = &image_info,
     };
     vkw::CmdPushDescriptors(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.Handle(), 0,
-                            std::span<const VkWriteDescriptorSet>(&write, 1));
+                            std::span(&write, 1));
     vkw::CmdPushConstants(dev, cmd, layout.Handle(), VK_SHADER_STAGE_FRAGMENT_BIT, TintPush{});
     vkw::CmdDraw(dev, cmd, 3, 1, 0, 0);
   }
@@ -679,9 +668,8 @@ auto TestVertexInputModes() -> void {
       .format = VK_FORMAT_R32_SFLOAT,
       .offset = 0,
   };
-  REQUIRE_TRUE(!vert_reflection.ValidateVertexInput(
-      vert_reflection.VertexInputBindings(),
-      std::span<const VkVertexInputAttributeDescription>(&wrong_format_attribute, 1)));
+  REQUIRE_TRUE(!vert_reflection.ValidateVertexInput(vert_reflection.VertexInputBindings(),
+                                                    std::span(&wrong_format_attribute, 1)));
 
   vkw::GraphicsPipeline static_pipeline;
   REQUIRE_OK((vkw::GraphicsPipelineBuilder(layout.Handle(), vert_spirv, frag_spirv)
@@ -735,8 +723,8 @@ auto TestVertexInputModes() -> void {
           .maxDepth = 1.0F,
       };
       const VkRect2D scissor{.offset = {0, 0}, .extent = {kExtent, kExtent}};
-      vkw::CmdSetViewportWithCount(dev, cmd, std::span<const VkViewport>(&viewport, 1));
-      vkw::CmdSetScissorWithCount(dev, cmd, std::span<const VkRect2D>(&scissor, 1));
+      vkw::CmdSetViewportWithCount(dev, cmd, std::span(&viewport, 1));
+      vkw::CmdSetScissorWithCount(dev, cmd, std::span(&scissor, 1));
 
       const VkVertexInputBindingDescription2EXT binding2{
           .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
@@ -757,10 +745,7 @@ auto TestVertexInputModes() -> void {
            .format = VK_FORMAT_R32G32B32_SFLOAT,
            .offset = 8},
       }};
-      vkw::CmdSetVertexInput(dev, cmd,
-                             std::span<const VkVertexInputBindingDescription2EXT>(&binding2, 1),
-                             std::span<const VkVertexInputAttributeDescription2EXT>(
-                                 attributes2.data(), attributes2.size()));
+      vkw::CmdSetVertexInput(dev, cmd, std::span(&binding2, 1), std::span(attributes2));
     } else {
       vkw::CmdSetViewportScissor(dev, cmd, {.width = kExtent, .height = kExtent});
       vkw::CmdSetCullMode(dev, cmd, VK_CULL_MODE_NONE);
@@ -815,6 +800,85 @@ auto TestVertexInputModes() -> void {
   }
 }
 
+auto TestQueueSubmit() -> void {
+  PrintLine("test: queue submit helper");
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
+  const vkw::QueueInfo queue = dev.GraphicsQueue();
+  REQUIRE_TRUE(queue.queue != VK_NULL_HANDLE);
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(dev, queue.family_index));
+
+  const VkCommandBuffer cmd_a = pool.Allocate();
+  const VkCommandBuffer cmd_b = pool.Allocate();
+  REQUIRE_TRUE(cmd_a != VK_NULL_HANDLE);
+  REQUIRE_TRUE(cmd_b != VK_NULL_HANDLE);
+  const VkCommandBufferBeginInfo begin_info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  REQUIRE_TRUE(dev->vkBeginCommandBuffer(cmd_a, &begin_info) == VK_SUCCESS);
+  REQUIRE_TRUE(dev->vkEndCommandBuffer(cmd_a) == VK_SUCCESS);
+  REQUIRE_TRUE(dev->vkBeginCommandBuffer(cmd_b, &begin_info) == VK_SUCCESS);
+  REQUIRE_TRUE(dev->vkEndCommandBuffer(cmd_b) == VK_SUCCESS);
+
+  const VkSemaphore ready = vkw::CreateVkSemaphore(dev);
+  const VkSemaphore done = vkw::CreateVkSemaphore(dev);
+  REQUIRE_TRUE(ready != VK_NULL_HANDLE);
+  REQUIRE_TRUE(done != VK_NULL_HANDLE);
+  const VkFence fence = vkw::CreateVkFence(dev);
+  REQUIRE_TRUE(fence != VK_NULL_HANDLE);
+
+  const std::vector<VkCommandBufferSubmitInfo> commands_a = {
+      VkCommandBufferSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = cmd_a,
+      },
+  };
+  const std::vector<VkSemaphoreSubmitInfo> signals_a = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = ready,
+          .stageMask = vkw::stage::kAllCommands,
+      },
+  };
+  REQUIRE_OK(vkw::QueueSubmit2(dev, queue, {}, commands_a, signals_a, fence));
+  REQUIRE_OK(dev->vkWaitForFences(dev.Handle(), 1, &fence, VK_TRUE, UINT64_MAX));
+  REQUIRE_OK(dev->vkResetFences(dev.Handle(), 1, &fence));
+
+  // Wait `ready`, run cmd_b, signal `done`.
+  const std::vector<VkSemaphoreSubmitInfo> waits = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = ready,
+          .stageMask = vkw::stage::kAllCommands,
+      },
+  };
+  const std::vector<VkCommandBufferSubmitInfo> commands = {
+      VkCommandBufferSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = cmd_b,
+      },
+  };
+  const std::vector<VkSemaphoreSubmitInfo> signals = {
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = done,
+          .stageMask = vkw::stage::kAllCommands,
+      },
+  };
+  REQUIRE_OK(vkw::QueueSubmit2(dev, queue, waits, commands, signals, fence));
+  REQUIRE_OK(dev->vkWaitForFences(dev.Handle(), 1, &fence, VK_TRUE, UINT64_MAX));
+
+  dev->vkDestroyFence(dev.Handle(), fence, nullptr);
+  dev->vkDestroySemaphore(dev.Handle(), done, nullptr);
+  dev->vkDestroySemaphore(dev.Handle(), ready, nullptr);
+  REQUIRE_TRUE(dev->vkDeviceWaitIdle(dev.Handle()) == VK_SUCCESS);
+}
+
 auto TestFrameSync() -> void {
   PrintLine("test: timeline semaphore frame sync");
   vkw::Instance inst;
@@ -852,12 +916,7 @@ auto TestFrameSync() -> void {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = cmd,
     };
-    const VkSubmitInfo2 submit_info{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmd_info,
-    };
-    return sync.Submit(slot, value, queue, submit_info);
+    return sync.Submit(slot, value, queue, {}, std::span(&cmd_info, 1));
   };
 
   const std::uint64_t first = sync.BeginFrame(0);
@@ -1119,9 +1178,9 @@ auto TestSpecializationConstants() -> void {
       .offset = 0,
       .size = 2,
   };
-  REQUIRE_TRUE(!reflection.ValidateSpecialization(
-      VK_SHADER_STAGE_VERTEX_BIT, std::span<const VkSpecializationMapEntry>(&wrong_size, 1),
-      std::as_bytes(std::span(&override_offset, 1))));
+  REQUIRE_TRUE(!reflection.ValidateSpecialization(VK_SHADER_STAGE_VERTEX_BIT,
+                                                  std::span(&wrong_size, 1),
+                                                  std::as_bytes(std::span(&override_offset, 1))));
 
   const std::uint32_t unknown_value = 1;
   const VkSpecializationMapEntry unknown_constant{
@@ -1129,9 +1188,9 @@ auto TestSpecializationConstants() -> void {
       .offset = 0,
       .size = 4,
   };
-  REQUIRE_TRUE(!reflection.ValidateSpecialization(
-      VK_SHADER_STAGE_VERTEX_BIT, std::span<const VkSpecializationMapEntry>(&unknown_constant, 1),
-      std::as_bytes(std::span(&unknown_value, 1))));
+  REQUIRE_TRUE(!reflection.ValidateSpecialization(VK_SHADER_STAGE_VERTEX_BIT,
+                                                  std::span(&unknown_constant, 1),
+                                                  std::as_bytes(std::span(&unknown_value, 1))));
 }
 
 auto TestMultipleDevices() -> void {
@@ -1216,6 +1275,7 @@ auto main() -> int {
   TestComputeBda();
   TestOffscreenGraphics();
   TestVertexInputModes();
+  TestQueueSubmit();
   TestFrameSync();
   TestDeviceQueueSelection();
   TestMultipleDevices();

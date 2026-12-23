@@ -1,5 +1,6 @@
 #include "vkw/Commands.hpp"
 
+#include <span>
 #include <utility>
 
 #include "vkw/Assert.hpp"
@@ -89,17 +90,14 @@ auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &poo
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
       .commandBuffer = cmd,
   };
-  const VkSubmitInfo2 submit_info{
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &cmd_info,
-  };
-  VkResult result = dev->vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
+  VkResult result = QueueSubmit2(dev, queue, {}, std::span(&cmd_info, 1), {}, fence);
   if (result == VK_SUCCESS) {
     result = dev->vkWaitForFences(dev.Handle(), 1, &fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+      ReportError(dev, "ImmediateSubmit vkWaitForFences failed ({})", VkResultName(result));
+    }
   }
   if (result != VK_SUCCESS) {
-    ReportError(dev, "ImmediateSubmit failed ({})", VkResultName(result));
     static_cast<void>(dev->vkResetCommandBuffer(cmd, 0));
     return result;
   }
