@@ -237,6 +237,6 @@ auto main(int argc, char **argv) -> int {
   }
 
   const bool ok = Run(dev, surface, window, max_frames);
-  inst.InstTable().vkDestroySurfaceKHR(inst.Handle(), surface, nullptr);
+  inst->vkDestroySurfaceKHR(inst.Handle(), surface, nullptr);
   return ok ? 0 : 1;
 }

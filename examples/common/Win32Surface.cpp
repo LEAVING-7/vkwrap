@@ -13,7 +13,7 @@ auto CreateWin32Surface(const Instance &inst, const Win32Window &window) -> VkSu
   };
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   if (const VkResult result =
-          inst.InstTable().vkCreateWin32SurfaceKHR(inst.Handle(), &info, nullptr, &surface);
+          inst->vkCreateWin32SurfaceKHR(inst.Handle(), &info, nullptr, &surface);
       result != VK_SUCCESS) {
     ReportError(inst, "vkCreateWin32SurfaceKHR failed ({})", VkResultName(result));
     return VK_NULL_HANDLE;

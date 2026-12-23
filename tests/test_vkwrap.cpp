@@ -991,14 +991,12 @@ auto TestEnumerateVector() -> void {
   REQUIRE_TRUE(!instance_extensions.empty());
 
   std::vector<VkExtensionProperties> device_extensions;
-  REQUIRE_OK(vkw::EnumerateVector(device_extensions,
-                                  inst.InstTable().vkEnumerateDeviceExtensionProperties,
+  REQUIRE_OK(vkw::EnumerateVector(device_extensions, inst->vkEnumerateDeviceExtensionProperties,
                                   dev.PhysicalDevice(), nullptr));
   REQUIRE_TRUE(!device_extensions.empty());
 
   std::vector<VkQueueFamilyProperties> queue_families;
-  REQUIRE_OK(vkw::EnumerateVector(queue_families,
-                                  inst.InstTable().vkGetPhysicalDeviceQueueFamilyProperties,
+  REQUIRE_OK(vkw::EnumerateVector(queue_families, inst->vkGetPhysicalDeviceQueueFamilyProperties,
                                   dev.PhysicalDevice()));
   REQUIRE_TRUE(queue_families.size() == dev.QueueFamilies().size());
 }

@@ -32,8 +32,7 @@ auto HasExtension(const std::vector<VkExtensionProperties> &available, const cha
 auto EnumerateDeviceExtensions(const ::vkw::Instance &inst, VkPhysicalDevice dev)
     -> std::vector<VkExtensionProperties> {
   std::vector<VkExtensionProperties> extensions;
-  VKW_ASSERT(EnumerateVector(extensions, inst.InstTable().vkEnumerateDeviceExtensionProperties, dev,
-                             nullptr)
+  VKW_ASSERT(EnumerateVector(extensions, inst->vkEnumerateDeviceExtensionProperties, dev, nullptr)
              == VK_SUCCESS);
   return extensions;
 }
@@ -41,9 +40,8 @@ auto EnumerateDeviceExtensions(const ::vkw::Instance &inst, VkPhysicalDevice dev
 auto EnumerateQueueFamilies(const ::vkw::Instance &inst, VkPhysicalDevice dev)
     -> std::vector<QueueFamilyInfo> {
   std::vector<VkQueueFamilyProperties> properties;
-  VKW_ASSERT(
-      EnumerateVector(properties, inst.InstTable().vkGetPhysicalDeviceQueueFamilyProperties, dev)
-      == VK_SUCCESS);
+  VKW_ASSERT(EnumerateVector(properties, inst->vkGetPhysicalDeviceQueueFamilyProperties, dev)
+             == VK_SUCCESS);
   std::vector<QueueFamilyInfo> families;
   families.reserve(properties.size());
   for (std::uint32_t i = 0; i < properties.size(); ++i) {
@@ -225,7 +223,7 @@ auto EvaluatePhysicalDevice(const ::vkw::Instance &inst, VkPhysicalDevice dev,
   VkPhysicalDeviceProperties2 properties2{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
   };
-  inst.InstTable().vkGetPhysicalDeviceProperties2(dev, &properties2);
+  inst->vkGetPhysicalDeviceProperties2(dev, &properties2);
   const VkPhysicalDeviceProperties &properties = properties2.properties;
   if (properties.apiVersion < VK_API_VERSION_1_4) {
     reason = std::format("{} reports Vulkan {}.{}.{}", properties.deviceName,
@@ -263,7 +261,7 @@ auto EvaluatePhysicalDevice(const ::vkw::Instance &inst, VkPhysicalDevice dev,
   FeatureChain features;
   InitFeatureChain(features, has_vertex_input_extension, has_shader_module_identifier_extension,
                    extra_features);
-  inst.InstTable().vkGetPhysicalDeviceFeatures2(dev, &features.base);
+  inst->vkGetPhysicalDeviceFeatures2(dev, &features.base);
   if (const char *missing_feature = FindMissingRequiredFeature(features);
       missing_feature != nullptr) {
     reason = std::format("{} lacks required feature {}", properties.deviceName, missing_feature);
@@ -294,7 +292,7 @@ auto EvaluatePhysicalDevice(const ::vkw::Instance &inst, VkPhysicalDevice dev,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
         .pNext = &identifier_properties,
     };
-    inst.InstTable().vkGetPhysicalDeviceProperties2(dev, &identifier_properties2);
+    inst->vkGetPhysicalDeviceProperties2(dev, &identifier_properties2);
     std::memcpy(candidate.shader_module_identifier_algorithm_uuid.data(),
                 identifier_properties.shaderModuleIdentifierAlgorithmUUID, VK_UUID_SIZE);
   }

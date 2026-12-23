@@ -83,6 +83,12 @@ class Instance final {
     return inst_table_;
   }
 
+  // Convenience for raw calls: inst->vk... routed through this instance's table.
+  [[nodiscard]]
+  auto operator->() const -> const VolkInstanceTable * {
+    return &inst_table_;
+  }
+
   // True once the VkInstance exists; cleared by Shutdown().
   [[nodiscard]]
   explicit operator bool() const noexcept {
