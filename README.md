@@ -181,14 +181,16 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
 
 ### 依赖
 
-- Vulkan SDK 1.4（`VULKAN_SDK` 环境变量；使用其头文件、`glslangValidator`，
-  以及其中的 Volk、VMA 与 SPIRV-Reflect）：
+- Vulkan SDK 1.4（`VULKAN_SDK` 环境变量；核心库使用其头文件以及其中的
+  Volk、VMA 与 SPIRV-Reflect）：
   - Volk：`$VULKAN_SDK/Include/Volk/volk.h` 与 `volk.c`（动态加载 Vulkan 入口点）
   - VMA：`$VULKAN_SDK/Include/vma/vk_mem_alloc.h`（`src/VmaImpl.cpp` 编译实现）
   - SPIRV-Reflect：`$VULKAN_SDK/Source/SPIRV-Reflect/spirv_reflect.h` 与
     `spirv_reflect.c`（编译为静态库 `vkwrap_spirv_reflect`，供 `SpirvReflection` 使用）
   - CMake 会检查上述路径，可在配置时用 `VKWRAP_VOLK_INCLUDE_DIR` /
     `VKWRAP_VMA_INCLUDE_DIR` / `VKWRAP_SPIRV_REFLECT_DIR` 覆盖；找不到即报错
+- `glslangValidator`（仅当 `VKWRAP_BUILD_TESTS` 或 `VKWRAP_BUILD_EXAMPLES`
+  开启时需要，供测试/示例在配置后编译或嵌入 GLSL 着色器）
 - 示例专用第三方源码由 git submodule 管理（`.gitmodules` 中设置 `update = none`，
   默认不拉取；仅在 `VKWRAP_BUILD_EXAMPLES=ON` 时要求存在）：
   - `third_party/cgltf`（glTF/GLB 解析）
@@ -197,6 +199,35 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
     `examples/CMakeLists.txt` 暴露 `vkw::examples_glm` 并定义
     `GLM_FORCE_DEPTH_ZERO_TO_ONE` 以匹配 Vulkan 深度范围）
 - 无 Abseil、无独立日志模块、无窗口系统依赖（窗口/表面由使用方提供）
+
+### 作为其他项目的依赖（add_subdirectory / FetchContent）
+
+不提供 `install()` / `find_package(vkwrap)`；把 vkwrap 作为库依赖时只需源码树接入，
+不需要 `glslangValidator` 或示例 submodule：
+
+- 必需环境只有 Vulkan SDK 1.4 的头文件与 Volk / VMA / SPIRV-Reflect 源码
+  （`VULKAN_SDK` 环境变量，或配置期用 `VKWRAP_VOLK_INCLUDE_DIR` /
+  `VKWRAP_VMA_INCLUDE_DIR` / `VKWRAP_SPIRV_REFLECT_DIR` 覆盖）
+- `VKWRAP_BUILD_TESTS` / `VKWRAP_BUILD_EXAMPLES` 默认等于
+  `PROJECT_IS_TOP_LEVEL`：作为 add_subdirectory / FetchContent 子工程时默认 OFF，
+  在仓库顶层构建时默认 ON
+- 链接 `vkw::vkwrap` 即可，它会传递 C++23、头文件路径、`VK_NO_PROTOTYPES`
+  （Windows 下还包括 `VK_USE_PLATFORM_WIN32_KHR`）、VMA 头路径以及 volk /
+  SPIRV-Reflect 的链接依赖
+- 公共头文件需要 C++23；当前工具链策略为 Clang（MSVC ABI）、第一方代码关闭
+  exceptions / RTTI
+- CMake 命令示例：
+
+```cmake
+add_subdirectory(third_party/vkwrap)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE vkw::vkwrap)
+```
+
+使用 FetchContent 时同样直接 `FetchContent_MakeAvailable(vkwrap)` 后链接
+`vkw::vkwrap`。`ctest` 中的 `vkw_consumer_subproject` 会用独立的
+`add_subdirectory` 消费者工程验证上述默认行为和依赖传递。
 
 ## 目录结构
 
