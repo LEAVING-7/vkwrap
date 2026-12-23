@@ -430,8 +430,8 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
                 static_cast<unsigned>(stage));
     return false;
   }
-  const auto reflected_stage = static_cast<VkShaderStageFlags>(entry->shader_stage);
-  const auto requested_stage = static_cast<VkShaderStageFlags>(stage);
+  const VkShaderStageFlags reflected_stage = entry->shader_stage;
+  const VkShaderStageFlags requested_stage = stage;
   if ((reflected_stage & requested_stage) == 0) {
     ReportError("SPIR-V reflection: entry point '{}' has stage 0x{:X}, expected 0x{:X}",
                 entry_point, static_cast<unsigned>(reflected_stage),
@@ -526,7 +526,7 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
   }
 
   auto next_vertex_inputs = impl_->vertex_inputs;
-  if ((requested_stage & static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT)) != 0) {
+  if ((requested_stage & VK_SHADER_STAGE_VERTEX_BIT) != 0) {
     std::vector<SpvReflectInterfaceVariable *> raw_inputs;
     if (!EnumerateEntryPointInputVariables(module.value, entry_point, raw_inputs)) {
       return false;
@@ -752,7 +752,7 @@ auto SpirvReflection::SpecializationConstants() const
 auto SpirvReflection::SpecializationConstants(VkShaderStageFlagBits stage) const
     -> std::span<const ReflectedSpecializationConstant> {
   VKW_ASSERT(impl_ != nullptr);
-  const auto stage_flags = static_cast<VkShaderStageFlags>(stage);
+  const VkShaderStageFlags stage_flags = stage;
   const auto begin = std::lower_bound(
       impl_->specialization_constants.begin(), impl_->specialization_constants.end(), stage_flags,
       [](const ReflectedSpecializationConstant &constant, VkShaderStageFlags value) {
@@ -813,7 +813,7 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
       return false;
     }
     const ReflectedSpecializationConstant *found = nullptr;
-    const auto stage_flags = static_cast<VkShaderStageFlags>(stage);
+    const VkShaderStageFlags stage_flags = stage;
     for (const ReflectedSpecializationConstant &constant : impl_->specialization_constants) {
       if (constant.constant_id == entry.constantID && (constant.stage_flags & stage_flags) != 0) {
         found = &constant;

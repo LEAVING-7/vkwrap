@@ -59,8 +59,7 @@ auto EnumerateQueueFamilies(const ::vkw::Instance &inst, VkPhysicalDevice dev)
 auto NormalizeQueueRequests(std::span<const QueueRequest> requests) -> std::vector<QueueRequest> {
   if (requests.empty()) {
     return {QueueRequest{
-        .flags = static_cast<VkQueueFlags>(VK_QUEUE_GRAPHICS_BIT)
-                 | static_cast<VkQueueFlags>(VK_QUEUE_COMPUTE_BIT),
+        .flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
         .count = 1,
     }};
   }

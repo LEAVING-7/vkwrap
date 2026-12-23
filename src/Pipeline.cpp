@@ -290,10 +290,8 @@ auto GraphicsPipelineBuilder::Build(const Device &dev, GraphicsPipeline &out,
     attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    attachment.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT)
-                                | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT)
-                                | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT)
-                                | static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                                | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     default_blend_attachments.assign(color_formats_.size(), attachment);
     blend_attachments = &default_blend_attachments;
   }

@@ -92,29 +92,46 @@ auto HandleToUint64(T handle) -> std::uint64_t {
 
 }  // namespace detail
 
-// Submits a debug message through vkSubmitDebugUtilsMessageEXT when a
-// instance/device is supplied; the contextless overload writes to stderr.
+// Application diagnostics outlet, set at instance creation through
+// InstanceCreateInfo::diagnostic_sink and stored in the Instance. All
+// framework diagnostics route through it: instance/device-scoped reports
+// invoke the owning instance's callback directly, and the debug messenger
+// forwards validation-layer messages to the same callback. Framework
+// reports never use vkSubmitDebugUtilsMessageEXT. Reports without an
+// instance, or when no callback is registered, are dropped. The callback
+// must stay valid until Instance::Shutdown() and should format/log
+// synchronously (it may be invoked from validation-layer threads).
+struct DiagnosticSink {
+  using Callback = void (*)(void *user_data, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                            VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
+  Callback callback = nullptr;
+  void *user_data = nullptr;
+};
+
+// Routes one message to the instance's DiagnosticSink callback. A null
+// `inst`, or an instance without a callback, drops the message.
 // `message` must be null-terminated.
-void SubmitDebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
-void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
+// Device convenience: forwards to the owning instance (or the contextless
+// fallback when the device is invalid). Kept as a non-template so that
+// ReportError(dev, ...) leaves Device incomplete at instantiation sites.
 void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
 
-// Formats an error / warning and submits it through vkSubmitDebugUtilsMessageEXT
-// (or stderr without an instance/device).
+// Formats an error / warning and submits it through SubmitDebugMessage
+// (dropped when no instance/callback is available).
 template <typename... Args>
 void ReportError(std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+  SubmitDebugMessage(nullptr, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
 template <typename... Args>
 void ReportError(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+  SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
@@ -128,14 +145,14 @@ void ReportError(const Device &dev, std::format_string<Args...> fmt, Args &&...a
 template <typename... Args>
 void ReportWarning(std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+  SubmitDebugMessage(nullptr, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
 template <typename... Args>
 void ReportWarning(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+  SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 

@@ -127,7 +127,7 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
   if (!host_image_copy_) {
     return false;
   }
-  if ((info.usage & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) != 0) {
+  if ((info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0) {
     return true;
   }
   if ((info.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0) {
@@ -136,10 +136,8 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
   // Only sampled / transfer images: host-copying device-written
   // (storage/attachment) images is avoided (some drivers stall on it).
   const VkImageUsageFlags excluded =
-      static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT)
-      | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-      | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
-      | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+      | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
   if ((info.usage & excluded) != 0) {
     return false;
   }
@@ -186,7 +184,7 @@ auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -
     return heaps;
   };
   VkImageCreateInfo with_host_transfer = info;
-  with_host_transfer.usage |= static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT);
+  with_host_transfer.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
   const std::uint32_t plain_heaps = count_device_local_heaps(info);
   const std::uint32_t host_heaps = count_device_local_heaps(with_host_transfer);
   return (plain_heaps & ~host_heaps) == 0;
@@ -197,9 +195,7 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
   VKW_ASSERT(dev_ != nullptr);
   VKW_ASSERT(desc.size > 0);
   VKW_ASSERT(desc.sharing_mode != VK_SHARING_MODE_CONCURRENT || !desc.queue_families.empty());
-  const bool wants_address =
-      (desc.usage & static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT))
-      != 0;
+  const bool wants_address = (desc.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) != 0;
   const VkBufferUsageFlags2CreateInfo usage_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
       .usage = desc.usage,
@@ -244,7 +240,7 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
   VKW_ASSERT(allocator_ != nullptr);
   VkImageCreateInfo create_info = info;
   if (ShouldEnableHostImageCopy(info)) {
-    create_info.usage |= static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT);
+    create_info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
   }
   const VmaAllocationCreateInfo alloc_info{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
   VkImage image = VK_NULL_HANDLE;
@@ -383,7 +379,7 @@ auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, VkI
 auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, const Image &image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout) -> VkResult {
-  if ((image.Usage() & static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) == 0) {
+  if ((image.Usage() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0) {
     ReportError(dev, "UploadImageDataHostCopy: image lacks VK_IMAGE_USAGE_HOST_TRANSFER_BIT");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
@@ -475,7 +471,7 @@ auto Uploader::UploadBuffer(Allocator &allocator, VkBufferUsageFlags2 usage,
   VKW_ASSERT(staging.Write(data));
   Buffer buffer = allocator.CreateBuffer(BufferDesc{
       .size = data.size(),
-      .usage = usage | static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_DST_BIT),
+      .usage = usage | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT,
   });
   if (buffer.Handle() == VK_NULL_HANDLE) {
     return Buffer{};
@@ -605,8 +601,8 @@ auto GenerateMipmaps(const ::vkw::Device &dev, Uploader &uploader, const Image &
   }
 
   VKW_ASSERT(initial_layout != VK_IMAGE_LAYOUT_UNDEFINED);
-  const auto required_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
-                              | static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  const VkImageUsageFlags required_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   VKW_ASSERT((image.Usage() & required_usage) == required_usage);
   VKW_ASSERT(image.Samples() == VK_SAMPLE_COUNT_1_BIT);
 
@@ -615,11 +611,10 @@ auto GenerateMipmaps(const ::vkw::Device &dev, Uploader &uploader, const Image &
                                                       &properties);
   const auto features = image.Tiling() == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures
                                                                  : properties.optimalTilingFeatures;
-  auto required_features = static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_SRC_BIT)
-                           | static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_BLIT_DST_BIT);
+  VkFormatFeatureFlags required_features =
+      VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
   if (filter == VK_FILTER_LINEAR) {
-    required_features |=
-        static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    required_features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
   }
   if ((features & required_features) != required_features) {
     ReportError(dev, "GenerateMipmaps: image format {} does not support required blit features",

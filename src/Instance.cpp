@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <format>
 #include <mutex>
@@ -53,20 +52,13 @@ auto HasLayerExtension(const char *layer_name, const char *extension_name) -> bo
 }
 
 VKAPI_ATTR auto VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                                         VkDebugUtilsMessageTypeFlagsEXT /*type*/,
+                                         VkDebugUtilsMessageTypeFlagsEXT type,
                                          const VkDebugUtilsMessengerCallbackDataEXT *data,
-                                         void * /*user_data*/) -> VkBool32 {
+                                         void *user_data) -> VkBool32 {
   const char *message = data != nullptr && data->pMessage != nullptr ? data->pMessage : "(null)";
-  const char *id =
-      data != nullptr && data->pMessageIdName != nullptr ? data->pMessageIdName : "debug";
-  if ((static_cast<std::uint32_t>(severity)
-       & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT))
-      != 0) {
-    std::fprintf(stderr, "VK[%s] %s\n", id, message);
-  } else if ((static_cast<std::uint32_t>(severity)
-              & static_cast<std::uint32_t>(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT))
-             != 0) {
-    std::fprintf(stderr, "VK[%s] %s\n", id, message);
+  if (const auto *sink = static_cast<const DiagnosticSink *>(user_data);
+      sink != nullptr && sink->callback != nullptr) {
+    sink->callback(sink->user_data, severity, type, message);
   }
   return VK_FALSE;
 }
@@ -202,9 +194,12 @@ Instance::~Instance() { Shutdown(); }
 
 auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
   Shutdown();
+  // Stored first so even pre-instance-creation failures in this function
+  // (reported through the *this overloads below) reach the application.
+  diagnostic_sink_ = create_info.diagnostic_sink;
   VkResult result = detail::EnsureVolkInitialized();
   if (result != VK_SUCCESS) {
-    ReportError("volkInitialize failed ({})", VkResultName(result));
+    ReportError(*this, "volkInitialize failed ({})", VkResultName(result));
     return result;
   }
 
@@ -213,8 +208,9 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
     VKW_ASSERT(vkEnumerateInstanceVersion(&loader_version) == VK_SUCCESS);
   }
   if (loader_version < VK_API_VERSION_1_4) {
-    ReportError("Vulkan 1.4 loader required, found {}.{}.{}", VK_VERSION_MAJOR(loader_version),
-                VK_VERSION_MINOR(loader_version), VK_VERSION_PATCH(loader_version));
+    ReportError(*this, "Vulkan 1.4 loader required, found {}.{}.{}",
+                VK_VERSION_MAJOR(loader_version), VK_VERSION_MINOR(loader_version),
+                VK_VERSION_PATCH(loader_version));
     return VK_ERROR_INCOMPATIBLE_DRIVER;
   }
   api_version_ = VK_API_VERSION_1_4;
@@ -225,7 +221,7 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
   for (const char *name : create_info.instance_extensions) {
     VKW_ASSERT(name != nullptr);
     if (!HasExtension(available_extensions, name)) {
-      ReportError("instance extension {} is not available", name);
+      ReportError(*this, "instance extension {} is not available", name);
       return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     instance_extensions.push_back(name);
@@ -249,7 +245,7 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
     if (HasLayer(kValidationLayerName)) {
       instance_layers.push_back(kValidationLayerName);
     } else {
-      ReportWarning("validation layer {} not installed; running without validation",
+      ReportWarning(*this, "validation layer {} not installed; running without validation",
                     kValidationLayerName);
       validation_requested = false;
     }
@@ -257,7 +253,7 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
   for (const char *name : create_info.instance_layers) {
     VKW_ASSERT(name != nullptr);
     if (!HasLayer(name)) {
-      ReportError("instance layer {} is not installed", name);
+      ReportError(*this, "instance layer {} is not installed", name);
       return VK_ERROR_LAYER_NOT_PRESENT;
     }
     const bool already_enabled = std::any_of(
@@ -279,7 +275,7 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
     }
   }
   if (!create_info.layer_settings.empty() && !layer_settings_available) {
-    ReportError("VK_EXT_layer_settings is not available for the requested instance layers");
+    ReportError(*this, "VK_EXT_layer_settings is not available for the requested instance layers");
     return VK_ERROR_EXTENSION_NOT_PRESENT;
   }
   const bool use_layer_settings =
@@ -338,7 +334,7 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
   if (const VkResult create_result = vkCreateInstance(&inst_info, nullptr, &inst_);
       create_result != VK_SUCCESS) {
     inst_ = VK_NULL_HANDLE;
-    ReportError("vkCreateInstance failed ({})", VkResultName(create_result));
+    ReportError(*this, "vkCreateInstance failed ({})", VkResultName(create_result));
     return create_result;
   }
   detail::LoadInstanceTable(&inst_table_, inst_);
@@ -353,24 +349,20 @@ auto Instance::Init(const InstanceCreateInfo &create_info) -> VkResult {
   if (debug_utils_available && inst_table_.vkCreateDebugUtilsMessengerEXT != nullptr) {
     const VkDebugUtilsMessengerCreateInfoEXT messenger_info{
         .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-        .messageSeverity = static_cast<VkDebugUtilsMessageSeverityFlagsEXT>(
-                               VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
-                           | static_cast<VkDebugUtilsMessageSeverityFlagsEXT>(
-                               VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT),
-        .messageType = static_cast<VkDebugUtilsMessageTypeFlagsEXT>(
-                           VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT)
-                       | static_cast<VkDebugUtilsMessageTypeFlagsEXT>(
-                           VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT)
-                       | static_cast<VkDebugUtilsMessageTypeFlagsEXT>(
-                           VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT),
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
+                           | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
+                       | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
+                       | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
         .pfnUserCallback = DebugCallback,
+        .pUserData = &diagnostic_sink_,
     };
     if (const VkResult messenger_result = inst_table_.vkCreateDebugUtilsMessengerEXT(
             inst_, &messenger_info, nullptr, &debug_messenger_);
         messenger_result != VK_SUCCESS) {
       debug_messenger_ = VK_NULL_HANDLE;
-      std::fprintf(stderr, "[vkw][warn] vkCreateDebugUtilsMessengerEXT failed (%s)\n",
-                   VkResultName(messenger_result));
+      ReportWarning(*this, "vkCreateDebugUtilsMessengerEXT failed ({})",
+                    VkResultName(messenger_result));
     }
   }
   return VK_SUCCESS;
@@ -382,6 +374,7 @@ void Instance::Shutdown() {
     inst_table_.vkDestroyDebugUtilsMessengerEXT(inst_, debug_messenger_, nullptr);
   }
   debug_messenger_ = VK_NULL_HANDLE;
+  diagnostic_sink_ = {};
   if (inst_ != VK_NULL_HANDLE) {
     if (inst_table_.vkDestroyInstance != nullptr) {
       inst_table_.vkDestroyInstance(inst_, nullptr);

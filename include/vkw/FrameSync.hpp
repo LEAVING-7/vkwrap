@@ -29,7 +29,7 @@ class FrameSync final {
 
   // Waits until the previous submission in `slot` completed on the GPU and
   // returns the timeline value to signal for the next submission in that slot.
-  // Returns 0 on failure (the error is reported through vkSubmitDebugUtilsMessageEXT).
+  // Returns 0 on failure (the error is reported through ReportError / the diagnostic sink).
   auto BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns = UINT64_MAX) -> std::uint64_t;
 
   // Submits through QueueSubmit2, appending a timeline signal with `value`

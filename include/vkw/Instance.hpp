@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "vkw/Common.hpp"
+#include "vkw/DebugUtils.hpp"
 
 #include <volk.h>
 
@@ -39,6 +40,10 @@ struct InstanceCreateInfo {
   // Extra VK_EXT_layer_settings entries. Instance provisions the extension and
   // chains them together with its validation layer settings.
   std::span<const LayerSetting> layer_settings;
+  // Optional application diagnostics outlet (framework errors/warnings with
+  // an instance/device context, plus forwarded debug-messenger messages).
+  // Null callback keeps the default debug-utils/stderr routing.
+  DiagnosticSink diagnostic_sink;
 };
 
 namespace detail {
@@ -106,6 +111,12 @@ class Instance final {
     return validation_enabled_;
   }
 
+  // Diagnostics outlet supplied at Init() (empty when none was given).
+  [[nodiscard]]
+  auto Diagnostics() const -> const DiagnosticSink & {
+    return diagnostic_sink_;
+  }
+
   [[nodiscard]]
   auto HasInstExtension(const char *name) const -> bool;
 
@@ -117,6 +128,7 @@ class Instance final {
  private:
   VkInstance inst_ = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
+  DiagnosticSink diagnostic_sink_;
   VolkInstanceTable inst_table_{};
   std::uint32_t api_version_ = 0;
   bool validation_enabled_ = false;

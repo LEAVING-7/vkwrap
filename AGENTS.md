@@ -164,14 +164,15 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   真正可能由运行环境、资源或着色器导致的失败（instance/device/swapchain 创建、
   acquire/present、queue submit/wait、管线编译、VMA 分配、host image copy、模型加载等）
   仍通过 `ReportError` + `VkResult` / 空句柄返回。
-- 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后调用
-  **`vkSubmitDebugUtilsMessageEXT`** 提交给 Vulkan（传入调试工具 / 验证层 / RenderDoc）；
-  `Instance` 注册的 debug messenger 回调会把它打印到 stderr。
-  在没有 `VkInstance` 或 `VK_EXT_debug_utils` 的极早期阶段自动回退到 stderr。
+- 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后只走诊断回调
+  （`InstanceCreateInfo::diagnostic_sink`，存在实例上，有上下文时直接在该实例上调回调），
+  不再调用 `vkSubmitDebugUtilsMessageEXT`、也没有 stderr 回退；无实例上下文的报错
+  （如 SPIR-V 反射）与未注册回调的实例消息直接丢弃。验证层消息仍经 `Instance` 注册的
+  debug messenger 回调转发到同一 sink。
   框架本身不包含独立的日志模块 / 头文件。
 - Debug 构建默认开启 `VK_LAYER_KHRONOS_validation` 与
-  `VK_EXT_layer_settings` 配置；`VK_EXT_debug_utils` 可用时始终创建 messenger
-  （即使关闭验证层，框架上报的错误也能被看到）。
+  `VK_EXT_layer_settings` 配置；`VK_EXT_debug_utils` 可用时始终创建 messenger，
+  验证消息与框架上报错误都汇入实例的诊断回调。
 - `ReportError` 内部使用 `std::format`；`VkResultName` 使用 SDK 的
   `vulkan/vk_enum_string_helper.h`（`string_VkResult`），不手写枚举名表。
 
@@ -404,7 +405,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 | `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `SpirvReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit`（接收 waits/commands/signals spans，追加时间线信号）/ `Wait`；`SlotValue` 查询。 |
-| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经 `vkSubmitDebugUtilsMessageEXT`）。 |
+| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经实例诊断回调 sink）。 |
 
 ## 备注
 
