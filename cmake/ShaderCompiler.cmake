@@ -31,12 +31,16 @@ function(vkwrap_embed_spirv target generated_dir)
         get_filename_component(shader_name "${shader}" NAME)
         string(REPLACE "." "_" symbol "${shader_name}")
         set(out "${generated_dir}/${symbol}_spv.h")
+        set(dep "${out}.d")
         add_custom_command(
             OUTPUT "${out}"
             COMMAND "${VKWRAP_GLSLANG_VALIDATOR}" -V --target-env vulkan1.4
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}"
+                    --depfile "${dep}"
                     --vn "${symbol}_spv"
                     -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/${shader}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${shader}" "${VKWRAP_GLSLANG_VALIDATOR}"
+            DEPFILE "${dep}"
             COMMENT "SPIR-V header ${shader_name}"
             VERBATIM)
         list(APPEND outputs "${out}")

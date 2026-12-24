@@ -150,6 +150,10 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
       capabilities.maxImageCount == 0 ? preferred_images : capabilities.maxImageCount;
   const std::uint32_t min_image_count = std::min(preferred_images, max_images);
 
+  VkImageUsageFlags image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if ((capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) {
+    image_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  }
   const VkSwapchainCreateInfoKHR create_info{
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
       .surface = surface_,
@@ -158,7 +162,7 @@ auto Swapchain::InitResources(VkExtent2D window_extent, bool vsync) -> VkResult 
       .imageColorSpace = surface_format.colorSpace,
       .imageExtent = extent,
       .imageArrayLayers = 1,
-      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .imageUsage = image_usage,
       .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .preTransform = capabilities.currentTransform,
       .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
