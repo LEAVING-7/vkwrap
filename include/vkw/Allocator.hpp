@@ -371,6 +371,47 @@ struct BufferDesc {
   std::span<const std::uint32_t> queue_families;
 };
 
+// Convenience constructors for common single-layer 2D images and views.
+// The returned descriptions can be passed directly to Allocator::CreateImage /
+// CreateImageView: optimal tiling, one array layer, explicit initial layout.
+inline auto MakeImageCreateInfo2D(VkFormat format, VkExtent2D extent, VkImageUsageFlags usage,
+                                  std::uint32_t mip_levels = 1,
+                                  VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                                  VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED)
+    -> VkImageCreateInfo {
+  return VkImageCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = {.width = extent.width, .height = extent.height, .depth = 1},
+      .mipLevels = mip_levels,
+      .arrayLayers = 1,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+      .initialLayout = initial_layout,
+  };
+}
+
+inline auto MakeImageViewCreateInfo2D(VkImage image, VkFormat format, VkImageAspectFlags aspect,
+                                      std::uint32_t mip_levels = 1,
+                                      std::uint32_t base_mip_level = 0) -> VkImageViewCreateInfo {
+  return VkImageViewCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = format,
+      .subresourceRange =
+          {
+              .aspectMask = aspect,
+              .baseMipLevel = base_mip_level,
+              .levelCount = mip_levels,
+              .baseArrayLayer = 0,
+              .layerCount = 1,
+          },
+  };
+}
+
 // Owns the VmaAllocator created against the Device and provides the
 // resource factories so Buffer/Image/ImageView/Sampler never need to know how
 // they were created.
