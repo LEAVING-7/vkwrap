@@ -140,6 +140,67 @@ inline auto QueueSubmit2(const Device &dev, const QueueInfo &queue,
 }
 
 // ---------------------------------------------------------------------------
+// Common Vulkan struct helpers.
+// ---------------------------------------------------------------------------
+
+inline auto MakeImageSubresourceRange(VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                      std::uint32_t base_mip = 0, std::uint32_t mip_count = 1,
+                                      std::uint32_t base_layer = 0, std::uint32_t layer_count = 1)
+    -> VkImageSubresourceRange {
+  return VkImageSubresourceRange{
+      .aspectMask = aspect,
+      .baseMipLevel = base_mip,
+      .levelCount = mip_count,
+      .baseArrayLayer = base_layer,
+      .layerCount = layer_count,
+  };
+}
+
+inline auto MakeImageSubresourceLayers(VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                       std::uint32_t mip_level = 0, std::uint32_t base_layer = 0,
+                                       std::uint32_t layer_count = 1) -> VkImageSubresourceLayers {
+  return VkImageSubresourceLayers{
+      .aspectMask = aspect,
+      .mipLevel = mip_level,
+      .baseArrayLayer = base_layer,
+      .layerCount = layer_count,
+  };
+}
+
+inline auto MakeClearColorValue(float red, float green, float blue, float alpha = 1.0F)
+    -> VkClearColorValue {
+  return VkClearColorValue{.float32 = {red, green, blue, alpha}};
+}
+
+inline auto MakeImageCopy(VkExtent2D extent,
+                          VkImageSubresourceLayers src_layers = MakeImageSubresourceLayers(),
+                          VkImageSubresourceLayers dst_layers = MakeImageSubresourceLayers(),
+                          VkOffset3D src_offset = {}, VkOffset3D dst_offset = {}) -> VkImageCopy {
+  return VkImageCopy{
+      .srcSubresource = src_layers,
+      .srcOffset = src_offset,
+      .dstSubresource = dst_layers,
+      .dstOffset = dst_offset,
+      .extent = {extent.width, extent.height, 1},
+  };
+}
+
+inline auto MakeBufferImageCopy(
+    VkExtent2D extent, VkImageSubresourceLayers image_subresource = MakeImageSubresourceLayers(),
+    VkOffset3D image_offset = {}, VkDeviceSize buffer_offset = 0,
+    std::uint32_t buffer_row_length = 0, std::uint32_t buffer_image_height = 0)
+    -> VkBufferImageCopy {
+  return VkBufferImageCopy{
+      .bufferOffset = buffer_offset,
+      .bufferRowLength = buffer_row_length,
+      .bufferImageHeight = buffer_image_height,
+      .imageSubresource = image_subresource,
+      .imageOffset = image_offset,
+      .imageExtent = {extent.width, extent.height, 1},
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Dynamic rendering helpers (no render passes / framebuffers).
 // ---------------------------------------------------------------------------
 

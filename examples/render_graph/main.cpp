@@ -121,14 +121,8 @@ auto main() -> int {
                         .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     });
     pass.Record([&](vkw::PassContext &ctx) {
-      const VkClearColorValue color{.float32 = {0.25F, 0.5F, 0.75F, 1.0F}};
-      const VkImageSubresourceRange range{
-          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-          .baseMipLevel = 0,
-          .levelCount = 1,
-          .baseArrayLayer = 0,
-          .layerCount = 1,
-      };
+      const VkClearColorValue color = vkw::MakeClearColorValue(0.25F, 0.5F, 0.75F, 1.0F);
+      const VkImageSubresourceRange range = vkw::MakeImageSubresourceRange();
       ctx.Device()->vkCmdClearColorImage(ctx.Cmd(), ctx.Image(hdr),
                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     });
@@ -146,25 +140,7 @@ auto main() -> int {
                            .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        });
     pass.Record([&](vkw::PassContext &ctx) {
-      const VkImageCopy region{
-          .srcSubresource =
-              {
-                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                  .mipLevel = 0,
-                  .baseArrayLayer = 0,
-                  .layerCount = 1,
-              },
-          .srcOffset = {0, 0, 0},
-          .dstSubresource =
-              {
-                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                  .mipLevel = 0,
-                  .baseArrayLayer = 0,
-                  .layerCount = 1,
-              },
-          .dstOffset = {0, 0, 0},
-          .extent = {kExtent.width, kExtent.height, 1},
-      };
+      const VkImageCopy region = vkw::MakeImageCopy(kExtent);
       ctx.Device()->vkCmdCopyImage(ctx.Cmd(), ctx.Image(hdr), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    ctx.Image(output), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                                    &region);
@@ -182,20 +158,7 @@ auto main() -> int {
                                     .access = vkw::access::kTransferWrite,
                                 });
     pass.Record([&](vkw::PassContext &ctx) {
-      const VkBufferImageCopy region{
-          .bufferOffset = 0,
-          .bufferRowLength = 0,
-          .bufferImageHeight = 0,
-          .imageSubresource =
-              {
-                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                  .mipLevel = 0,
-                  .baseArrayLayer = 0,
-                  .layerCount = 1,
-              },
-          .imageOffset = {0, 0, 0},
-          .imageExtent = {kExtent.width, kExtent.height, 1},
-      };
+      const VkBufferImageCopy region = vkw::MakeBufferImageCopy(kExtent);
       ctx.Device()->vkCmdCopyImageToBuffer(ctx.Cmd(), ctx.Image(output),
                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                            ctx.Buffer(readback_handle), 1, &region);

@@ -1542,14 +1542,9 @@ struct RenderGraphImpl {
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = slot.image,
-            .subresourceRange =
-                {
-                    .aspectMask = slot.image_desc.aspect,
-                    .baseMipLevel = barrier.range.base_mip,
-                    .levelCount = barrier.range.mip_count,
-                    .baseArrayLayer = barrier.range.base_layer,
-                    .layerCount = barrier.range.layer_count,
-                },
+            .subresourceRange = MakeImageSubresourceRange(
+                slot.image_desc.aspect, barrier.range.base_mip, barrier.range.mip_count,
+                barrier.range.base_layer, barrier.range.layer_count),
         });
       } else {
         if (slot.buffer == VK_NULL_HANDLE) {
