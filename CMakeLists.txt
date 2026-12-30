@@ -127,6 +127,7 @@ add_library(vkwrap STATIC
     src/Swapchain.cpp
     src/FrameSync.cpp
     src/Pipeline.cpp
+    src/RenderGraph.cpp
     src/VmaImpl.cpp
 )
 add_library(vkw::vkwrap ALIAS vkwrap)

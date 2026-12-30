@@ -1,10 +1,19 @@
+# Headless example that only needs Vulkan / vkw (no glTF or window assets).
+add_executable(vkw_render_graph render_graph/main.cpp)
+target_link_libraries(vkw_render_graph PRIVATE vkw::vkwrap)
+vkwrap_apply_options(vkw_render_graph)
+if(VKWRAP_BUILD_TESTS)
+    add_test(NAME vkw_render_graph COMMAND vkw_render_graph)
+endif()
+
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/cgltf/cgltf.h"
    OR NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/stb/stb_image.h"
    OR NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/glm/glm/glm.hpp")
-    message(FATAL_ERROR
-        "Example dependencies are not initialized. Run:\n"
+    message(WARNING
+        "Example dependencies are not initialized; skipping window/glTF examples. Run:\n"
         "  git submodule update --init --recursive --checkout "
         "third_party/cgltf third_party/stb third_party/glm")
+    return()
 endif()
 
 add_library(vkw_examples_glm INTERFACE)
