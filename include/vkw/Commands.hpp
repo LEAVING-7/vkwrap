@@ -207,6 +207,29 @@ inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkExtent2D
 inline void CmdEndRendering(const Device &dev, VkCommandBuffer cmd) { dev->vkCmdEndRendering(cmd); }
 
 // ---------------------------------------------------------------------------
+// Command buffer recording helpers.
+// ---------------------------------------------------------------------------
+
+inline void CmdResetCommandBuffer(const Device &dev, VkCommandBuffer cmd,
+                                  VkCommandBufferResetFlags flags = 0) {
+  VKW_ASSERT(dev->vkResetCommandBuffer(cmd, flags) == VK_SUCCESS);
+}
+
+inline void CmdBeginCommandBuffer(
+    const Device &dev, VkCommandBuffer cmd,
+    VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+  const VkCommandBufferBeginInfo info{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = flags,
+  };
+  VKW_ASSERT(dev->vkBeginCommandBuffer(cmd, &info) == VK_SUCCESS);
+}
+
+inline void CmdEndCommandBuffer(const Device &dev, VkCommandBuffer cmd) {
+  VKW_ASSERT(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
+}
+
+// ---------------------------------------------------------------------------
 // Synchronization helpers (synchronization2, Vulkan 1.3 core).
 // ---------------------------------------------------------------------------
 
@@ -386,6 +409,11 @@ inline void CmdBindPipeline(const Device &dev, VkCommandBuffer cmd, VkPipelineBi
   dev->vkCmdBindPipeline(cmd, bind_point, pipeline);
 }
 
+inline void CmdFillBuffer(const Device &dev, VkCommandBuffer cmd, VkBuffer buffer,
+                          VkDeviceSize offset, VkDeviceSize size, std::uint32_t data) {
+  dev->vkCmdFillBuffer(cmd, buffer, offset, size, data);
+}
+
 inline void CmdDraw(const Device &dev, VkCommandBuffer cmd, std::uint32_t vertex_count,
                     std::uint32_t instance_count = 1, std::uint32_t first_vertex = 0,
                     std::uint32_t first_instance = 0) {
@@ -397,6 +425,14 @@ inline void CmdDrawIndexed(const Device &dev, VkCommandBuffer cmd, std::uint32_t
                            std::int32_t vertex_offset = 0, std::uint32_t first_instance = 0) {
   dev->vkCmdDrawIndexed(cmd, index_count, instance_count, first_index, vertex_offset,
                         first_instance);
+}
+
+inline void CmdDrawIndexedIndirectCount(const Device &dev, VkCommandBuffer cmd, VkBuffer buffer,
+                                        VkDeviceSize offset, VkBuffer count_buffer,
+                                        VkDeviceSize count_offset, std::uint32_t max_draw_count,
+                                        std::uint32_t stride) {
+  dev->vkCmdDrawIndexedIndirectCount(cmd, buffer, offset, count_buffer, count_offset,
+                                     max_draw_count, stride);
 }
 
 inline void CmdDispatch(const Device &dev, VkCommandBuffer cmd, std::uint32_t group_count_x,

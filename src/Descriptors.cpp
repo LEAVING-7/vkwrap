@@ -64,6 +64,149 @@ void DescriptorSet::Update(std::span<const VkWriteDescriptorSet> writes) const {
                                           writes.data(), 0, nullptr);
 }
 
+auto DescriptorSetLayoutBuilder::AddBinding(std::uint32_t binding, VkDescriptorType type,
+                                            VkShaderStageFlags stages,
+                                            std::uint32_t descriptor_count)
+    -> DescriptorSetLayoutBuilder & {
+  bindings_.push_back(VkDescriptorSetLayoutBinding{
+      .binding = binding,
+      .descriptorType = type,
+      .descriptorCount = descriptor_count,
+      .stageFlags = stages,
+  });
+  return *this;
+}
+
+auto DescriptorSetLayoutBuilder::AddBinding(const VkDescriptorSetLayoutBinding &binding)
+    -> DescriptorSetLayoutBuilder & {
+  bindings_.push_back(binding);
+  return *this;
+}
+
+auto DescriptorSetLayoutBuilder::Clear() -> DescriptorSetLayoutBuilder & {
+  bindings_.clear();
+  return *this;
+}
+
+auto DescriptorSetLayoutBuilder::Build(
+    const Device &dev, DescriptorSetLayout &out, VkDescriptorSetLayoutCreateFlags flags,
+    std::span<const VkDescriptorBindingFlags> binding_flags) const -> VkResult {
+  return out.Init(dev, bindings_, flags, binding_flags);
+}
+
+namespace {
+
+auto IsImageDescriptorType(VkDescriptorType type) -> bool {
+  return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+         || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || type == VK_DESCRIPTOR_TYPE_SAMPLER;
+}
+
+}  // namespace
+
+auto DescriptorWriter::SampledImage(std::uint32_t binding, VkImageView view, VkImageLayout layout)
+    -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .image = {.imageView = view, .imageLayout = layout},
+  });
+  return *this;
+}
+
+auto DescriptorWriter::StorageImage(std::uint32_t binding, VkImageView view, VkImageLayout layout)
+    -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .image = {.imageView = view, .imageLayout = layout},
+  });
+  return *this;
+}
+
+auto DescriptorWriter::CombinedImageSampler(std::uint32_t binding, VkImageView view,
+                                            VkSampler sampler, VkImageLayout layout)
+    -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .image = {.sampler = sampler, .imageView = view, .imageLayout = layout},
+  });
+  return *this;
+}
+
+auto DescriptorWriter::Sampler(std::uint32_t binding, VkSampler sampler) -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .image = {.sampler = sampler},
+  });
+  return *this;
+}
+
+auto DescriptorWriter::UniformBuffer(std::uint32_t binding, VkBuffer buffer, VkDeviceSize offset,
+                                     VkDeviceSize size) -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .buffer = {.buffer = buffer, .offset = offset, .range = size},
+  });
+  return *this;
+}
+
+auto DescriptorWriter::StorageBuffer(std::uint32_t binding, VkBuffer buffer, VkDeviceSize offset,
+                                     VkDeviceSize size) -> DescriptorWriter & {
+  entries_.push_back(Entry{
+      .binding = binding,
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .buffer = {.buffer = buffer, .offset = offset, .range = size},
+  });
+  return *this;
+}
+
+void DescriptorWriter::Clear() {
+  entries_.clear();
+  writes_.clear();
+}
+
+auto DescriptorWriter::Writes(VkDescriptorSet dst_set) const
+    -> std::span<const VkWriteDescriptorSet> {
+  writes_.clear();
+  writes_.reserve(entries_.size());
+  for (const Entry &entry : entries_) {
+    const bool image_type = IsImageDescriptorType(entry.type);
+    writes_.push_back(VkWriteDescriptorSet{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = dst_set,
+        .dstBinding = entry.binding,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = entry.type,
+        .pImageInfo = image_type ? &entry.image : nullptr,
+        .pBufferInfo = image_type ? nullptr : &entry.buffer,
+    });
+  }
+  return writes_;
+}
+
+void DescriptorWriter::Update(const DescriptorSet &set) const {
+  const auto writes = Writes(set.Handle());
+  if (!writes.empty()) {
+    set.Update(writes);
+  }
+}
+
+void DescriptorWriter::Push(const Device &dev, VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
+                            VkPipelineLayout layout, std::uint32_t set) const {
+  const auto writes = Writes(VK_NULL_HANDLE);
+  if (writes.empty()) {
+    return;
+  }
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(cmd != VK_NULL_HANDLE && layout != VK_NULL_HANDLE);
+  dev->vkCmdPushDescriptorSet(cmd, bind_point, layout, set,
+                              static_cast<std::uint32_t>(writes.size()), writes.data());
+}
+
 auto DescriptorPool::Init(const Device &dev, std::span<const VkDescriptorPoolSize> sizes,
                           std::uint32_t max_sets, VkDescriptorPoolCreateFlags flags) -> VkResult {
   VKW_ASSERT(static_cast<bool>(dev));

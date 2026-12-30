@@ -592,6 +592,32 @@ void Device::Shutdown() {
   properties_ = {};
 }
 
+void Device::WaitIdle() const {
+  if (dev_ != VK_NULL_HANDLE && dev_table_.vkDeviceWaitIdle != nullptr) {
+    VKW_ASSERT(dev_table_.vkDeviceWaitIdle(dev_) == VK_SUCCESS);
+  }
+}
+
+auto Device::FormatProperties(VkFormat format) const -> VkFormatProperties {
+  VkFormatProperties properties{};
+  if (inst_ != nullptr && physical_dev_ != VK_NULL_HANDLE) {
+    inst_->InstTable().vkGetPhysicalDeviceFormatProperties(physical_dev_, format, &properties);
+  }
+  return properties;
+}
+
+auto Device::SupportsFormatFeatures(VkFormat format, VkFormatFeatureFlags features) const -> bool {
+  return (FormatProperties(format).optimalTilingFeatures & features) == features;
+}
+
+auto Device::Features() const -> VkPhysicalDeviceFeatures {
+  VkPhysicalDeviceFeatures features{};
+  if (inst_ != nullptr && physical_dev_ != VK_NULL_HANDLE) {
+    inst_->InstTable().vkGetPhysicalDeviceFeatures(physical_dev_, &features);
+  }
+  return features;
+}
+
 auto Device::ValidationEnabled() const -> bool {
   return inst_ != nullptr && inst_->ValidationEnabled();
 }

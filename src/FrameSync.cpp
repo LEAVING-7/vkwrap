@@ -52,6 +52,18 @@ auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult 
   return result;
 }
 
+auto FrameSync::CompletedValue() const -> std::uint64_t {
+  if (dev_ == nullptr || timeline_ == VK_NULL_HANDLE) {
+    return 0;
+  }
+  std::uint64_t value = 0;
+  if (dev_->DevTable().vkGetSemaphoreCounterValue(dev_->Handle(), timeline_, &value)
+      != VK_SUCCESS) {
+    return 0;
+  }
+  return value;
+}
+
 auto FrameSync::BeginFrame(std::uint32_t slot, std::uint64_t timeout_ns) -> std::uint64_t {
   VKW_ASSERT(slot < slot_values_.size());
   if (const std::uint64_t previous = slot_values_[slot]; previous != 0) {

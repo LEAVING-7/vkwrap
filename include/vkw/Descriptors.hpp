@@ -174,6 +174,82 @@ class DescriptorPool final {
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
 };
 
+// Fluent builder for VkDescriptorSetLayoutBinding arrays and descriptor set
+// layouts. Bindings stay in insertion order; Build() forwards them (plus
+// optional binding flags) to DescriptorSetLayout::Init.
+class DescriptorSetLayoutBuilder final {
+ public:
+  auto AddBinding(std::uint32_t binding, VkDescriptorType type, VkShaderStageFlags stages,
+                  std::uint32_t descriptor_count = 1) -> DescriptorSetLayoutBuilder &;
+  auto AddBinding(const VkDescriptorSetLayoutBinding &binding) -> DescriptorSetLayoutBuilder &;
+  auto Clear() -> DescriptorSetLayoutBuilder &;
+
+  [[nodiscard]]
+  auto Empty() const -> bool {
+    return bindings_.empty();
+  }
+
+  [[nodiscard]]
+  auto Bindings() const -> std::span<const VkDescriptorSetLayoutBinding> {
+    return bindings_;
+  }
+
+  auto Build(const Device &dev, DescriptorSetLayout &out,
+             VkDescriptorSetLayoutCreateFlags flags = 0,
+             std::span<const VkDescriptorBindingFlags> binding_flags = {}) const -> VkResult;
+
+ private:
+  std::vector<VkDescriptorSetLayoutBinding> bindings_;
+};
+
+// Fluent writer for push descriptors and descriptor set updates. Entries are
+// stored contiguously and VkWriteDescriptorSet pointers are materialized when
+// Writes()/Update()/Push() is called, so chained calls never invalidate them.
+class DescriptorWriter final {
+ public:
+  DescriptorWriter() = default;
+
+  auto SampledImage(std::uint32_t binding, VkImageView view,
+                    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) -> DescriptorWriter &;
+  auto StorageImage(std::uint32_t binding, VkImageView view,
+                    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) -> DescriptorWriter &;
+  auto CombinedImageSampler(std::uint32_t binding, VkImageView view, VkSampler sampler,
+                            VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) -> DescriptorWriter &;
+  auto Sampler(std::uint32_t binding, VkSampler sampler) -> DescriptorWriter &;
+  auto UniformBuffer(std::uint32_t binding, VkBuffer buffer, VkDeviceSize offset = 0,
+                     VkDeviceSize size = VK_WHOLE_SIZE) -> DescriptorWriter &;
+  auto StorageBuffer(std::uint32_t binding, VkBuffer buffer, VkDeviceSize offset = 0,
+                     VkDeviceSize size = VK_WHOLE_SIZE) -> DescriptorWriter &;
+
+  void Clear();
+
+  [[nodiscard]]
+  auto Empty() const -> bool {
+    return entries_.empty();
+  }
+
+  // Materializes VkWriteDescriptorSet entries. `dst_set` is used for
+  // vkUpdateDescriptorSets (ignored by push descriptors).
+  [[nodiscard]]
+  auto Writes(VkDescriptorSet dst_set = VK_NULL_HANDLE) const
+      -> std::span<const VkWriteDescriptorSet>;
+
+  void Update(const DescriptorSet &set) const;
+  void Push(const Device &dev, VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
+            VkPipelineLayout layout, std::uint32_t set) const;
+
+ private:
+  struct Entry {
+    std::uint32_t binding = 0;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    VkDescriptorImageInfo image{};
+    VkDescriptorBufferInfo buffer{};
+  };
+
+  std::vector<Entry> entries_;
+  mutable std::vector<VkWriteDescriptorSet> writes_;
+};
+
 // Fixed-capacity bindless sampled-image + sampler registry backed by a single
 // descriptor set (binding 0: sampled images, binding 1: samplers). Slot 0 is
 // a caller-provided dummy used for "no texture" indices. Registration writes

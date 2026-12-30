@@ -371,6 +371,18 @@ struct BufferDesc {
   std::span<const std::uint32_t> queue_families;
 };
 
+// Host-visible persistently mapped buffer description for staging and uniform
+// data (sequential host writes).
+inline auto HostBufferDesc(VkDeviceSize size, VkBufferUsageFlags2 usage) -> BufferDesc {
+  return BufferDesc{
+      .size = size,
+      .usage = usage,
+      .memory_usage = VMA_MEMORY_USAGE_CPU_ONLY,
+      .flags =
+          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+  };
+}
+
 // Convenience constructors for common single-layer 2D images and views.
 // The returned descriptions can be passed directly to Allocator::CreateImage /
 // CreateImageView: optimal tiling, one array layer, explicit initial layout.
@@ -455,6 +467,13 @@ class Allocator final {
   // True when `layout` is a valid destination layout for vkCopyMemoryToImage.
   [[nodiscard]]
   auto SupportsHostImageCopyLayout(VkImageLayout layout) const -> bool;
+
+  // True when `image` can be uploaded directly through the host image copy
+  // path into `final_layout` (hostTransfer usage bit, supported layout and
+  // available device command pointers).
+  [[nodiscard]]
+  auto CanUploadHostCopy(const Image &image,
+                         VkImageLayout final_layout = VK_IMAGE_LAYOUT_GENERAL) const -> bool;
 
  private:
   auto ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -> bool;
@@ -542,6 +561,10 @@ class Uploader final {
   // Waits until the timeline reaches `value` and releases the staging buffers
   // of all batches up to it. `value` must not exceed the last flushed value.
   auto Wait(std::uint64_t value) -> VkResult;
+
+  // Current uploader timeline counter value (0 when uninitialized/unavailable).
+  [[nodiscard]]
+  auto CompletedValue() const -> std::uint64_t;
 
   [[nodiscard]]
   auto Timeline() const -> VkSemaphore {

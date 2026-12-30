@@ -123,6 +123,18 @@ auto Allocator::SupportsHostImageCopyLayout(VkImageLayout layout) const -> bool 
          != host_copy_dst_layouts_.end();
 }
 
+auto Allocator::CanUploadHostCopy(const Image &image, VkImageLayout final_layout) const -> bool {
+  if (dev_ == nullptr || !host_image_copy_ || !image) {
+    return false;
+  }
+  if ((image.Usage() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0) {
+    return false;
+  }
+  return SupportsHostImageCopyLayout(final_layout)
+         && dev_->DevTable().vkTransitionImageLayout != nullptr
+         && dev_->DevTable().vkCopyMemoryToImage != nullptr;
+}
+
 auto Allocator::ShouldEnableHostImageCopy(const VkImageCreateInfo &info) const -> bool {
   if (!host_image_copy_) {
     return false;
@@ -539,6 +551,18 @@ auto Uploader::Flush(std::uint64_t &timeline_value) -> VkResult {
   pending_.push_back(std::move(current_));
   current_ = PendingBatch{};
   return VK_SUCCESS;
+}
+
+auto Uploader::CompletedValue() const -> std::uint64_t {
+  if (dev_ == nullptr || timeline_ == VK_NULL_HANDLE) {
+    return 0;
+  }
+  std::uint64_t value = 0;
+  if (dev_->DevTable().vkGetSemaphoreCounterValue(dev_->Handle(), timeline_, &value)
+      != VK_SUCCESS) {
+    return 0;
+  }
+  return value;
 }
 
 auto Uploader::Wait(std::uint64_t value) -> VkResult {

@@ -120,6 +120,9 @@ add_library(vkwrap STATIC
     src/Allocator.cpp
     src/Commands.cpp
     src/Descriptors.cpp
+    src/BindlessResources.cpp
+    src/FrameLoop.cpp
+    src/TimestampQueryPool.cpp
     src/Reflection.cpp
     src/Swapchain.cpp
     src/FrameSync.cpp

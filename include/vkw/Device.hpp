@@ -88,6 +88,21 @@ class Device final {
 
   void Shutdown();
 
+  // Calls vkDeviceWaitIdle when the device is valid.
+  void WaitIdle() const;
+
+  // Queries VkFormatProperties on the selected physical device.
+  [[nodiscard]]
+  auto FormatProperties(VkFormat format) const -> VkFormatProperties;
+
+  // True when every feature bit in `features` is reported for `format`.
+  [[nodiscard]]
+  auto SupportsFormatFeatures(VkFormat format, VkFormatFeatureFlags features) const -> bool;
+
+  // Queries the physical device's core features (available capabilities).
+  [[nodiscard]]
+  auto Features() const -> VkPhysicalDeviceFeatures;
+
   [[nodiscard]]
   auto Handle() const -> VkDevice {
     return dev_;

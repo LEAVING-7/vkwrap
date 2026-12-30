@@ -43,6 +43,11 @@ class FrameSync final {
   // Waits on the CPU until the timeline semaphore reaches `value`.
   auto Wait(std::uint64_t value, std::uint64_t timeout_ns = UINT64_MAX) -> VkResult;
 
+  // Returns the current timeline semaphore counter value (0 on failure or
+  // when uninitialized).
+  [[nodiscard]]
+  auto CompletedValue() const -> std::uint64_t;
+
   [[nodiscard]]
   auto Timeline() const -> VkSemaphore {
     return timeline_;
