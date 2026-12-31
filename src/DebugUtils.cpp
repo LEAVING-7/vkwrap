@@ -1,47 +1,24 @@
 #include "vkw/DebugUtils.hpp"
 
-#include "Internal/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Instance.hpp"
 
 namespace vkw {
 
-namespace {
-
-// Framework diagnostics go only to the application callback registered on
-// the instance (never vkSubmitDebugUtilsMessageEXT, never stderr). With no
-// instance/sink there is nowhere to route the message, so it is dropped.
-void SubmitMessage(const DiagnosticSink *sink, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                   VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  if (sink != nullptr && sink->callback != nullptr) {
-    sink->callback(sink->user_data, severity, type, message);
-  }
-}
-
-}  // namespace
-
-namespace internal {
+namespace detail {
 
 void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
   if (inst == nullptr || message == nullptr) {
     return;
   }
-  SubmitMessage(&inst->Diagnostics(), severity, type, message);
+  const DiagnosticSink &sink = inst->Diagnostics();
+  if (sink.callback != nullptr) {
+    sink.callback(sink.user_data, severity, type, message);
+  }
 }
 
-}  // namespace internal
-
-void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  internal::SubmitDebugMessage(&inst, severity, type, message);
-}
-
-void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  internal::SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr, severity, type,
-                               message);
-}
+}  // namespace detail
 
 void SetObjectName(const Device &dev, VkObjectType object_type, std::uint64_t object_handle,
                    const char *name) {

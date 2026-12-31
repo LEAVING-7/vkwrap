@@ -173,10 +173,10 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   （`InstanceCreateInfo::diagnostic_sink`，存在实例上，有上下文时直接在该实例上调回调），
   不再调用 `vkSubmitDebugUtilsMessageEXT`、也没有 stderr 回退；无实例/设备上下文的内部报错
   与未注册回调的实例消息直接丢弃。验证层消息仍经 `Instance` 注册的
-  debug messenger 回调转发到同一 sink。公开头文件只提供带 `Instance` / `Device` 上下文的
-  重载与 `SubmitDebugMessage(const Instance& / const Device&, ...)`；无上下文重载和接收
-  `const Instance *`（允许空指针）的入口仅存在于 `src/Internal/DebugUtils.hpp`
-  （`vkw::internal`），不对外暴露。
+  debug messenger 回调转发到同一 sink。公开入口只有带 `Instance` / `Device` 上下文的
+  `ReportError` / `ReportWarning`，内部直接调用 `vkw::detail::SubmitDebugMessage`
+  （`const Instance *` 允许空指针）；无上下文的内部报错入口位于
+  `src/Internal/DebugUtils.hpp`（`vkw::detail`）。
   框架本身不包含独立的日志模块 / 头文件。
 - Debug 构建默认开启 `VK_LAYER_KHRONOS_validation` 与
   `VK_EXT_layer_settings` 配置；`VK_EXT_debug_utils` 可用时始终创建 messenger，
@@ -242,8 +242,8 @@ include/vkw/
   Assert.hpp        VKW_ASSERT 自定义断言宏
   Common.hpp        VkResultName
   DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
-                    Diagnostics、带 Instance/Device 上下文的 ReportError /
-                    ReportWarning / SubmitDebugMessage
+                    Diagnostics、带 Instance 上下文的 ReportError /
+                    ReportWarning（Device 重载在 Device.hpp）
   Instance.hpp      Instance：VkInstance / VolkInstanceTable / debug messenger / 物理设备枚举
   Device.hpp        Device：VkDevice / VolkDeviceTable / queues / 物理设备选择与特性
   Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector(out, fn, prefix_args...)
@@ -415,7 +415,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 | `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `SpirvReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit`（接收 waits/commands/signals spans，追加时间线信号）/ `Wait`；`SlotValue` 查询。 |
-| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；公开 `SubmitDebugMessage` / `ReportError` / `ReportWarning`（只接受 `Instance` / `Device` 上下文，经实例诊断回调 sink）；无上下文版本仅在 `src/Internal/DebugUtils.hpp`（`vkw::internal`）。 |
+| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；公开 `ReportError` / `ReportWarning`（只接受 `Instance` / `Device` 上下文，经实例诊断回调 sink，内部调用 `vkw::detail::SubmitDebugMessage`）；无上下文版本仅在 `src/Internal/DebugUtils.hpp`（`vkw::detail`）。 |
 
 ## 备注
 
