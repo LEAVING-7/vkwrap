@@ -88,7 +88,7 @@ class Device final {
 
   void Shutdown();
 
-  // Calls vkDeviceWaitIdle when the device is valid.
+  // Calls vkDeviceWaitIdle.
   void WaitIdle() const;
 
   // Queries VkFormatProperties on the selected physical device.

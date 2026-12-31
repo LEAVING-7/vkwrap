@@ -596,16 +596,15 @@ void Device::Shutdown() {
 }
 
 void Device::WaitIdle() const {
-  if (dev_ != VK_NULL_HANDLE && dev_table_.vkDeviceWaitIdle != nullptr) {
-    VKW_ASSERT(dev_table_.vkDeviceWaitIdle(dev_) == VK_SUCCESS);
-  }
+  VKW_ASSERT(dev_ != VK_NULL_HANDLE);
+  VKW_ASSERT(dev_table_.vkDeviceWaitIdle(dev_) == VK_SUCCESS);
 }
 
 auto Device::FormatProperties(VkFormat format) const -> VkFormatProperties {
+  VKW_ASSERT(inst_ != nullptr);
+  VKW_ASSERT(physical_dev_ != VK_NULL_HANDLE);
   VkFormatProperties properties{};
-  if (inst_ != nullptr && physical_dev_ != VK_NULL_HANDLE) {
-    inst_->InstTable().vkGetPhysicalDeviceFormatProperties(physical_dev_, format, &properties);
-  }
+  inst_->InstTable().vkGetPhysicalDeviceFormatProperties(physical_dev_, format, &properties);
   return properties;
 }
 
@@ -614,15 +613,16 @@ auto Device::SupportsFormatFeatures(VkFormat format, VkFormatFeatureFlags featur
 }
 
 auto Device::Features() const -> VkPhysicalDeviceFeatures {
+  VKW_ASSERT(inst_ != nullptr);
+  VKW_ASSERT(physical_dev_ != VK_NULL_HANDLE);
   VkPhysicalDeviceFeatures features{};
-  if (inst_ != nullptr && physical_dev_ != VK_NULL_HANDLE) {
-    inst_->InstTable().vkGetPhysicalDeviceFeatures(physical_dev_, &features);
-  }
+  inst_->InstTable().vkGetPhysicalDeviceFeatures(physical_dev_, &features);
   return features;
 }
 
 auto Device::ValidationEnabled() const -> bool {
-  return inst_ != nullptr && inst_->ValidationEnabled();
+  VKW_ASSERT(inst_ != nullptr);
+  return inst_->ValidationEnabled();
 }
 
 auto Device::QueueFor(VkQueueFlags flags) const -> QueueInfo {
@@ -636,9 +636,8 @@ auto Device::QueueFor(VkQueueFlags flags) const -> QueueInfo {
 }
 
 auto Device::HasDevExtension(const char *name) const -> bool {
-  if (name == nullptr) {
-    return false;
-  }
+  VKW_ASSERT(inst_ != nullptr);
+  VKW_ASSERT(name != nullptr);
   return std::any_of(enabled_extensions_.begin(), enabled_extensions_.end(),
                      [name](const std::string &extension) -> bool { return extension == name; });
 }

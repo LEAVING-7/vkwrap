@@ -391,18 +391,15 @@ void Instance::Shutdown() {
 }
 
 auto Instance::HasInstExtension(const char *name) const -> bool {
-  if (name == nullptr) {
-    return false;
-  }
+  VKW_ASSERT(inst_ != VK_NULL_HANDLE);
+  VKW_ASSERT(name != nullptr);
   return std::any_of(enabled_extensions_.begin(), enabled_extensions_.end(),
                      [name](const std::string &extension) -> bool { return extension == name; });
 }
 
 auto Instance::PhysicalDevices() const -> std::vector<VkPhysicalDevice> {
+  VKW_ASSERT(inst_ != VK_NULL_HANDLE);
   std::vector<VkPhysicalDevice> devices;
-  if (inst_ == VK_NULL_HANDLE) {
-    return devices;
-  }
   if (const VkResult result =
           EnumerateVector(devices, inst_table_.vkEnumeratePhysicalDevices, inst_);
       result != VK_SUCCESS) {
