@@ -1,16 +1,21 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "vkw/Device.hpp"
 #include "vkw/Enum.hpp"
 #include "vkw/SlotPool.hpp"
+#include "vkw/detail/SmallFunction.hpp"
 
 #include <volk.h>
 
@@ -46,7 +51,10 @@ class Allocator;
 // dynamic rendering scope (implicit vkCmdBeginRendering/EndRendering around
 // the callback, automatic viewport/scissor, loadOp/storeOp/clear/resolve from
 // the declarations) unless CustomRendering() opts out. Passes without targets
-// stay plain command callbacks.
+// stay plain command callbacks. AddPass() accepts any callable and invokes it
+// inline; PassBuilder::Record() stores callbacks in detail::SmallFunction
+// (inline small-buffer storage with heap fallback for large captures),
+// avoiding per-frame allocations for typical reference-capturing lambdas.
 //
 // Plan() exposes the compiled plan as structured data (pass accesses, resource
 // metadata/effective usage, dependency edges, barriers, command batches);
@@ -641,7 +649,11 @@ class PassBuilder final {
   auto Write(BufferHandle buffer, BufferAccess access) -> PassBuilder &;
   auto ReadWrite(BufferHandle buffer, BufferAccess access) -> PassBuilder &;
 
-  auto Record(std::function<void(PassContext &)> callback) -> PassBuilder &;
+  template <typename F>
+  auto Record(F &&callback) -> PassBuilder & {
+    return SetRecordImpl(detail::SmallFunction<void(PassContext &)>(std::forward<F>(callback)));
+  }
+
   // Explicit ordering edge (resolved by pass name after all passes are added).
   auto After(std::string_view pass_name) -> PassBuilder &;
   // Keep the pass alive even if it has no side-effect-visible outputs.
@@ -671,6 +683,7 @@ class PassBuilder final {
   friend struct detail::RenderGraphImpl;
 
   PassBuilder(detail::RenderGraphImpl &impl, std::uint32_t pass_index);
+  auto SetRecordImpl(detail::SmallFunction<void(PassContext &)> callback) -> PassBuilder &;
 
   detail::RenderGraphImpl *impl_ = nullptr;
   std::uint32_t pass_index_ = 0;
@@ -729,6 +742,18 @@ class RenderGraph final {
   auto CreateBuffer(RenderBufferDesc desc) -> BufferHandle;
 
   void AddPass(std::string_view name, std::function<void(PassBuilder &)> setup);
+
+  // Zero-heap setup overload for lambdas/function objects invoked inline while
+  // declaring the pass.
+  template <typename Setup, typename = std::enable_if_t<!std::is_same_v<
+                                std::decay_t<Setup>, std::function<void(PassBuilder &)>>>>
+  void AddPass(std::string_view name, Setup &&setup) {
+    using Fn = std::decay_t<Setup>;
+    Fn callable = std::forward<Setup>(setup);
+    AddPassImpl(name, std::addressof(callable), [](void *context, PassBuilder &builder) {
+      (*static_cast<Fn *>(context))(builder);
+    });
+  }
 
   // Requests a final external layout transition after all passes (e.g.
   // swapchain -> PRESENT_SRC_KHR).
@@ -813,6 +838,9 @@ class RenderGraph final {
   auto LastError() const -> std::string_view;
 
  private:
+  void AddPassImpl(std::string_view name, void *context,
+                   void (*setup)(void *context, PassBuilder &builder));
+
   std::unique_ptr<detail::RenderGraphImpl> impl_;
 };
 

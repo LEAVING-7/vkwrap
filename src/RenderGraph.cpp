@@ -473,6 +473,40 @@ auto InitSlotState(ResourceSlot &slot) -> void {
   }
 }
 
+// Moves all resource fields except the state vector and clears the state
+// vector in place (preserving its capacity for slot reuse across frames).
+auto AssignSlotFields(ResourceSlot &dst, ResourceSlot &&src) -> void {
+  dst.kind = src.kind;
+  dst.origin = src.origin;
+  dst.image_desc = std::move(src.image_desc);
+  dst.buffer_desc = std::move(src.buffer_desc);
+  dst.image = src.image;
+  dst.view = src.view;
+  dst.buffer = src.buffer;
+  dst.address = src.address;
+  dst.initial_layout = src.initial_layout;
+  dst.has_final_layout = src.has_final_layout;
+  dst.final_layout = src.final_layout;
+  dst.effective_image_usage = src.effective_image_usage;
+  dst.effective_image_flags = src.effective_image_flags;
+  dst.effective_buffer_usage = src.effective_buffer_usage;
+  dst.lifetime_first = src.lifetime_first;
+  dst.lifetime_last = src.lifetime_last;
+  dst.first_use_stage = src.first_use_stage;
+  dst.first_use_access = src.first_use_access;
+  dst.last_use_stage = src.last_use_stage;
+  dst.last_use_access = src.last_use_access;
+  dst.frame_used = src.frame_used;
+  dst.frame_first = src.frame_first;
+  dst.frame_last = src.frame_last;
+  dst.memory_size = src.memory_size;
+  dst.memory_offset = src.memory_offset;
+  dst.memory_aliased = src.memory_aliased;
+  dst.state.clear();
+}
+
+auto ResetSlot(ResourceSlot &slot) -> void { AssignSlotFields(slot, ResourceSlot{}); }
+
 enum class UseMode : std::uint8_t {
   Read,
   Write,
@@ -517,7 +551,7 @@ struct PassRecord {
   std::vector<ResourceUseDecl> uses;
   PassRenderDecl render;
   std::vector<std::string> after;
-  std::function<void(PassContext &)> record;
+  SmallFunction<void(PassContext &)> record;
   std::uint32_t queue_index = 0;
   bool side_effect = false;
 };
@@ -847,6 +881,21 @@ struct RenderGraphImpl {
   mutable bool plan_built_ = false;
   std::vector<VkImageMemoryBarrier2> image_barrier_scratch_;
   std::vector<VkBufferMemoryBarrier2> buffer_barrier_scratch_;
+  std::vector<VkRenderingAttachmentInfo> rendering_color_attachments_;
+
+  struct UsageTrack {
+    bool used = false;
+    std::uint32_t first = 0;
+    std::uint32_t last = 0;
+  };
+
+  std::vector<std::vector<SubresourceState>> work_images_;
+  std::vector<std::vector<SubresourceState>> work_buffers_;
+  std::vector<UsageTrack> track_images_;
+  std::vector<UsageTrack> track_buffers_;
+  std::vector<std::uint8_t> seen_transient_images_;
+  std::vector<std::uint8_t> seen_transient_buffers_;
+  std::vector<RawBarrier> raw_barriers_;
   std::vector<CompiledPass> compiled_passes_;
   std::vector<InternalBarrier> release_barriers_;
   std::vector<TransientSlotRef> used_transient_slots_;
@@ -1017,9 +1066,6 @@ struct RenderGraphImpl {
   }
 
   auto AddImageSlot(ResourceSlot slot) -> ImageHandle {
-    InitSlotState(slot);
-    slot.effective_image_usage = slot.image_desc.usage;
-    slot.effective_image_flags = slot.image_desc.flags;
     const ImageHandle handle = image_pool_.Acquire();
     if (!handle) {
       error_ = "image resource pool capacity exceeded";
@@ -1028,8 +1074,12 @@ struct RenderGraphImpl {
     if (image_slots_.size() <= handle.index) {
       image_slots_.resize(static_cast<std::size_t>(handle.index) + 1);
     }
-    const ResourceOrigin origin = slot.origin;
-    image_slots_[handle.index] = std::move(slot);
+    slot.effective_image_usage = slot.image_desc.usage;
+    slot.effective_image_flags = slot.image_desc.flags;
+    ResourceSlot &dst = image_slots_[handle.index];
+    AssignSlotFields(dst, std::move(slot));
+    InitSlotState(dst);
+    const ResourceOrigin origin = dst.origin;
     image_handles_.push_back(handle);
     if (origin != ResourceOrigin::Persistent) {
       frame_image_handles_.push_back(handle);
@@ -1038,8 +1088,6 @@ struct RenderGraphImpl {
   }
 
   auto AddBufferSlot(ResourceSlot slot) -> BufferHandle {
-    InitSlotState(slot);
-    slot.effective_buffer_usage = slot.buffer_desc.usage;
     const BufferHandle handle = buffer_pool_.Acquire();
     if (!handle) {
       error_ = "buffer resource pool capacity exceeded";
@@ -1048,8 +1096,11 @@ struct RenderGraphImpl {
     if (buffer_slots_.size() <= handle.index) {
       buffer_slots_.resize(static_cast<std::size_t>(handle.index) + 1);
     }
-    const ResourceOrigin origin = slot.origin;
-    buffer_slots_[handle.index] = std::move(slot);
+    slot.effective_buffer_usage = slot.buffer_desc.usage;
+    ResourceSlot &dst = buffer_slots_[handle.index];
+    AssignSlotFields(dst, std::move(slot));
+    InitSlotState(dst);
+    const ResourceOrigin origin = dst.origin;
     buffer_handles_.push_back(handle);
     if (origin != ResourceOrigin::Persistent) {
       frame_buffer_handles_.push_back(handle);
@@ -1092,7 +1143,7 @@ struct RenderGraphImpl {
       const ImageHandle handle = *it;
       image_pool_.Release(handle);
       if (handle.index < image_slots_.size()) {
-        image_slots_[handle.index] = ResourceSlot{};
+        ResetSlot(image_slots_[handle.index]);
       }
     }
     frame_image_handles_.clear();
@@ -1105,7 +1156,7 @@ struct RenderGraphImpl {
       const BufferHandle handle = *it;
       buffer_pool_.Release(handle);
       if (handle.index < buffer_slots_.size()) {
-        buffer_slots_[handle.index] = ResourceSlot{};
+        ResetSlot(buffer_slots_[handle.index]);
       }
     }
     frame_buffer_handles_.clear();
@@ -1143,35 +1194,37 @@ struct RenderGraphImpl {
     });
   }
 
+  struct BarrierKey {
+    std::uint32_t slot_index = 0;
+    ResourceKind kind = ResourceKind::Image;
+    VkImageAspectFlags aspect = 0;
+    VkPipelineStageFlags2 src_stage = 0;
+    VkAccessFlags2 src_access = 0;
+    VkPipelineStageFlags2 dst_stage = 0;
+    VkAccessFlags2 dst_access = 0;
+    VkImageLayout old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    auto operator==(const BarrierKey &other) const -> bool {
+      return slot_index == other.slot_index && kind == other.kind && aspect == other.aspect
+             && src_stage == other.src_stage && src_access == other.src_access
+             && dst_stage == other.dst_stage && dst_access == other.dst_access
+             && old_layout == other.old_layout && new_layout == other.new_layout;
+    }
+  };
+
+  struct BarrierGroup {
+    BarrierKey key;
+    std::uint32_t mips = 1;
+    std::uint32_t layers = 1;
+    std::vector<std::uint8_t> cells;
+  };
+
+  std::vector<BarrierGroup> barrier_merge_groups_;
+
   auto MergeRawBarriers(const std::vector<RawBarrier> &raw,
                         std::vector<InternalBarrier> &internal_out) -> void {
-    struct BarrierKey {
-      std::uint32_t slot_index = 0;
-      ResourceKind kind = ResourceKind::Image;
-      VkImageAspectFlags aspect = 0;
-      VkPipelineStageFlags2 src_stage = 0;
-      VkAccessFlags2 src_access = 0;
-      VkPipelineStageFlags2 dst_stage = 0;
-      VkAccessFlags2 dst_access = 0;
-      VkImageLayout old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-      VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-      auto operator==(const BarrierKey &other) const -> bool {
-        return slot_index == other.slot_index && kind == other.kind && aspect == other.aspect
-               && src_stage == other.src_stage && src_access == other.src_access
-               && dst_stage == other.dst_stage && dst_access == other.dst_access
-               && old_layout == other.old_layout && new_layout == other.new_layout;
-      }
-    };
-
-    struct Group {
-      BarrierKey key;
-      std::uint32_t mips = 1;
-      std::uint32_t layers = 1;
-      std::vector<std::uint8_t> cells;
-    };
-
-    std::vector<Group> groups;
+    std::size_t group_count = 0;
     for (const RawBarrier &barrier : raw) {
       const BarrierKey key{
           .slot_index = barrier.slot_index,
@@ -1184,25 +1237,29 @@ struct RenderGraphImpl {
           .old_layout = barrier.old_layout,
           .new_layout = barrier.new_layout,
       };
-      std::size_t group_index = groups.size();
-      for (std::size_t i = 0; i < groups.size(); ++i) {
-        if (groups[i].key == key) {
+      std::size_t group_index = group_count;
+      for (std::size_t i = 0; i < group_count; ++i) {
+        if (barrier_merge_groups_[i].key == key) {
           group_index = i;
           break;
         }
       }
-      if (group_index == groups.size()) {
+      if (group_index == group_count) {
+        if (group_count == barrier_merge_groups_.size()) {
+          barrier_merge_groups_.emplace_back();
+        }
+        BarrierGroup &group = barrier_merge_groups_[group_count++];
         const ResourceSlot &slot = SlotAt(barrier.kind, barrier.slot_index);
-        Group group;
         group.key = key;
+        group.mips = 1;
+        group.layers = 1;
         if (barrier.kind == ResourceKind::Image) {
           group.mips = std::max<std::uint32_t>(1, slot.image_desc.mip_levels);
           group.layers = std::max<std::uint32_t>(1, slot.image_desc.array_layers);
         }
         group.cells.assign(static_cast<std::size_t>(group.mips) * group.layers, 0);
-        groups.push_back(std::move(group));
       }
-      Group &group = groups[group_index];
+      BarrierGroup &group = barrier_merge_groups_[group_index];
       if (barrier.kind == ResourceKind::Image) {
         group.cells[static_cast<std::size_t>(barrier.layer) * group.mips + barrier.mip] = 1;
       } else {
@@ -1210,7 +1267,8 @@ struct RenderGraphImpl {
       }
     }
 
-    for (Group &group : groups) {
+    for (std::size_t group_index = 0; group_index < group_count; ++group_index) {
+      BarrierGroup &group = barrier_merge_groups_[group_index];
       auto emit = [&](std::uint32_t base_mip, std::uint32_t mip_count, std::uint32_t base_layer,
                       std::uint32_t layer_count) {
         InternalBarrier internal;
@@ -2364,39 +2422,32 @@ struct RenderGraphImpl {
     }
     release_barriers_.clear();
     used_transient_slots_.clear();
-    std::vector<std::vector<SubresourceState>> work_images(image_slots_.size());
-    std::vector<std::vector<SubresourceState>> work_buffers(buffer_slots_.size());
+    work_images_.resize(image_slots_.size());
+    work_buffers_.resize(buffer_slots_.size());
     for (ImageHandle handle : image_handles_) {
-      work_images[handle.index] = image_slots_[handle.index].state;
+      work_images_[handle.index] = image_slots_[handle.index].state;
     }
     for (BufferHandle handle : buffer_handles_) {
-      work_buffers[handle.index] = buffer_slots_[handle.index].state;
+      work_buffers_[handle.index] = buffer_slots_[handle.index].state;
     }
-
-    struct UsageTrack {
-      bool used = false;
-      std::uint32_t first = 0;
-      std::uint32_t last = 0;
-    };
-
-    std::vector<UsageTrack> track_images(image_slots_.size());
-    std::vector<UsageTrack> track_buffers(buffer_slots_.size());
-    std::vector<std::uint8_t> seen_transient_images(image_slots_.size(), 0);
-    std::vector<std::uint8_t> seen_transient_buffers(buffer_slots_.size(), 0);
-    std::vector<RawBarrier> raw_barriers;
+    track_images_.assign(image_slots_.size(), UsageTrack{});
+    track_buffers_.assign(buffer_slots_.size(), UsageTrack{});
+    seen_transient_images_.assign(image_slots_.size(), 0);
+    seen_transient_buffers_.assign(buffer_slots_.size(), 0);
+    raw_barriers_.clear();
 
     for (std::size_t sched_pos = 0; sched_pos < compiled_passes_.size(); ++sched_pos) {
       CompiledPass &compiled_pass = compiled_passes_[sched_pos];
       const std::uint32_t node = compiled_pass.pass_decl_index;
-      raw_barriers.clear();
+      raw_barriers_.clear();
 
       for (const ResolvedUse &use : compiled_pass.uses) {
         ResourceSlot &slot = SlotAt(use.kind, use.slot_index);
         std::vector<SubresourceState> &states = use.kind == ResourceKind::Image
-                                                    ? work_images[use.slot_index]
-                                                    : work_buffers[use.slot_index];
-        UsageTrack &track = use.kind == ResourceKind::Image ? track_images[use.slot_index]
-                                                            : track_buffers[use.slot_index];
+                                                    ? work_images_[use.slot_index]
+                                                    : work_buffers_[use.slot_index];
+        UsageTrack &track = use.kind == ResourceKind::Image ? track_images_[use.slot_index]
+                                                            : track_buffers_[use.slot_index];
         if (!track.used) {
           track.used = true;
           track.first = sched_pos;
@@ -2412,9 +2463,9 @@ struct RenderGraphImpl {
           slot.last_use_stage = use.stage;
           slot.last_use_access = use.access;
           if (use.kind == ResourceKind::Image) {
-            seen_transient_images[use.slot_index] = 1;
+            seen_transient_images_[use.slot_index] = 1;
           } else {
-            seen_transient_buffers[use.slot_index] = 1;
+            seen_transient_buffers_[use.slot_index] = 1;
           }
         }
 
@@ -2435,7 +2486,7 @@ struct RenderGraphImpl {
           const BarrierDecision decision =
               PlanSubresourceTransition(state, use.kind, use.stage, use.access, new_layout);
           if (decision.need_barrier) {
-            raw_barriers.push_back(RawBarrier{
+            raw_barriers_.push_back(RawBarrier{
                 .slot_index = use.slot_index,
                 .kind = use.kind,
                 .mip = mip,
@@ -2473,26 +2524,26 @@ struct RenderGraphImpl {
         }
       }
 
-      MergeRawBarriers(raw_barriers, compiled_pass.barriers_before);
+      MergeRawBarriers(raw_barriers_, compiled_pass.barriers_before);
     }
 
     for (ImageHandle handle : image_handles_) {
       const std::uint32_t i = handle.index;
       ResourceSlot &slot = image_slots_[i];
-      slot.frame_used = track_images[i].used;
-      slot.frame_first = track_images[i].first;
-      slot.frame_last = track_images[i].last;
-      if (seen_transient_images[i] != 0) {
+      slot.frame_used = track_images_[i].used;
+      slot.frame_first = track_images_[i].first;
+      slot.frame_last = track_images_[i].last;
+      if (seen_transient_images_[i] != 0) {
         used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Image, i});
       }
     }
     for (BufferHandle handle : buffer_handles_) {
       const std::uint32_t i = handle.index;
       ResourceSlot &slot = buffer_slots_[i];
-      slot.frame_used = track_buffers[i].used;
-      slot.frame_first = track_buffers[i].first;
-      slot.frame_last = track_buffers[i].last;
-      if (seen_transient_buffers[i] != 0) {
+      slot.frame_used = track_buffers_[i].used;
+      slot.frame_first = track_buffers_[i].first;
+      slot.frame_last = track_buffers_[i].last;
+      if (seen_transient_buffers_[i] != 0) {
         used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Buffer, i});
       }
     }
@@ -2500,8 +2551,8 @@ struct RenderGraphImpl {
     // ---- Release barriers (final external layout) ---------------------------
     for (const ValidatedRelease &release : validated_releases) {
       ResourceSlot &slot = image_slots_[release.slot_index];
-      std::vector<SubresourceState> &states = work_images[release.slot_index];
-      std::vector<RawBarrier> raw_barriers;
+      std::vector<SubresourceState> &states = work_images_[release.slot_index];
+      raw_barriers_.clear();
       const std::uint32_t mips = slot.image_desc.mip_levels;
       const std::uint32_t layers = slot.image_desc.array_layers;
       const AspectList aspects = SplitAspects(slot.image_desc.aspect);
@@ -2537,7 +2588,7 @@ struct RenderGraphImpl {
               src_access = (state.has_write ? state.write_access : 0)
                            | (state.has_read ? state.read_access : 0);
             }
-            raw_barriers.push_back(RawBarrier{
+            raw_barriers_.push_back(RawBarrier{
                 .slot_index = release.slot_index,
                 .kind = ResourceKind::Image,
                 .mip = mip,
@@ -2563,20 +2614,20 @@ struct RenderGraphImpl {
           }
         }
       }
-      MergeRawBarriers(raw_barriers, release_barriers_);
+      MergeRawBarriers(raw_barriers_, release_barriers_);
     }
 
     // ---- Commit persistent state and fill plan ------------------------------
     for (ImageHandle handle : image_handles_) {
       ResourceSlot &slot = image_slots_[handle.index];
       if (slot.origin == ResourceOrigin::Persistent) {
-        slot.state = work_images[handle.index];
+        slot.state = work_images_[handle.index];
       }
     }
     for (BufferHandle handle : buffer_handles_) {
       ResourceSlot &slot = buffer_slots_[handle.index];
       if (slot.origin == ResourceOrigin::Persistent) {
-        slot.state = work_buffers[handle.index];
+        slot.state = work_buffers_[handle.index];
       }
     }
 
@@ -2616,14 +2667,15 @@ struct RenderGraphImpl {
     plan_ = {};
     plan_.passes.reserve(compiled_passes_.size());
     for (const CompiledPass &compiled : compiled_passes_) {
-      const PassRecord &pass_record = compiled.pass_decl_index < passes_.size()
-                                          ? passes_[compiled.pass_decl_index]
-                                          : PassRecord{};
+      const PassRecord *pass_record =
+          compiled.pass_decl_index < passes_.size() ? &passes_[compiled.pass_decl_index] : nullptr;
       PassPlan pass;
-      pass.name = pass_record.name;
+      if (pass_record != nullptr) {
+        pass.name = pass_record->name;
+        pass.queue_index = pass_record->queue_index;
+        pass.side_effect = pass_record->side_effect;
+      }
       pass.declaration_index = compiled.pass_decl_index;
-      pass.queue_index = pass_record.queue_index;
-      pass.side_effect = pass_record.side_effect;
       pass.auto_rendering = compiled.render_pass.auto_rendering;
       pass.accesses.reserve(compiled.uses.size());
       for (const ResolvedUse &use : compiled.uses) {
@@ -3426,7 +3478,8 @@ struct RenderGraphImpl {
 
       bool rendering_started = false;
       if (render_pass.auto_rendering) {
-        std::vector<VkRenderingAttachmentInfo> color_attachments;
+        std::vector<VkRenderingAttachmentInfo> &color_attachments = rendering_color_attachments_;
+        color_attachments.clear();
         color_attachments.reserve(render_pass.colors.size());
         for (const CompiledAttachment &attachment : render_pass.colors) {
           VkRenderingAttachmentInfo info{};
@@ -3771,7 +3824,8 @@ auto PassBuilder::ReadWrite(BufferHandle buffer, BufferAccess access) -> PassBui
   return *this;
 }
 
-auto PassBuilder::Record(std::function<void(PassContext &)> callback) -> PassBuilder & {
+auto PassBuilder::SetRecordImpl(detail::SmallFunction<void(PassContext &)> callback)
+    -> PassBuilder & {
   if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
     impl_->passes_[pass_index_].record = std::move(callback);
   }
@@ -3981,7 +4035,8 @@ auto RenderGraph::CreateBuffer(RenderBufferDesc desc) -> BufferHandle {
   return impl_->AddBufferSlot(std::move(slot));
 }
 
-void RenderGraph::AddPass(std::string_view name, std::function<void(PassBuilder &)> setup) {
+void RenderGraph::AddPassImpl(std::string_view name, void *context,
+                              void (*setup)(void *context, PassBuilder &builder)) {
   if (!impl_->CanEdit()) {
     return;
   }
@@ -4000,13 +4055,23 @@ void RenderGraph::AddPass(std::string_view name, std::function<void(PassBuilder 
   record.render.custom_rendering = false;
   record.render.auto_viewport_scissor = true;
   record.after.clear();
-  record.record = nullptr;
+  record.record = detail::SmallFunction<void(PassContext &)>{};
   record.queue_index = 0;
   record.side_effect = false;
   PassBuilder builder(*impl_, pass_index);
-  if (setup) {
-    setup(builder);
+  if (setup != nullptr) {
+    setup(context, builder);
   }
+}
+
+void RenderGraph::AddPass(std::string_view name, std::function<void(PassBuilder &)> setup) {
+  if (!setup) {
+    AddPassImpl(name, nullptr, nullptr);
+    return;
+  }
+  AddPassImpl(name, &setup, [](void *context, PassBuilder &builder) {
+    (*static_cast<std::function<void(PassBuilder &)> *>(context))(builder);
+  });
 }
 
 void RenderGraph::ReleaseImage(ImageHandle image, VkImageLayout final_layout) {
