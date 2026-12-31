@@ -66,6 +66,7 @@ if(WIN32)
     vkwrap_embed_spirv(vkw_gltf_renderer "${CMAKE_CURRENT_BINARY_DIR}/generated"
         gltf_renderer/shaders/forward.vert
         gltf_renderer/shaders/forward.frag
+        gltf_renderer/shaders/draw_cull.comp
         gltf_renderer/shaders/light_cull.comp
         gltf_renderer/shaders/shadow.vert
         gltf_renderer/shaders/shadow.frag

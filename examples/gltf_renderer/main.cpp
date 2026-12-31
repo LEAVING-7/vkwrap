@@ -17,6 +17,7 @@
 #include "common/Screenshot.hpp"
 #include "common/Win32Surface.hpp"
 #include "common/Win32Window.hpp"
+#include "draw_cull_comp_spv.h"
 #include "forward_frag_spv.h"
 #include "forward_vert_spv.h"
 #include "light_cull_comp_spv.h"
@@ -123,22 +124,71 @@ struct MaterialData {
 static_assert(sizeof(MaterialData) == 80);
 static_assert(offsetof(MaterialData, texture_indices) == 64);
 
-struct ForwardPush {
+// Per-draw GPU data (static for the whole scene): geometry, world transform,
+// material and world-space AABB used by the compute cull pass. The vertex
+// shaders fetch the entry through a device address indexed by
+// gl_InstanceIndex (indirect commands store the draw index in firstInstance).
+struct DrawData {
   glm::mat4 model{1.0F};
+  glm::vec4 aabb_center{0.0F};
+  glm::vec4 aabb_extent{0.0F};
+  std::uint32_t first_index = 0;
+  std::uint32_t index_count = 0;
+  std::int32_t base_vertex = 0;
   std::uint32_t material_index = 0;
-  std::uint32_t pad0 = 0;
-  std::uint32_t pad1 = 0;
-  std::uint32_t pad2 = 0;
 };
 
-static_assert(sizeof(ForwardPush) == 80);
+static_assert(sizeof(DrawData) == 112);
+static_assert(offsetof(DrawData, aabb_center) == 64);
+static_assert(offsetof(DrawData, aabb_extent) == 80);
+static_assert(offsetof(DrawData, first_index) == 96);
+static_assert(offsetof(DrawData, material_index) == 108);
+
+// Push constants: the draw data address is pushed once per pass; the shadow
+// vertex stage also receives the light matrix, and the cull compute shader
+// receives the frustum matrix plus BDA pointers to its input/output buffers.
+struct DrawPush {
+  std::uint64_t draw_data_address = 0;
+};
+
+static_assert(sizeof(DrawPush) == 8);
 
 struct ShadowPush {
-  glm::mat4 model{1.0F};
   glm::mat4 light_view_proj{1.0F};
+  std::uint64_t draw_data_address = 0;
 };
 
-static_assert(sizeof(ShadowPush) == 128);
+static_assert(sizeof(ShadowPush) == 72);
+static_assert(offsetof(ShadowPush, draw_data_address) == 64);
+
+struct CullPush {
+  glm::mat4 view_proj{1.0F};
+  std::uint64_t draw_data_address = 0;
+  std::uint64_t indirect_address = 0;
+  std::uint64_t count_address = 0;
+  std::uint32_t first_draw = 0;
+  std::uint32_t draw_count = 0;
+};
+
+static_assert(sizeof(CullPush) == 96);
+static_assert(offsetof(CullPush, draw_data_address) == 64);
+static_assert(offsetof(CullPush, indirect_address) == 72);
+static_assert(offsetof(CullPush, count_address) == 80);
+static_assert(offsetof(CullPush, first_draw) == 88);
+static_assert(offsetof(CullPush, draw_count) == 92);
+
+// CPU-side entry for transparent draws (still sorted back-to-front on the
+// CPU and issued directly, using the shared DrawData buffer in the shaders).
+struct DrawItem {
+  std::uint32_t draw_index = 0;
+  std::uint32_t first_index = 0;
+  std::uint32_t index_count = 0;
+  std::int32_t base_vertex = 0;
+  glm::vec3 sort_position{0.0F};
+  float distance_sq = 0.0F;
+};
+
+static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
 
 struct SurfaceHolder {
   const vkw::Instance *inst = nullptr;
@@ -253,6 +303,17 @@ auto MakeSSBOBuffer(vkw::Allocator &allocator, VkDeviceSize size) -> vkw::Buffer
   });
 }
 
+// Compute-written indirect draw list / count buffer (accessed through BDA by
+// the cull shader, filled/read by the transfer and draw-indirect stages).
+auto MakeIndirectBuffer(vkw::Allocator &allocator, VkDeviceSize size) -> vkw::Buffer {
+  return allocator.CreateBuffer(vkw::BufferDesc{
+      .size = size,
+      .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT
+               | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT
+               | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+  });
+}
+
 auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &window,
          vkw::Allocator &allocator, const vkw::example::Scene &scene,
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
@@ -296,6 +357,15 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
                    && static_cast<std::size_t>(texture_index) < bindless_texture_indices.size()
                ? bindless_texture_indices[static_cast<std::size_t>(texture_index)]
                : 0;
+  };
+
+  // Materials rendered in the transparent pass: BLEND alpha mode, any
+  // transmission (KHR_materials_transmission is a see-through pass in the
+  // glTF spec, whatever the alpha mode), or a translucent base factor.
+  const auto is_transparent_primitive = [&](const vkw::example::ScenePrimitive &primitive) -> bool {
+    const vkw::example::SceneMaterial &material = scene.Materials()[primitive.material];
+    return material.alpha_mode == vkw::example::SceneAlphaMode::Blend
+           || material.transmission > 0.0F || material.base_color.a < 1.0F;
   };
 
   // --- Lighting state (static light).
@@ -371,6 +441,87 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   vkw::Buffer point_light_buffer = uploader.UploadBuffer(
       allocator, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT, std::as_bytes(std::span(point_lights)));
   if (point_light_buffer.Handle() == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  // --- Static draw data for compute culling and GPU-driven draws: one entry
+  // per (instance, primitive), opaque entries first so the cull dispatch can
+  // process the opaque range contiguously (used by depth prepass, forward
+  // opaque and shadow); transparent entries follow and keep CPU-sorted draws.
+  std::vector<DrawData> opaque_draw_data;
+  std::vector<DrawData> transparent_draw_data;
+  std::vector<glm::vec3> transparent_positions;
+  for (const vkw::example::SceneInstance &inst : scene.Instances()) {
+    for (std::uint32_t primitive_index = 0; primitive_index < inst.primitive_count;
+         ++primitive_index) {
+      const vkw::example::ScenePrimitive &primitive =
+          scene.Primitives()[inst.first_primitive + primitive_index];
+      glm::vec3 local_min(0.0F);
+      glm::vec3 local_max(0.0F);
+      if (primitive.index_count > 0) {
+        const auto base = static_cast<std::size_t>(primitive.base_vertex);
+        const std::uint32_t first_local = scene.Indices()[primitive.first_index];
+        local_min = local_max = scene.Vertices()[base + first_local].position;
+        for (std::uint32_t i = 1; i < primitive.index_count; ++i) {
+          const std::uint32_t local_index = scene.Indices()[primitive.first_index + i];
+          const glm::vec3 &position = scene.Vertices()[base + local_index].position;
+          local_min = glm::min(local_min, position);
+          local_max = glm::max(local_max, position);
+        }
+      }
+      const glm::vec3 local_center = (local_min + local_max) * 0.5F;
+      const glm::vec3 local_extent = (local_max - local_min) * 0.5F;
+      const glm::vec3 world_center =
+          glm::vec3(inst.world_matrix * glm::vec4(local_center, 1.0F));
+      const glm::mat3 linear(inst.world_matrix);
+      const glm::vec3 world_extent = glm::abs(linear[0]) * local_extent.x
+                                     + glm::abs(linear[1]) * local_extent.y
+                                     + glm::abs(linear[2]) * local_extent.z;
+      const DrawData draw_data{
+          .model = inst.world_matrix,
+          .aabb_center = glm::vec4(world_center, 0.0F),
+          .aabb_extent = glm::vec4(world_extent, 0.0F),
+          .first_index = primitive.first_index,
+          .index_count = primitive.index_count,
+          .base_vertex = primitive.base_vertex,
+          .material_index = primitive.material,
+      };
+      if (is_transparent_primitive(primitive)) {
+        transparent_draw_data.push_back(draw_data);
+        transparent_positions.push_back(glm::vec3(inst.world_matrix[3]));
+      } else {
+        opaque_draw_data.push_back(draw_data);
+      }
+    }
+  }
+  const std::uint32_t opaque_draw_count = static_cast<std::uint32_t>(opaque_draw_data.size());
+  std::vector<DrawData> draw_data;
+  draw_data.reserve(opaque_draw_data.size() + transparent_draw_data.size());
+  for (const DrawData &draw : opaque_draw_data) {
+    draw_data.push_back(draw);
+  }
+  std::vector<DrawItem> transparent_draw_items;
+  transparent_draw_items.reserve(transparent_draw_data.size());
+  for (std::size_t i = 0; i < transparent_draw_data.size(); ++i) {
+    const DrawData &draw = transparent_draw_data[i];
+    const std::uint32_t draw_index = static_cast<std::uint32_t>(draw_data.size());
+    draw_data.push_back(draw);
+    transparent_draw_items.push_back(DrawItem{
+        .draw_index = draw_index,
+        .first_index = draw.first_index,
+        .index_count = draw.index_count,
+        .base_vertex = draw.base_vertex,
+        .sort_position = transparent_positions[i],
+    });
+  }
+  if (draw_data.empty()) {
+    return false;
+  }
+  vkw::Buffer draw_data_buffer = uploader.UploadBuffer(
+      allocator,
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+      std::as_bytes(std::span(draw_data)));
+  if (draw_data_buffer.Handle() == VK_NULL_HANDLE) {
     return false;
   }
   {
@@ -634,8 +785,14 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     return false;
   }
 
-  vkw::ComputePipeline cull_pipeline;
-  if (cull_pipeline.Init(dev, pipeline_layout.Handle(), std::span(light_cull_comp_spv))
+  vkw::ComputePipeline light_cull_pipeline;
+  if (light_cull_pipeline.Init(dev, pipeline_layout.Handle(), std::span(light_cull_comp_spv))
+      != VK_SUCCESS) {
+    return false;
+  }
+
+  vkw::ComputePipeline draw_cull_pipeline;
+  if (draw_cull_pipeline.Init(dev, pipeline_layout.Handle(), std::span(draw_cull_comp_spv))
       != VK_SUCCESS) {
     return false;
   }
@@ -720,6 +877,13 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
           .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
       },
       shadow_image.Handle(), shadow_view.Handle(), VK_IMAGE_LAYOUT_UNDEFINED);
+  const vkw::BufferHandle draw_data_handle = graph.ImportBuffer(
+      vkw::RenderBufferDesc{
+          .name = "draw_data",
+          .size = draw_data_buffer.Size(),
+          .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      },
+      draw_data_buffer.Handle(), draw_data_buffer.Address());
 
   // Nearest sampler for the depth combined descriptor read by tile culling.
   vkw::Sampler nearest_sampler;
@@ -754,6 +918,10 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   std::vector<vkw::Buffer> lighting_buffers;
   std::vector<vkw::Buffer> tile_info_buffers;
   std::vector<vkw::Buffer> tile_light_buffers;
+  std::vector<vkw::Buffer> opaque_indirect_buffers;
+  std::vector<vkw::Buffer> opaque_count_buffers;
+  std::vector<vkw::Buffer> shadow_indirect_buffers;
+  std::vector<vkw::Buffer> shadow_count_buffers;
   std::vector<vkw::DescriptorSet> frame_sets;
 
   // Pass-sized resources recreated with the swapchain extent: the
@@ -867,6 +1035,10 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     lighting_buffers.clear();
     tile_info_buffers.clear();
     tile_light_buffers.clear();
+    opaque_indirect_buffers.clear();
+    opaque_count_buffers.clear();
+    shadow_indirect_buffers.clear();
+    shadow_count_buffers.clear();
     frame_sets.clear();
     frame_pool.Reset();
     {
@@ -878,6 +1050,9 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         return false;
       }
     }
+    const VkDeviceSize indirect_size =
+        static_cast<VkDeviceSize>(std::max<std::uint32_t>(opaque_draw_count, 1U))
+        * sizeof(VkDrawIndexedIndirectCommand);
     for (std::uint32_t i = 0; i < count; ++i) {
       pools.emplace_back();
       if (pools.back().Init(dev, queue_family) != VK_SUCCESS) {
@@ -899,11 +1074,19 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
       tile_light_buffers.push_back(MakeSSBOBuffer(
           allocator,
           static_cast<VkDeviceSize>(tile_count) * kMaxLightsPerTile * sizeof(std::uint32_t)));
+      opaque_indirect_buffers.push_back(MakeIndirectBuffer(allocator, indirect_size));
+      opaque_count_buffers.push_back(MakeIndirectBuffer(allocator, sizeof(std::uint32_t)));
+      shadow_indirect_buffers.push_back(MakeIndirectBuffer(allocator, indirect_size));
+      shadow_count_buffers.push_back(MakeIndirectBuffer(allocator, sizeof(std::uint32_t)));
       if (camera_buffers.back().Handle() == VK_NULL_HANDLE
           || frame_buffers.back().Handle() == VK_NULL_HANDLE
           || lighting_buffers.back().Handle() == VK_NULL_HANDLE
           || tile_info_buffers.back().Handle() == VK_NULL_HANDLE
-          || tile_light_buffers.back().Handle() == VK_NULL_HANDLE) {
+          || tile_light_buffers.back().Handle() == VK_NULL_HANDLE
+          || opaque_indirect_buffers.back().Handle() == VK_NULL_HANDLE
+          || opaque_count_buffers.back().Handle() == VK_NULL_HANDLE
+          || shadow_indirect_buffers.back().Handle() == VK_NULL_HANDLE
+          || shadow_count_buffers.back().Handle() == VK_NULL_HANDLE) {
         return false;
       }
       VKW_ASSERT(lighting_buffers.back().Write(std::span(&lighting_data, 1)));
@@ -1009,68 +1192,6 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     vkw::CmdBindDescriptorSet(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, pass_set);
     vkw::CmdBindDescriptorSet(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, bindless.Set());
     vkw::CmdBindDescriptorSet(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, material_set);
-  };
-
-  // Materials rendered in the transparent pass: BLEND alpha mode, any
-  // transmission (KHR_materials_transmission is a see-through pass in the
-  // glTF spec, whatever the alpha mode), or a translucent base factor.
-  const auto is_transparent_primitive = [&](const vkw::example::ScenePrimitive &primitive) -> bool {
-    const vkw::example::SceneMaterial &material = scene.Materials()[primitive.material];
-    return material.alpha_mode == vkw::example::SceneAlphaMode::Blend
-           || material.transmission > 0.0F || material.base_color.a < 1.0F;
-  };
-
-  const auto draw_scene = [&](VkCommandBuffer cmd, bool shadow_pass, bool transparent_pass,
-                              const glm::vec3 &sort_camera_pos) {
-    struct DrawItem {
-      const vkw::example::SceneInstance *inst;
-      const vkw::example::ScenePrimitive *primitive;
-      float distance_sq;
-    };
-    std::vector<DrawItem> draws;
-    draws.reserve(scene.Instances().size());
-    for (const vkw::example::SceneInstance &inst : scene.Instances()) {
-      for (std::uint32_t primitive_index = 0; primitive_index < inst.primitive_count;
-           ++primitive_index) {
-        const vkw::example::ScenePrimitive &primitive =
-            scene.Primitives()[inst.first_primitive + primitive_index];
-        if (is_transparent_primitive(primitive) != transparent_pass) {
-          continue;
-        }
-        const glm::vec3 delta = glm::vec3(inst.world_matrix[3]) - sort_camera_pos;
-        draws.push_back(DrawItem{
-            .inst = &inst,
-            .primitive = &primitive,
-            .distance_sq = glm::dot(delta, delta),
-        });
-      }
-    }
-    if (transparent_pass) {
-      // Blending is order-dependent: draw far instances first.
-      std::sort(draws.begin(), draws.end(),
-                [](const DrawItem &a, const DrawItem &b) { return a.distance_sq > b.distance_sq; });
-    }
-    for (const DrawItem &draw : draws) {
-      const vkw::example::SceneInstance &inst = *draw.inst;
-      const vkw::example::ScenePrimitive &primitive = *draw.primitive;
-      if (shadow_pass) {
-        const ShadowPush push{
-            .model = inst.world_matrix,
-            .light_view_proj = light_view_proj,
-        };
-        vkw::CmdPushConstants(dev, cmd, pipeline_layout.Handle(),
-                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
-      } else {
-        const ForwardPush push{
-            .model = inst.world_matrix,
-            .material_index = primitive.material,
-        };
-        vkw::CmdPushConstants(dev, cmd, pipeline_layout.Handle(),
-                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
-      }
-      vkw::CmdDrawIndexed(dev, cmd, primitive.index_count, 1, primitive.first_index,
-                          primitive.base_vertex, 0);
-    }
   };
 
   bool ok = true;
@@ -1261,8 +1382,122 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         },
         tile_light_buffers[slot].Handle());
+    const auto import_indirect_buffer = [&](const vkw::Buffer &buffer,
+                                            const char *name) -> vkw::BufferHandle {
+      return graph.ImportFrameBuffer(
+          vkw::RenderBufferDesc{
+              .name = name,
+              .size = buffer.Size(),
+              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                       | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                       | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+          },
+          buffer.Handle(), buffer.Address());
+    };
+    const vkw::BufferHandle opaque_indirect_handle =
+        import_indirect_buffer(opaque_indirect_buffers[slot], "opaque_indirect");
+    const vkw::BufferHandle opaque_count_handle =
+        import_indirect_buffer(opaque_count_buffers[slot], "opaque_count");
+    const vkw::BufferHandle shadow_indirect_handle =
+        import_indirect_buffer(shadow_indirect_buffers[slot], "shadow_indirect");
+    const vkw::BufferHandle shadow_count_handle =
+        import_indirect_buffer(shadow_count_buffers[slot], "shadow_count");
+
+    graph.AddPass("cull reset", [&](vkw::PassBuilder &pass) {
+      const vkw::BufferAccess transfer_write{
+          .stage = vkw::stage::kTransfer,
+          .access = vkw::access::kTransferWrite,
+      };
+      pass.Write(opaque_count_handle, transfer_write);
+      pass.Write(shadow_count_handle, transfer_write);
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdFillBuffer(dev, pass_cmd, ctx.Buffer(opaque_count_handle), 0,
+                           sizeof(std::uint32_t), 0);
+        vkw::CmdFillBuffer(dev, pass_cmd, ctx.Buffer(shadow_count_handle), 0,
+                           sizeof(std::uint32_t), 0);
+      });
+    });
+
+    graph.AddPass("cull opaque", [&](vkw::PassBuilder &pass) {
+      pass.Read(draw_data_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kComputeShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
+      pass.Write(opaque_indirect_handle, vkw::BufferAccess{
+                                             .stage = vkw::stage::kComputeShader,
+                                             .access = vkw::access::kShaderStorageWrite,
+                                         });
+      pass.ReadWrite(opaque_count_handle,
+                     vkw::BufferAccess{
+                         .stage = vkw::stage::kComputeShader,
+                         .access = vkw::access::kShaderStorageRead
+                                   | vkw::access::kShaderStorageWrite,
+                     });
+      pass.Record([&](vkw::PassContext &ctx) {
+        if (opaque_draw_count == 0) {
+          return;
+        }
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        const CullPush push{
+            .view_proj = view_proj,
+            .draw_data_address = draw_data_buffer.Address(),
+            .indirect_address = opaque_indirect_buffers[slot].Address(),
+            .count_address = opaque_count_buffers[slot].Address(),
+            .first_draw = 0,
+            .draw_count = opaque_draw_count,
+        };
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             draw_cull_pipeline.Handle());
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
+        vkw::CmdDispatch(dev, pass_cmd, (opaque_draw_count + 63U) / 64U);
+      });
+    });
+
+    graph.AddPass("cull shadow", [&](vkw::PassBuilder &pass) {
+      pass.Read(draw_data_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kComputeShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
+      pass.Write(shadow_indirect_handle, vkw::BufferAccess{
+                                             .stage = vkw::stage::kComputeShader,
+                                             .access = vkw::access::kShaderStorageWrite,
+                                         });
+      pass.ReadWrite(shadow_count_handle,
+                     vkw::BufferAccess{
+                         .stage = vkw::stage::kComputeShader,
+                         .access = vkw::access::kShaderStorageRead
+                                   | vkw::access::kShaderStorageWrite,
+                     });
+      pass.Record([&](vkw::PassContext &ctx) {
+        if (opaque_draw_count == 0) {
+          return;
+        }
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        const CullPush push{
+            .view_proj = light_view_proj,
+            .draw_data_address = draw_data_buffer.Address(),
+            .indirect_address = shadow_indirect_buffers[slot].Address(),
+            .count_address = shadow_count_buffers[slot].Address(),
+            .first_draw = 0,
+            .draw_count = opaque_draw_count,
+        };
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             draw_cull_pipeline.Handle());
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
+        vkw::CmdDispatch(dev, pass_cmd, (opaque_draw_count + 63U) / 64U);
+      });
+    });
 
     graph.AddPass("shadow", [&](vkw::PassBuilder &pass) {
+      pass.Read(draw_data_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kVertexShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
+      pass.Read(shadow_indirect_handle, vkw::buffer_access::IndirectRead());
+      pass.Read(shadow_count_handle, vkw::buffer_access::IndirectRead());
       pass.DepthStencilTarget(shadow_handle, vkw::DepthStencilTargetDesc{
                                                  .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
                                                  .store_op = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1274,15 +1509,32 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                              shadow_pipeline.Handle());
         bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        const ShadowPush push{
+            .light_view_proj = light_view_proj,
+            .draw_data_address = draw_data_buffer.Address(),
+        };
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
         vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
         vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
                                 scene.Indices().size() * sizeof(std::uint32_t),
                                 VK_INDEX_TYPE_UINT32);
-        draw_scene(pass_cmd, true, false, camera_position);
+        if (opaque_draw_count > 0) {
+          vkw::CmdDrawIndexedIndirectCount(
+              dev, pass_cmd, ctx.Buffer(shadow_indirect_handle), 0,
+              ctx.Buffer(shadow_count_handle), 0, opaque_draw_count,
+              static_cast<std::uint32_t>(sizeof(VkDrawIndexedIndirectCommand)));
+        }
       });
     });
 
     graph.AddPass("depth prepass", [&](vkw::PassBuilder &pass) {
+      pass.Read(draw_data_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kVertexShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
+      pass.Read(opaque_indirect_handle, vkw::buffer_access::IndirectRead());
+      pass.Read(opaque_count_handle, vkw::buffer_access::IndirectRead());
       pass.DepthStencilTarget(msaa_depth_handle,
                               vkw::DepthStencilTargetDesc{
                                   .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -1303,11 +1555,19 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                              depth_pipeline.Handle());
         bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        const DrawPush push{.draw_data_address = draw_data_buffer.Address()};
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
         vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
         vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
                                 scene.Indices().size() * sizeof(std::uint32_t),
                                 VK_INDEX_TYPE_UINT32);
-        draw_scene(pass_cmd, false, false, camera_position);
+        if (opaque_draw_count > 0) {
+          vkw::CmdDrawIndexedIndirectCount(
+              dev, pass_cmd, ctx.Buffer(opaque_indirect_handle), 0,
+              ctx.Buffer(opaque_count_handle), 0, opaque_draw_count,
+              static_cast<std::uint32_t>(sizeof(VkDrawIndexedIndirectCommand)));
+        }
       });
     });
 
@@ -1329,7 +1589,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         const VkCommandBuffer pass_cmd = ctx.Cmd();
         const std::uint32_t tiles_x = (extent.width + kTileSize - 1) / kTileSize;
         const std::uint32_t tiles_y = (extent.height + kTileSize - 1) / kTileSize;
-        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline.Handle());
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             light_cull_pipeline.Handle());
         vkw::CmdBindDescriptorSet(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                   pipeline_layout.Handle(), 0, frame_sets[slot]);
         vkw::CmdBindDescriptorSet(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1372,10 +1633,16 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
                                        .stage = vkw::stage::kFragmentShader,
                                        .access = vkw::access::kShaderStorageRead,
                                    });
+      pass.Read(draw_data_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kVertexShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
     };
 
     graph.AddPass("forward opaque", [&](vkw::PassBuilder &pass) {
       add_forward_resources(pass);
+      pass.Read(opaque_indirect_handle, vkw::buffer_access::IndirectRead());
+      pass.Read(opaque_count_handle, vkw::buffer_access::IndirectRead());
       pass.ColorTarget(msaa_color_handle, vkw::ColorTargetDesc{
                                               .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
                                               .store_op = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1392,11 +1659,19 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                              forward_pipeline.Handle());
         bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        const DrawPush push{.draw_data_address = draw_data_buffer.Address()};
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
         vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
         vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
                                 scene.Indices().size() * sizeof(std::uint32_t),
                                 VK_INDEX_TYPE_UINT32);
-        draw_scene(pass_cmd, false, false, camera_position);
+        if (opaque_draw_count > 0) {
+          vkw::CmdDrawIndexedIndirectCount(
+              dev, pass_cmd, ctx.Buffer(opaque_indirect_handle), 0,
+              ctx.Buffer(opaque_count_handle), 0, opaque_draw_count,
+              static_cast<std::uint32_t>(sizeof(VkDrawIndexedIndirectCommand)));
+        }
       });
     });
 
@@ -1424,11 +1699,26 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                              transparent_pipeline.Handle());
         bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        const DrawPush push{.draw_data_address = draw_data_buffer.Address()};
+        vkw::CmdPushConstants(dev, pass_cmd, pipeline_layout.Handle(),
+                              VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, push);
         vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
         vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
                                 scene.Indices().size() * sizeof(std::uint32_t),
                                 VK_INDEX_TYPE_UINT32);
-        draw_scene(pass_cmd, false, true, camera_position);
+        // Blending is order-dependent: draw far instances first.
+        for (DrawItem &item : transparent_draw_items) {
+          const glm::vec3 delta = item.sort_position - camera_position;
+          item.distance_sq = glm::dot(delta, delta);
+        }
+        std::sort(transparent_draw_items.begin(), transparent_draw_items.end(),
+                  [](const DrawItem &a, const DrawItem &b) {
+                    return a.distance_sq > b.distance_sq;
+                  });
+        for (const DrawItem &item : transparent_draw_items) {
+          vkw::CmdDrawIndexed(dev, pass_cmd, item.index_count, 1, item.first_index,
+                              item.base_vertex, item.draw_index);
+        }
       });
     });
 

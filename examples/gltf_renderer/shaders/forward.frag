@@ -64,17 +64,10 @@ layout(set = 3, binding = 0, std430) readonly buffer MaterialBuffer {
     MaterialData materials[];
 } material_ssbo;
 
-layout(push_constant) uniform PushData {
-    mat4 model;
-    uint material_index;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-} pc;
-
 layout(location = 0) in vec3 v_world_pos;
 layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
+layout(location = 3) flat in uint v_material_index;
 
 layout(location = 0) out vec4 out_color;
 
@@ -171,7 +164,7 @@ vec4 SampleBindless(uint index, vec2 uv) {
 }
 
 void main() {
-    const MaterialData material = material_ssbo.materials[pc.material_index];
+    const MaterialData material = material_ssbo.materials[v_material_index];
     const vec4 base_sample = SampleBindless(material.texture_indices.x, v_uv);
     const vec3 base_color = base_sample.rgb * material.base_color.rgb;
     // Transmission materials have no diffuse response: suppress the diffuse

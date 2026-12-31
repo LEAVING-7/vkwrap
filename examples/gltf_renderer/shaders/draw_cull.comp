@@ -1,0 +1,104 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// GPU visibility culling for the glTF renderer: one invocation per draw
+// item. Draws whose world-space AABB intersects the view frustum are
+// appended to an indirect command list; the count buffer holds the number
+// of visible draws. The same shader is used for the camera (opaque draws
+// feeding the depth prepass and forward pass) and the shadow frustum.
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform CullPush {
+    mat4 view_proj;
+    uint64_t draw_data_address;
+    uint64_t indirect_address;
+    uint64_t count_address;
+    uint first_draw;
+    uint draw_count;
+} pc;
+
+struct DrawData {
+    mat4 model;
+    vec4 aabb_center;
+    vec4 aabb_extent;
+    uint first_index;
+    uint index_count;
+    int base_vertex;
+    uint material_index;
+};
+
+// Must match VkDrawIndexedIndirectCommand.
+struct DrawCommand {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer DrawDataBuffer {
+    DrawData draws[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CommandBuffer {
+    DrawCommand commands[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CountBuffer {
+    uint count;
+};
+
+vec4 NormalizePlane(vec4 plane) {
+    const float length_xyz = length(plane.xyz);
+    return length_xyz > 1e-8 ? plane / length_xyz : plane;
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.draw_count) {
+        return;
+    }
+    const uint draw_index = pc.first_draw + index;
+
+    DrawDataBuffer draw_data = DrawDataBuffer(pc.draw_data_address);
+    const DrawData draw = draw_data.draws[draw_index];
+
+    // Rows of the column-major view_proj matrix (clip = M * world).
+    const vec4 row0 = vec4(pc.view_proj[0].x, pc.view_proj[1].x, pc.view_proj[2].x,
+                           pc.view_proj[3].x);
+    const vec4 row1 = vec4(pc.view_proj[0].y, pc.view_proj[1].y, pc.view_proj[2].y,
+                           pc.view_proj[3].y);
+    const vec4 row2 = vec4(pc.view_proj[0].z, pc.view_proj[1].z, pc.view_proj[2].z,
+                           pc.view_proj[3].z);
+    const vec4 row3 = vec4(pc.view_proj[0].w, pc.view_proj[1].w, pc.view_proj[2].w,
+                           pc.view_proj[3].w);
+
+    // Vulkan clip space: -w <= x,y <= w and 0 <= z <= w.
+    const vec4 planes[6] = vec4[6](
+        NormalizePlane(row3 + row0),  // left
+        NormalizePlane(row3 - row0),  // right
+        NormalizePlane(row3 + row1),  // bottom
+        NormalizePlane(row3 - row1),  // top
+        NormalizePlane(row2),         // near
+        NormalizePlane(row3 - row2)   // far
+    );
+
+    const vec3 center = draw.aabb_center.xyz;
+    const vec3 extent = draw.aabb_extent.xyz;
+    for (int i = 0; i < 6; ++i) {
+        const vec4 plane = planes[i];
+        const float distance =
+            dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent);
+        if (distance < 0.0) {
+            return;
+        }
+    }
+
+    CommandBuffer commands = CommandBuffer(pc.indirect_address);
+    CountBuffer count = CountBuffer(pc.count_address);
+    const uint slot = atomicAdd(count.count, 1u);
+    commands.commands[slot] = DrawCommand(draw.index_count, 1u, draw.first_index,
+                                           draw.base_vertex, draw_index);
+}
