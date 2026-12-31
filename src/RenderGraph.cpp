@@ -1,6 +1,7 @@
 #include "vkw/RenderGraph.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <span>
@@ -377,7 +378,12 @@ struct ResourceSlot {
   VkAccessFlags2 first_use_access = 0;
   VkPipelineStageFlags2 last_use_stage = 0;
   VkAccessFlags2 last_use_access = 0;
-  std::size_t plan_index = 0;
+  bool frame_used = false;
+  std::uint32_t frame_first = 0;
+  std::uint32_t frame_last = 0;
+  VkDeviceSize memory_size = 0;
+  VkDeviceSize memory_offset = 0;
+  bool memory_aliased = false;
 };
 
 auto SlotName(const ResourceSlot &slot) -> const std::string & {
@@ -721,6 +727,87 @@ auto PlanSubresourceTransition(SubresourceState &state, ResourceKind kind,
   return decision;
 }
 
+auto SameRenderImageDesc(const RenderImageDesc &a, const RenderImageDesc &b) -> bool {
+  return a.name == b.name && a.format == b.format && a.extent.width == b.extent.width
+         && a.extent.height == b.extent.height && a.aspect == b.aspect && a.usage == b.usage
+         && a.mip_levels == b.mip_levels && a.array_layers == b.array_layers
+         && a.samples == b.samples && a.image_type == b.image_type && a.depth == b.depth
+         && a.flags == b.flags && a.view_formats == b.view_formats;
+}
+
+auto SameRenderBufferDesc(const RenderBufferDesc &a, const RenderBufferDesc &b) -> bool {
+  return a.name == b.name && a.size == b.size && a.usage == b.usage;
+}
+
+auto SameSubresourceRange(const SubresourceRange &a, const SubresourceRange &b) -> bool {
+  return a.base_mip == b.base_mip && a.mip_count == b.mip_count && a.base_layer == b.base_layer
+         && a.layer_count == b.layer_count && a.aspect == b.aspect;
+}
+
+auto SameImageViewDesc(const ImageViewDesc &a, const ImageViewDesc &b) -> bool {
+  return a.format == b.format && a.view_type == b.view_type && a.components.r == b.components.r
+         && a.components.g == b.components.g && a.components.b == b.components.b
+         && a.components.a == b.components.a;
+}
+
+auto SameBufferViewDesc(const BufferViewDesc &a, const BufferViewDesc &b) -> bool {
+  return a.format == b.format && a.offset == b.offset && a.range == b.range;
+}
+
+auto SameResourceUseDecl(const ResourceUseDecl &a, const ResourceUseDecl &b) -> bool {
+  return a.kind == b.kind && a.handle_index == b.handle_index && a.mode == b.mode
+         && a.stage == b.stage && a.access == b.access && a.layout == b.layout
+         && SameSubresourceRange(a.range, b.range) && SameImageViewDesc(a.image_view, b.image_view)
+         && SameBufferViewDesc(a.buffer_view, b.buffer_view);
+}
+
+auto SameResolveTarget(const ResolveTarget &a, const ResolveTarget &b) -> bool {
+  return a.image.index == b.image.index && a.mode == b.mode && a.layout == b.layout
+         && a.stage == b.stage && a.access == b.access;
+}
+
+auto SameColorTargetDesc(const ColorTargetDesc &a, const ColorTargetDesc &b) -> bool {
+  return a.load_op == b.load_op && a.store_op == b.store_op
+         && std::memcmp(&a.clear_value, &b.clear_value, sizeof(VkClearValue)) == 0
+         && a.layout == b.layout && a.stage == b.stage && a.access == b.access
+         && SameResolveTarget(a.resolve, b.resolve);
+}
+
+auto SameDepthStencilTargetDesc(const DepthStencilTargetDesc &a, const DepthStencilTargetDesc &b)
+    -> bool {
+  return a.load_op == b.load_op && a.store_op == b.store_op
+         && std::memcmp(&a.clear_value, &b.clear_value, sizeof(VkClearValue)) == 0
+         && a.layout == b.layout && a.stage == b.stage && a.access == b.access
+         && SameResolveTarget(a.resolve, b.resolve);
+}
+
+auto SamePassRenderDecl(const PassRenderDecl &a, const PassRenderDecl &b) -> bool {
+  if (a.colors.size() != b.colors.size() || a.has_depth != b.has_depth
+      || a.has_render_area != b.has_render_area || a.custom_rendering != b.custom_rendering
+      || a.auto_viewport_scissor != b.auto_viewport_scissor) {
+    return false;
+  }
+  if (a.has_render_area
+      && (a.render_area.offset.x != b.render_area.offset.x
+          || a.render_area.offset.y != b.render_area.offset.y
+          || a.render_area.extent.width != b.render_area.extent.width
+          || a.render_area.extent.height != b.render_area.extent.height)) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.colors.size(); ++i) {
+    if (a.colors[i].image.index != b.colors[i].image.index
+        || !SameColorTargetDesc(a.colors[i].desc, b.colors[i].desc)) {
+      return false;
+    }
+  }
+  if (a.has_depth
+      && (a.depth.image.index != b.depth.image.index
+          || !SameDepthStencilTargetDesc(a.depth.desc, b.depth.desc))) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 struct RenderGraphImpl {
@@ -749,10 +836,17 @@ struct RenderGraphImpl {
   SlotPool<ImageTag> image_pool_;
   SlotPool<BufferTag> buffer_pool_;
   std::vector<PassRecord> passes_;
+  std::uint32_t pass_count_ = 0;
   std::vector<ReleaseDecl> releases_;
   std::uint64_t current_frame_ = 0;
   std::uint64_t completed_frame_ = 0;
-  GraphPlan plan_;
+  std::vector<BatchPlan> batches_;
+  std::vector<PassDependencyPlan> dependencies_;
+  std::vector<std::uint32_t> eliminated_pass_indices_;
+  mutable GraphPlan plan_;
+  mutable bool plan_built_ = false;
+  std::vector<VkImageMemoryBarrier2> image_barrier_scratch_;
+  std::vector<VkBufferMemoryBarrier2> buffer_barrier_scratch_;
   std::vector<CompiledPass> compiled_passes_;
   std::vector<InternalBarrier> release_barriers_;
   std::vector<TransientSlotRef> used_transient_slots_;
@@ -805,6 +899,45 @@ struct RenderGraphImpl {
   };
 
   std::vector<std::unique_ptr<FrameAliasResources>> pending_alias_frames_;
+
+  struct ImageResourceSnapshot {
+    std::uint32_t slot_index = 0;
+    ResourceOrigin origin = ResourceOrigin::Persistent;
+    RenderImageDesc desc;
+    VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool has_final_layout = false;
+    VkImageLayout final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  };
+
+  struct BufferResourceSnapshot {
+    std::uint32_t slot_index = 0;
+    ResourceOrigin origin = ResourceOrigin::Persistent;
+    RenderBufferDesc desc;
+  };
+
+  struct PassDeclSnapshot {
+    std::string name;
+    std::uint32_t queue_index = 0;
+    bool side_effect = false;
+    std::vector<ResourceUseDecl> uses;
+    PassRenderDecl render;
+    std::vector<std::string> after;
+  };
+
+  struct TopologyCache {
+    bool valid = false;
+    CompileOptions options;
+    std::vector<ImageResourceSnapshot> images;
+    std::vector<BufferResourceSnapshot> buffers;
+    std::vector<PassDeclSnapshot> passes;
+    std::vector<ValidatedRelease> explicit_releases;
+    std::vector<ValidatedRelease> validated_releases;
+    std::vector<VkImageUsageFlags> image_usage;
+    std::vector<VkImageCreateFlags> image_flags;
+    std::vector<VkBufferUsageFlags> buffer_usage;
+  };
+
+  TopologyCache topology_cache_;
   bool memory_aliasing_enabled_ = false;
   bool compiled_ = false;
   bool recorded_ = false;
@@ -820,9 +953,14 @@ struct RenderGraphImpl {
   auto Fail(std::string message) -> bool {
     error_ = std::move(message);
     plan_ = {};
+    plan_built_ = false;
+    batches_.clear();
+    dependencies_.clear();
+    eliminated_pass_indices_.clear();
     compiled_passes_.clear();
     release_barriers_.clear();
     used_transient_slots_.clear();
+    topology_cache_.valid = false;
     compiled_ = false;
     recorded_ = false;
     return false;
@@ -947,7 +1085,11 @@ struct RenderGraphImpl {
         ++it;
       }
     }
-    for (ImageHandle handle : frame_image_handles_) {
+    // Release frame handles in reverse creation order so LIFO re-acquisition
+    // next frame yields the same slot indices for an identical declaration
+    // order (lets structural topology caching reuse slot-indexed plans).
+    for (auto it = frame_image_handles_.rbegin(); it != frame_image_handles_.rend(); ++it) {
+      const ImageHandle handle = *it;
       image_pool_.Release(handle);
       if (handle.index < image_slots_.size()) {
         image_slots_[handle.index] = ResourceSlot{};
@@ -959,7 +1101,8 @@ struct RenderGraphImpl {
                        [this](ImageHandle handle) { return !image_pool_.Validate(handle); }),
         image_handles_.end());
 
-    for (BufferHandle handle : frame_buffer_handles_) {
+    for (auto it = frame_buffer_handles_.rbegin(); it != frame_buffer_handles_.rend(); ++it) {
+      const BufferHandle handle = *it;
       buffer_pool_.Release(handle);
       if (handle.index < buffer_slots_.size()) {
         buffer_slots_[handle.index] = ResourceSlot{};
@@ -971,12 +1114,9 @@ struct RenderGraphImpl {
                        [this](BufferHandle handle) { return !buffer_pool_.Validate(handle); }),
         buffer_handles_.end());
 
-    passes_.clear();
+    pass_count_ = 0;
     releases_.clear();
-    plan_ = {};
-    compiled_passes_.clear();
-    release_barriers_.clear();
-    used_transient_slots_.clear();
+    plan_built_ = false;
     compiled_ = false;
     recorded_ = false;
     error_.clear();
@@ -1003,7 +1143,7 @@ struct RenderGraphImpl {
     });
   }
 
-  auto MergeRawBarriers(const std::vector<RawBarrier> &raw, std::vector<BarrierPlan> &plan_out,
+  auto MergeRawBarriers(const std::vector<RawBarrier> &raw,
                         std::vector<InternalBarrier> &internal_out) -> void {
     struct BarrierKey {
       std::uint32_t slot_index = 0;
@@ -1071,25 +1211,8 @@ struct RenderGraphImpl {
     }
 
     for (Group &group : groups) {
-      const ResourceSlot &slot = SlotAt(group.key.kind, group.key.slot_index);
       auto emit = [&](std::uint32_t base_mip, std::uint32_t mip_count, std::uint32_t base_layer,
                       std::uint32_t layer_count) {
-        BarrierPlan plan;
-        plan.resource = SlotName(slot);
-        plan.kind = group.key.kind;
-        plan.src_stage = group.key.src_stage;
-        plan.src_access = group.key.src_access;
-        plan.dst_stage = group.key.dst_stage;
-        plan.dst_access = group.key.dst_access;
-        plan.old_layout = group.key.old_layout;
-        plan.new_layout = group.key.new_layout;
-        plan.range.base_mip = base_mip;
-        plan.range.mip_count = mip_count;
-        plan.range.base_layer = base_layer;
-        plan.range.layer_count = layer_count;
-        plan.range.aspect = group.key.aspect;
-        plan_out.push_back(plan);
-
         InternalBarrier internal;
         internal.slot_index = group.key.slot_index;
         internal.kind = group.key.kind;
@@ -1148,17 +1271,211 @@ struct RenderGraphImpl {
     }
   }
 
+  auto TryReuseTopology(const CompileOptions &options) -> bool {
+    const TopologyCache &cache = topology_cache_;
+    if (!cache.valid) {
+      return false;
+    }
+    if (cache.options.keep_program_order != options.keep_program_order
+        || cache.options.enable_dead_code_elimination != options.enable_dead_code_elimination
+        || cache.options.enable_memory_aliasing != options.enable_memory_aliasing) {
+      return false;
+    }
+    if (image_handles_.size() != cache.images.size()
+        || buffer_handles_.size() != cache.buffers.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < image_handles_.size(); ++i) {
+      const ImageHandle handle = image_handles_[i];
+      const ImageResourceSnapshot &snap = cache.images[i];
+      if (handle.index != snap.slot_index || !image_pool_.Validate(handle)
+          || handle.index >= image_slots_.size()) {
+        return false;
+      }
+      const ResourceSlot &slot = image_slots_[handle.index];
+      if (slot.kind != ResourceKind::Image || slot.origin != snap.origin
+          || !SameRenderImageDesc(slot.image_desc, snap.desc)
+          || slot.initial_layout != snap.initial_layout
+          || slot.has_final_layout != snap.has_final_layout
+          || slot.final_layout != snap.final_layout) {
+        return false;
+      }
+      if (slot.origin != ResourceOrigin::Transient && slot.image == VK_NULL_HANDLE) {
+        return false;
+      }
+    }
+    for (std::size_t i = 0; i < buffer_handles_.size(); ++i) {
+      const BufferHandle handle = buffer_handles_[i];
+      const BufferResourceSnapshot &snap = cache.buffers[i];
+      if (handle.index != snap.slot_index || !buffer_pool_.Validate(handle)
+          || handle.index >= buffer_slots_.size()) {
+        return false;
+      }
+      const ResourceSlot &slot = buffer_slots_[handle.index];
+      if (slot.kind != ResourceKind::Buffer || slot.origin != snap.origin
+          || !SameRenderBufferDesc(slot.buffer_desc, snap.desc)) {
+        return false;
+      }
+      if (slot.origin != ResourceOrigin::Transient && slot.buffer == VK_NULL_HANDLE) {
+        return false;
+      }
+    }
+    if (passes_.size() != cache.passes.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < passes_.size(); ++i) {
+      const PassRecord &pass = passes_[i];
+      const PassDeclSnapshot &snap = cache.passes[i];
+      if (pass.name != snap.name || pass.queue_index != snap.queue_index
+          || pass.side_effect != snap.side_effect || pass.after != snap.after
+          || !SamePassRenderDecl(pass.render, snap.render)
+          || pass.uses.size() != snap.uses.size()) {
+        return false;
+      }
+      for (std::size_t u = 0; u < pass.uses.size(); ++u) {
+        const ResourceUseDecl &use = pass.uses[u];
+        if (!SameResourceUseDecl(use, snap.uses[u])) {
+          return false;
+        }
+        if (use.kind == ResourceKind::Image) {
+          if (!image_pool_.Validate(ImageHandle{use.handle_index, use.handle_generation})) {
+            return false;
+          }
+        } else if (!buffer_pool_.Validate(BufferHandle{use.handle_index, use.handle_generation})) {
+          return false;
+        }
+      }
+      for (const ColorTargetDecl &color : pass.render.colors) {
+        if (!image_pool_.Validate(color.image)) {
+          return false;
+        }
+        if (color.desc.resolve.image && !image_pool_.Validate(color.desc.resolve.image)) {
+          return false;
+        }
+      }
+      if (pass.render.has_depth) {
+        if (!image_pool_.Validate(pass.render.depth.image)) {
+          return false;
+        }
+        if (pass.render.depth.desc.resolve.image
+            && !image_pool_.Validate(pass.render.depth.desc.resolve.image)) {
+          return false;
+        }
+      }
+    }
+    if (releases_.size() != cache.explicit_releases.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < releases_.size(); ++i) {
+      const ReleaseDecl &release = releases_[i];
+      if (!image_pool_.Validate(release.handle)
+          || release.handle.index != cache.explicit_releases[i].slot_index
+          || release.layout != cache.explicit_releases[i].layout) {
+        return false;
+      }
+    }
+    for (const ImageHandle handle : image_handles_) {
+      if (handle.index >= cache.image_usage.size() || handle.index >= cache.image_flags.size()) {
+        return false;
+      }
+    }
+    for (const BufferHandle handle : buffer_handles_) {
+      if (handle.index >= cache.buffer_usage.size()) {
+        return false;
+      }
+    }
+    for (const ImageHandle handle : image_handles_) {
+      ResourceSlot &slot = image_slots_[handle.index];
+      slot.effective_image_usage = cache.image_usage[handle.index];
+      slot.effective_image_flags = cache.image_flags[handle.index];
+    }
+    for (const BufferHandle handle : buffer_handles_) {
+      buffer_slots_[handle.index].effective_buffer_usage = cache.buffer_usage[handle.index];
+    }
+    return true;
+  }
+
+  void FillTopologyCache(const CompileOptions &options,
+                         const std::vector<ValidatedRelease> &validated_releases,
+                         const std::vector<ValidatedRelease> &explicit_releases) {
+    TopologyCache &cache = topology_cache_;
+    cache = TopologyCache{};
+    cache.options = options;
+    cache.images.reserve(image_handles_.size());
+    for (const ImageHandle handle : image_handles_) {
+      const ResourceSlot &slot = image_slots_[handle.index];
+      cache.images.push_back(ImageResourceSnapshot{
+          .slot_index = handle.index,
+          .origin = slot.origin,
+          .desc = slot.image_desc,
+          .initial_layout = slot.initial_layout,
+          .has_final_layout = slot.has_final_layout,
+          .final_layout = slot.final_layout,
+      });
+    }
+    cache.buffers.reserve(buffer_handles_.size());
+    for (const BufferHandle handle : buffer_handles_) {
+      const ResourceSlot &slot = buffer_slots_[handle.index];
+      cache.buffers.push_back(BufferResourceSnapshot{
+          .slot_index = handle.index,
+          .origin = slot.origin,
+          .desc = slot.buffer_desc,
+      });
+    }
+    cache.passes.reserve(passes_.size());
+    for (const PassRecord &pass : passes_) {
+      cache.passes.push_back(PassDeclSnapshot{
+          .name = pass.name,
+          .queue_index = pass.queue_index,
+          .side_effect = pass.side_effect,
+          .uses = pass.uses,
+          .render = pass.render,
+          .after = pass.after,
+      });
+    }
+    cache.explicit_releases = explicit_releases;
+    cache.validated_releases = validated_releases;
+    cache.image_usage.assign(image_slots_.size(), 0);
+    cache.image_flags.assign(image_slots_.size(), 0);
+    for (const ImageHandle handle : image_handles_) {
+      const ResourceSlot &slot = image_slots_[handle.index];
+      cache.image_usage[handle.index] = slot.effective_image_usage;
+      cache.image_flags[handle.index] = slot.effective_image_flags;
+    }
+    cache.buffer_usage.assign(buffer_slots_.size(), 0);
+    for (const BufferHandle handle : buffer_handles_) {
+      cache.buffer_usage[handle.index] = buffer_slots_[handle.index].effective_buffer_usage;
+    }
+    cache.valid = true;
+  }
+
   auto Compile(const CompileOptions &options) -> bool {
     if (compiled_) {
       return Fail("Compile already called this frame");
     }
     error_.clear();
-    plan_ = {};
+    if (passes_.size() > pass_count_) {
+      passes_.resize(pass_count_);
+    }
+    memory_aliasing_enabled_ = options.enable_memory_aliasing;
+    recorded_ = false;
+    if (TryReuseTopology(options)) {
+      if (!ComputeBarriers(topology_cache_.validated_releases)) {
+        return false;
+      }
+      plan_built_ = false;
+      compiled_ = true;
+      recorded_ = false;
+      return true;
+    }
+    // Topology changed (or first frame): full validation / DAG / schedule.
+    plan_built_ = false;
+    batches_.clear();
+    dependencies_.clear();
+    eliminated_pass_indices_.clear();
     compiled_passes_.clear();
     release_barriers_.clear();
     used_transient_slots_.clear();
-    memory_aliasing_enabled_ = options.enable_memory_aliasing;
-    recorded_ = false;
 
     // ---- Validate resources -------------------------------------------------
     auto validate_resource = [&](const ResourceSlot &slot, std::string_view origin) -> bool {
@@ -1233,6 +1550,7 @@ struct RenderGraphImpl {
 
     // ---- Validate releases --------------------------------------------------
     std::vector<ValidatedRelease> validated_releases;
+    std::vector<ValidatedRelease> explicit_releases;
     std::unordered_set<std::uint64_t> released_keys;
     for (const ReleaseDecl &release : releases_) {
       ResourceSlot *slot = FindImageSlot(release.handle);
@@ -1248,6 +1566,7 @@ struct RenderGraphImpl {
       if (!released_keys.insert(key).second) {
         return Fail(std::format("ReleaseImage: duplicate release for image '{}'", SlotName(*slot)));
       }
+      explicit_releases.push_back(ValidatedRelease{slot_index, release.layout});
       validated_releases.push_back(ValidatedRelease{slot_index, release.layout});
     }
     // Implicit postamble releases from SetFinalLayout(); explicit ReleaseImage()
@@ -1530,6 +1849,54 @@ struct RenderGraphImpl {
           attachment.store_op = desc.store_op;
           attachment.clear_value = desc.clear_value;
           attachment.layout = desc.layout;
+          if (desc.resolve.image) {
+            if (desc.resolve.mode == VK_RESOLVE_MODE_NONE) {
+              return Fail(
+                  std::format("pass '{}': depth/stencil resolve target '{}' uses resolve "
+                              "mode NONE",
+                              pass.name, SlotName(slot)));
+            }
+            if (!add_attachment(desc.resolve.image, "depth/stencil resolve target",
+                                desc.resolve.stage, desc.resolve.access, desc.resolve.layout,
+                                attachment.resolve_slot_index)) {
+              return false;
+            }
+            const ResourceSlot &resolve_slot =
+                SlotAt(ResourceKind::Image, attachment.resolve_slot_index);
+            if ((resolve_slot.image_desc.aspect
+                 & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                == 0) {
+              return Fail(std::format(
+                  "pass '{}': depth/stencil resolve target '{}' has no depth/stencil aspect",
+                  pass.name, SlotName(resolve_slot)));
+            }
+            if (resolve_slot.image_desc.aspect != slot.image_desc.aspect) {
+              return Fail(std::format(
+                  "pass '{}': depth/stencil resolve target '{}' aspect must match target '{}'",
+                  pass.name, SlotName(resolve_slot), SlotName(slot)));
+            }
+            if (resolve_slot.image_desc.format != slot.image_desc.format
+                || resolve_slot.image_desc.extent.width != slot.image_desc.extent.width
+                || resolve_slot.image_desc.extent.height != slot.image_desc.extent.height) {
+              return Fail(std::format(
+                  "pass '{}': depth/stencil resolve target '{}' must match target '{}' format "
+                  "and extent",
+                  pass.name, SlotName(resolve_slot), SlotName(slot)));
+            }
+            if (slot.image_desc.samples == VK_SAMPLE_COUNT_1_BIT) {
+              return Fail(std::format(
+                  "pass '{}': depth/stencil target '{}' must be multisampled when resolve is used",
+                  pass.name, SlotName(slot)));
+            }
+            if (resolve_slot.image_desc.samples != VK_SAMPLE_COUNT_1_BIT) {
+              return Fail(
+                  std::format("pass '{}': depth/stencil resolve target '{}' must be single-sampled",
+                              pass.name, SlotName(resolve_slot)));
+            }
+            attachment.has_resolve = true;
+            attachment.resolve_mode = desc.resolve.mode;
+            attachment.resolve_layout = desc.resolve.layout;
+          }
           compiled_render.has_depth = true;
           compiled_render.depth = attachment;
         }
@@ -1795,7 +2162,7 @@ struct RenderGraphImpl {
 
     for (std::uint32_t i = 0; i < pass_count; ++i) {
       if (live[i] == 0) {
-        plan_.eliminated_passes.push_back(passes_[i].name);
+        eliminated_pass_indices_.push_back(i);
       }
     }
 
@@ -1806,14 +2173,14 @@ struct RenderGraphImpl {
       }
       const std::string &from_name = passes_[from].name;
       const std::string &to_name = passes_[to].name;
-      for (PassDependencyPlan &existing : plan_.dependencies) {
+      for (PassDependencyPlan &existing : dependencies_) {
         if (existing.from == from_name && existing.to == to_name) {
           existing.data = existing.data || is_data;
           existing.order = existing.order || is_order;
           return;
         }
       }
-      plan_.dependencies.push_back(PassDependencyPlan{
+      dependencies_.push_back(PassDependencyPlan{
           .from = from_name,
           .to = to_name,
           .data = is_data,
@@ -1915,7 +2282,88 @@ struct RenderGraphImpl {
       }
     }
 
-    // ---- Barrier planning ---------------------------------------------------
+    // ---- Build compiled pass skeletons in scheduled order -------------------
+    compiled_passes_.clear();
+    compiled_passes_.reserve(scheduled.size());
+    for (const std::uint32_t node : scheduled) {
+      const ValidatedPass &pass = validated_passes[node];
+      CompiledPass compiled_pass;
+      compiled_pass.pass_decl_index = node;
+      compiled_pass.render_pass = pass.render_pass;
+      compiled_pass.uses = pass.uses;
+      compiled_passes_.push_back(std::move(compiled_pass));
+    }
+
+    if (!ComputeBarriers(validated_releases)) {
+      return false;
+    }
+
+    // ---- Build command batches ---------------------------------------------
+    batches_.clear();
+    for (std::uint32_t sched_pos = 0; sched_pos < scheduled.size(); ++sched_pos) {
+      const std::uint32_t node = scheduled[sched_pos];
+      const std::uint32_t queue_index = validated_passes[node].queue_index;
+      if (batches_.empty() || batches_.back().queue_index != queue_index) {
+        batches_.push_back(BatchPlan{
+            .queue_index = queue_index,
+            .first_pass = sched_pos,
+            .pass_count = 1,
+        });
+      } else {
+        batches_.back().pass_count++;
+      }
+    }
+    if (memory_aliasing_enabled_ && batches_.size() > 1) {
+      // Aliasing lifetime barriers assume scheduled order; chain batches.
+      for (std::size_t b = 1; b < batches_.size(); ++b) {
+        batches_[b].wait_batches.push_back(static_cast<std::uint32_t>(b - 1));
+      }
+    } else if (batches_.size() > 1) {
+      std::unordered_map<std::string, std::uint32_t> pass_batch;
+      for (std::uint32_t b = 0; b < batches_.size(); ++b) {
+        const BatchPlan &batch = batches_[b];
+        for (std::uint32_t p = 0; p < batch.pass_count; ++p) {
+          const std::uint32_t decl_index = compiled_passes_[batch.first_pass + p].pass_decl_index;
+          pass_batch.emplace(passes_[decl_index].name, b);
+        }
+      }
+      for (const PassDependencyPlan &dependency : dependencies_) {
+        const auto from_it = pass_batch.find(dependency.from);
+        const auto to_it = pass_batch.find(dependency.to);
+        if (from_it == pass_batch.end() || to_it == pass_batch.end()) {
+          continue;
+        }
+        const std::uint32_t from_batch = from_it->second;
+        const std::uint32_t to_batch = to_it->second;
+        if (from_batch >= to_batch) {
+          continue;
+        }
+        if (batches_[from_batch].queue_index == batches_[to_batch].queue_index) {
+          continue;
+        }
+        std::vector<std::uint32_t> &waits = batches_[to_batch].wait_batches;
+        if (std::find(waits.begin(), waits.end(), from_batch) == waits.end()) {
+          waits.push_back(from_batch);
+        }
+      }
+      for (BatchPlan &batch : batches_) {
+        std::sort(batch.wait_batches.begin(), batch.wait_batches.end());
+      }
+    }
+
+    FillTopologyCache(options, validated_releases, explicit_releases);
+    plan_built_ = false;
+    compiled_ = true;
+    recorded_ = false;
+    return true;
+  }
+
+  auto ComputeBarriers(const std::vector<ValidatedRelease> &validated_releases) -> bool {
+    for (CompiledPass &pass : compiled_passes_) {
+      pass.barriers_before.clear();
+    }
+    release_barriers_.clear();
+    used_transient_slots_.clear();
     std::vector<std::vector<SubresourceState>> work_images(image_slots_.size());
     std::vector<std::vector<SubresourceState>> work_buffers(buffer_slots_.size());
     for (ImageHandle handle : image_handles_) {
@@ -1935,36 +2383,15 @@ struct RenderGraphImpl {
     std::vector<UsageTrack> track_buffers(buffer_slots_.size());
     std::vector<std::uint8_t> seen_transient_images(image_slots_.size(), 0);
     std::vector<std::uint8_t> seen_transient_buffers(buffer_slots_.size(), 0);
+    std::vector<RawBarrier> raw_barriers;
 
-    for (std::uint32_t sched_pos = 0; sched_pos < scheduled.size(); ++sched_pos) {
-      const std::uint32_t node = scheduled[sched_pos];
-      const ValidatedPass &pass = validated_passes[node];
-      PassPlan pass_plan;
-      pass_plan.name = passes_[node].name;
-      pass_plan.declaration_index = node;
-      pass_plan.queue_index = pass.queue_index;
-      pass_plan.side_effect = pass.side_effect;
-      pass_plan.auto_rendering = pass.render_pass.auto_rendering;
+    for (std::size_t sched_pos = 0; sched_pos < compiled_passes_.size(); ++sched_pos) {
+      CompiledPass &compiled_pass = compiled_passes_[sched_pos];
+      const std::uint32_t node = compiled_pass.pass_decl_index;
+      raw_barriers.clear();
 
-      CompiledPass compiled_pass;
-      compiled_pass.pass_decl_index = node;
-      compiled_pass.render_pass = pass.render_pass;
-      compiled_pass.uses = pass.uses;
-      std::vector<RawBarrier> raw_barriers;
-
-      for (const ResolvedUse &use : pass.uses) {
+      for (const ResolvedUse &use : compiled_pass.uses) {
         ResourceSlot &slot = SlotAt(use.kind, use.slot_index);
-        pass_plan.accesses.push_back(AccessPlan{
-            .resource = SlotName(slot),
-            .kind = use.kind,
-            .read = HasReadAccess(use.access),
-            .write = IsWriteAccess(use.access),
-            .stage = use.stage,
-            .access = use.access,
-            .layout = use.layout,
-            .range = SubresourceRange{use.range.base_mip, use.range.mip_count, use.range.base_layer,
-                                      use.range.layer_count, use.range.aspect},
-        });
         std::vector<SubresourceState> &states = use.kind == ResourceKind::Image
                                                     ? work_images[use.slot_index]
                                                     : work_buffers[use.slot_index];
@@ -2046,19 +2473,27 @@ struct RenderGraphImpl {
         }
       }
 
-      MergeRawBarriers(raw_barriers, pass_plan.barriers_before, compiled_pass.barriers_before);
-      plan_.passes.push_back(std::move(pass_plan));
-      compiled_passes_.push_back(std::move(compiled_pass));
+      MergeRawBarriers(raw_barriers, compiled_pass.barriers_before);
     }
 
     for (ImageHandle handle : image_handles_) {
-      if (seen_transient_images[handle.index] != 0) {
-        used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Image, handle.index});
+      const std::uint32_t i = handle.index;
+      ResourceSlot &slot = image_slots_[i];
+      slot.frame_used = track_images[i].used;
+      slot.frame_first = track_images[i].first;
+      slot.frame_last = track_images[i].last;
+      if (seen_transient_images[i] != 0) {
+        used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Image, i});
       }
     }
     for (BufferHandle handle : buffer_handles_) {
-      if (seen_transient_buffers[handle.index] != 0) {
-        used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Buffer, handle.index});
+      const std::uint32_t i = handle.index;
+      ResourceSlot &slot = buffer_slots_[i];
+      slot.frame_used = track_buffers[i].used;
+      slot.frame_first = track_buffers[i].first;
+      slot.frame_last = track_buffers[i].last;
+      if (seen_transient_buffers[i] != 0) {
+        used_transient_slots_.push_back(TransientSlotRef{ResourceKind::Buffer, i});
       }
     }
 
@@ -2128,7 +2563,7 @@ struct RenderGraphImpl {
           }
         }
       }
-      MergeRawBarriers(raw_barriers, plan_.release_barriers, release_barriers_);
+      MergeRawBarriers(raw_barriers, release_barriers_);
     }
 
     // ---- Commit persistent state and fill plan ------------------------------
@@ -2145,114 +2580,134 @@ struct RenderGraphImpl {
       }
     }
 
-    auto add_resource_plan = [&](ResourceSlot &slot, bool used, std::uint32_t first,
-                                 std::uint32_t last) {
+    plan_built_ = false;
+    return true;
+  }
+
+  auto InternalToBarrierPlans(const std::vector<InternalBarrier> &internal,
+                              std::vector<BarrierPlan> &out) const -> void {
+    out.clear();
+    out.reserve(internal.size());
+    for (const InternalBarrier &barrier : internal) {
+      const ResourceSlot &slot = SlotAt(barrier.kind, barrier.slot_index);
+      BarrierPlan plan;
+      plan.resource = SlotName(slot);
+      plan.kind = barrier.kind;
+      plan.src_stage = barrier.src_stage;
+      plan.src_access = barrier.src_access;
+      plan.dst_stage = barrier.dst_stage;
+      plan.dst_access = barrier.dst_access;
+      plan.old_layout = barrier.old_layout;
+      plan.new_layout = barrier.new_layout;
+      plan.range = barrier.range;
+      out.push_back(std::move(plan));
+    }
+  }
+
+  auto EnsurePlanBuilt() const -> const GraphPlan & {
+    if (!compiled_) {
+      plan_ = {};
+      plan_built_ = true;
+      return plan_;
+    }
+    if (plan_built_) {
+      return plan_;
+    }
+    plan_ = {};
+    plan_.passes.reserve(compiled_passes_.size());
+    for (const CompiledPass &compiled : compiled_passes_) {
+      const PassRecord &pass_record = compiled.pass_decl_index < passes_.size()
+                                          ? passes_[compiled.pass_decl_index]
+                                          : PassRecord{};
+      PassPlan pass;
+      pass.name = pass_record.name;
+      pass.declaration_index = compiled.pass_decl_index;
+      pass.queue_index = pass_record.queue_index;
+      pass.side_effect = pass_record.side_effect;
+      pass.auto_rendering = compiled.render_pass.auto_rendering;
+      pass.accesses.reserve(compiled.uses.size());
+      for (const ResolvedUse &use : compiled.uses) {
+        const ResourceSlot &slot = SlotAt(use.kind, use.slot_index);
+        pass.accesses.push_back(AccessPlan{
+            .resource = SlotName(slot),
+            .kind = use.kind,
+            .read = HasReadAccess(use.access),
+            .write = IsWriteAccess(use.access),
+            .stage = use.stage,
+            .access = use.access,
+            .layout = use.layout,
+            .range = SubresourceRange{use.range.base_mip, use.range.mip_count, use.range.base_layer,
+                                      use.range.layer_count, use.range.aspect},
+        });
+      }
+      InternalToBarrierPlans(compiled.barriers_before, pass.barriers_before);
+      plan_.total_barriers += static_cast<std::uint32_t>(pass.barriers_before.size());
+      plan_.passes.push_back(std::move(pass));
+    }
+    plan_.eliminated_passes.reserve(eliminated_pass_indices_.size());
+    for (const std::uint32_t index : eliminated_pass_indices_) {
+      if (index < passes_.size()) {
+        plan_.eliminated_passes.push_back(passes_[index].name);
+      }
+    }
+    for (ImageHandle handle : image_handles_) {
+      const ResourceSlot &slot = image_slots_[handle.index];
       ResourcePlan resource;
       resource.name = SlotName(slot);
       resource.kind = slot.kind;
       resource.origin = slot.origin;
-      resource.used = used;
-      resource.first_pass = first;
-      resource.last_pass = last;
-      slot.plan_index = plan_.resources.size();
-      if (slot.kind == ResourceKind::Image) {
-        const RenderImageDesc &desc = slot.image_desc;
-        resource.format = desc.format;
-        resource.image_type = desc.image_type;
-        resource.extent = {desc.extent.width, desc.extent.height,
-                           desc.image_type == VK_IMAGE_TYPE_3D ? desc.depth : 1};
-        resource.aspect = desc.aspect;
-        resource.mip_levels = desc.mip_levels;
-        resource.array_layers = desc.array_layers;
-        resource.samples = desc.samples;
-        resource.create_flags = slot.effective_image_flags;
-        resource.image_usage = slot.effective_image_usage;
-      } else {
-        resource.size = slot.buffer_desc.size;
-        resource.buffer_usage = slot.effective_buffer_usage;
-      }
+      resource.used = slot.frame_used;
+      resource.first_pass = slot.frame_first;
+      resource.last_pass = slot.frame_last;
+      const RenderImageDesc &desc = slot.image_desc;
+      resource.format = desc.format;
+      resource.image_type = desc.image_type;
+      resource.extent = {desc.extent.width, desc.extent.height,
+                         desc.image_type == VK_IMAGE_TYPE_3D ? desc.depth : 1};
+      resource.aspect = desc.aspect;
+      resource.mip_levels = desc.mip_levels;
+      resource.array_layers = desc.array_layers;
+      resource.samples = desc.samples;
+      resource.create_flags = slot.effective_image_flags;
+      resource.image_usage = slot.effective_image_usage;
+      resource.memory_size = slot.memory_size;
+      resource.memory_offset = slot.memory_offset;
+      resource.memory_aliased = slot.memory_aliased;
       plan_.resources.push_back(std::move(resource));
-    };
-    for (ImageHandle handle : image_handles_) {
-      const std::uint32_t i = handle.index;
-      add_resource_plan(image_slots_[i], track_images[i].used, track_images[i].first,
-                        track_images[i].last);
     }
     for (BufferHandle handle : buffer_handles_) {
-      const std::uint32_t i = handle.index;
-      add_resource_plan(buffer_slots_[i], track_buffers[i].used, track_buffers[i].first,
-                        track_buffers[i].last);
+      const ResourceSlot &slot = buffer_slots_[handle.index];
+      ResourcePlan resource;
+      resource.name = SlotName(slot);
+      resource.kind = slot.kind;
+      resource.origin = slot.origin;
+      resource.used = slot.frame_used;
+      resource.first_pass = slot.frame_first;
+      resource.last_pass = slot.frame_last;
+      resource.size = slot.buffer_desc.size;
+      resource.buffer_usage = slot.effective_buffer_usage;
+      resource.memory_size = slot.memory_size;
+      resource.memory_offset = slot.memory_offset;
+      resource.memory_aliased = slot.memory_aliased;
+      plan_.resources.push_back(std::move(resource));
     }
-
-    // ---- Build command batches ---------------------------------------------
-    for (std::uint32_t sched_pos = 0; sched_pos < scheduled.size(); ++sched_pos) {
-      const std::uint32_t node = scheduled[sched_pos];
-      const std::uint32_t queue_index = validated_passes[node].queue_index;
-      if (plan_.batches.empty() || plan_.batches.back().queue_index != queue_index) {
-        plan_.batches.push_back(BatchPlan{
-            .queue_index = queue_index,
-            .first_pass = sched_pos,
-            .pass_count = 1,
-        });
-      } else {
-        plan_.batches.back().pass_count++;
-      }
-    }
-    if (memory_aliasing_enabled_ && plan_.batches.size() > 1) {
-      // Aliasing lifetime barriers assume scheduled order; chain batches.
-      for (std::size_t b = 1; b < plan_.batches.size(); ++b) {
-        plan_.batches[b].wait_batches.push_back(static_cast<std::uint32_t>(b - 1));
-      }
-    } else if (plan_.batches.size() > 1) {
-      std::unordered_map<std::string, std::uint32_t> pass_batch;
-      for (std::uint32_t b = 0; b < plan_.batches.size(); ++b) {
-        const BatchPlan &batch = plan_.batches[b];
-        for (std::uint32_t p = 0; p < batch.pass_count; ++p) {
-          pass_batch.emplace(plan_.passes[batch.first_pass + p].name, b);
-        }
-      }
-      for (const PassDependencyPlan &dependency : plan_.dependencies) {
-        const auto from_it = pass_batch.find(dependency.from);
-        const auto to_it = pass_batch.find(dependency.to);
-        if (from_it == pass_batch.end() || to_it == pass_batch.end()) {
-          continue;
-        }
-        const std::uint32_t from_batch = from_it->second;
-        const std::uint32_t to_batch = to_it->second;
-        if (from_batch >= to_batch) {
-          continue;
-        }
-        if (plan_.batches[from_batch].queue_index == plan_.batches[to_batch].queue_index) {
-          continue;
-        }
-        std::vector<std::uint32_t> &waits = plan_.batches[to_batch].wait_batches;
-        if (std::find(waits.begin(), waits.end(), from_batch) == waits.end()) {
-          waits.push_back(from_batch);
-        }
-      }
-      for (BatchPlan &batch : plan_.batches) {
-        std::sort(batch.wait_batches.begin(), batch.wait_batches.end());
-      }
-    }
-
-    plan_.total_barriers = 0;
-    for (const PassPlan &pass : plan_.passes) {
-      plan_.total_barriers += static_cast<std::uint32_t>(pass.barriers_before.size());
-    }
+    plan_.batches = batches_;
+    plan_.dependencies = dependencies_;
+    InternalToBarrierPlans(release_barriers_, plan_.release_barriers);
     plan_.total_barriers += static_cast<std::uint32_t>(plan_.release_barriers.size());
-
-    compiled_ = true;
-    recorded_ = false;
-    return true;
+    plan_built_ = true;
+    return plan_;
   }
 
   auto EmitBarriers(VkCommandBuffer cmd, const vkw::Device &device,
-                    const std::vector<InternalBarrier> &barriers) const -> bool {
+                    const std::vector<InternalBarrier> &barriers) -> bool {
     if (barriers.empty()) {
       return true;
     }
-    std::vector<VkImageMemoryBarrier2> image_barriers;
-    std::vector<VkBufferMemoryBarrier2> buffer_barriers;
+    std::vector<VkImageMemoryBarrier2> &image_barriers = image_barrier_scratch_;
+    std::vector<VkBufferMemoryBarrier2> &buffer_barriers = buffer_barrier_scratch_;
+    image_barriers.clear();
+    buffer_barriers.clear();
     image_barriers.reserve(barriers.size());
     buffer_barriers.reserve(barriers.size());
     for (const InternalBarrier &barrier : barriers) {
@@ -2318,7 +2773,7 @@ struct RenderGraphImpl {
       return false;
     }
     if (per_batch) {
-      if (batch_cmds.size() != plan_.batches.size()) {
+      if (batch_cmds.size() != batches_.size()) {
         error_ = "RecordBatches: command buffer count does not match plan batches";
         return false;
       }
@@ -2337,8 +2792,8 @@ struct RenderGraphImpl {
     VkCommandBuffer release_cmd =
         batch_cmds.empty() ? VK_NULL_HANDLE : batch_cmds[per_batch ? batch_cmds.size() - 1 : 0];
     if (per_batch) {
-      for (std::size_t b = 0; b < plan_.batches.size(); ++b) {
-        const BatchPlan &batch = plan_.batches[b];
+      for (std::size_t b = 0; b < batches_.size(); ++b) {
+        const BatchPlan &batch = batches_[b];
         for (std::uint32_t p = 0; p < batch.pass_count; ++p) {
           const std::size_t pass_index = batch.first_pass + p;
           if (pass_index < pass_cmds.size()) {
@@ -2673,9 +3128,9 @@ struct RenderGraphImpl {
         for (std::size_t i = 0; i < heap.placements.size(); ++i) {
           const Placement &p = heap.placements[i];
           ResourceSlot &slot = SlotAt(p.create->kind, p.create->slot_index);
-          ResourcePlan &plan_resource = plan_.resources[slot.plan_index];
-          plan_resource.memory_offset = p.offset;
-          plan_resource.memory_size = p.create->requirements.size;
+          slot.memory_offset = p.offset;
+          slot.memory_size = p.create->requirements.size;
+          slot.memory_aliased = false;
           for (std::size_t j = 0; j < heap.placements.size(); ++j) {
             if (i == j) {
               continue;
@@ -2686,7 +3141,7 @@ struct RenderGraphImpl {
             if (!memory_overlap) {
               continue;
             }
-            plan_resource.memory_aliased = true;
+            slot.memory_aliased = true;
             if (p.create->last_pass < q.create->first_pass
                 && q.create->first_pass < alias_memory_barriers.size()) {
               const ResourceSlot &previous = SlotAt(p.create->kind, p.create->slot_index);
@@ -3035,16 +3490,18 @@ struct RenderGraphImpl {
     }
 
     recorded_ = true;
+    plan_built_ = false;
     return true;
   }
 
   auto Dump() const -> std::string {
+    const GraphPlan &plan = EnsurePlanBuilt();
     std::string out;
-    out += std::format("RenderGraph plan: {} pass(es), {} barrier(s)\n", plan_.passes.size(),
-                       plan_.total_barriers);
+    out += std::format("RenderGraph plan: {} pass(es), {} barrier(s)\n", plan.passes.size(),
+                       plan.total_barriers);
     out += "Passes:\n";
-    for (std::size_t i = 0; i < plan_.passes.size(); ++i) {
-      const PassPlan &pass = plan_.passes[i];
+    for (std::size_t i = 0; i < plan.passes.size(); ++i) {
+      const PassPlan &pass = plan.passes[i];
       out += std::format("  [{}] {}{}{}\n", i, pass.name, pass.side_effect ? " (side-effect)" : "",
                          pass.auto_rendering ? " (auto-render)" : "");
       for (const BarrierPlan &barrier : pass.barriers_before) {
@@ -3070,15 +3527,15 @@ struct RenderGraphImpl {
         }
       }
     }
-    if (!plan_.eliminated_passes.empty()) {
+    if (!plan.eliminated_passes.empty()) {
       out += "  culled:";
-      for (const std::string &name : plan_.eliminated_passes) {
+      for (const std::string &name : plan.eliminated_passes) {
         out += " " + name;
       }
       out += "\n";
     }
     out += "Resources:\n";
-    for (const ResourcePlan &resource : plan_.resources) {
+    for (const ResourcePlan &resource : plan.resources) {
       if (resource.used) {
         out += std::format("  {} {} {} lifetime [{}..{}]\n", KindName(resource.kind), resource.name,
                            OriginName(resource.origin), resource.first_pass, resource.last_pass);
@@ -3087,9 +3544,9 @@ struct RenderGraphImpl {
                            OriginName(resource.origin));
       }
     }
-    if (!plan_.release_barriers.empty()) {
+    if (!plan.release_barriers.empty()) {
       out += "Release:\n";
-      for (const BarrierPlan &barrier : plan_.release_barriers) {
+      for (const BarrierPlan &barrier : plan.release_barriers) {
         out += std::format(
             "  image {}: {} -> {} mip[{}..{}) layer[{}..{}) src(stage={:#x}, access={:#x})\n",
             barrier.resource, LayoutName(barrier.old_layout), LayoutName(barrier.new_layout),
@@ -3103,6 +3560,7 @@ struct RenderGraphImpl {
   }
 
   auto DumpDot() const -> std::string {
+    const GraphPlan &plan = EnsurePlanBuilt();
     auto escape = [](std::string_view value) -> std::string {
       std::string result;
       result.reserve(value.size());
@@ -3124,8 +3582,8 @@ struct RenderGraphImpl {
     out += "  node [fontname=\"Helvetica\"];\n";
 
     std::unordered_map<std::string, std::string> resource_ids;
-    for (std::size_t i = 0; i < plan_.resources.size(); ++i) {
-      const ResourcePlan &resource = plan_.resources[i];
+    for (std::size_t i = 0; i < plan.resources.size(); ++i) {
+      const ResourcePlan &resource = plan.resources[i];
       if (!resource.used) {
         continue;
       }
@@ -3136,25 +3594,25 @@ struct RenderGraphImpl {
     }
 
     std::unordered_map<std::string, std::string> pass_ids;
-    for (std::size_t i = 0; i < plan_.passes.size(); ++i) {
-      const PassPlan &pass = plan_.passes[i];
+    for (std::size_t i = 0; i < plan.passes.size(); ++i) {
+      const PassPlan &pass = plan.passes[i];
       const std::string id = std::format("p{}", i);
       pass_ids.emplace(pass.name, id);
       std::string label = pass.name;
       if (pass.auto_rendering) {
-        label += "\\n[auto-render]";
+        label += " [auto-render]";
       }
       if (pass.side_effect) {
-        label += "\\n[side-effect]";
+        label += " [side-effect]";
       }
       out += std::format("  {} [shape=box,label=\"{}\"];\n", id, escape(label));
     }
-    for (std::size_t i = 0; i < plan_.eliminated_passes.size(); ++i) {
+    for (std::size_t i = 0; i < plan.eliminated_passes.size(); ++i) {
       out += std::format("  culled{} [shape=box,style=dashed,label=\"{}\"];\n", i,
-                         escape(plan_.eliminated_passes[i]));
+                         escape(plan.eliminated_passes[i]));
     }
 
-    for (const PassPlan &pass : plan_.passes) {
+    for (const PassPlan &pass : plan.passes) {
       const auto pass_it = pass_ids.find(pass.name);
       if (pass_it == pass_ids.end()) {
         continue;
@@ -3174,7 +3632,7 @@ struct RenderGraphImpl {
       }
     }
 
-    for (const PassDependencyPlan &dependency : plan_.dependencies) {
+    for (const PassDependencyPlan &dependency : plan.dependencies) {
       const auto from_it = pass_ids.find(dependency.from);
       const auto to_it = pass_ids.find(dependency.to);
       if (from_it == pass_ids.end() || to_it == pass_ids.end()) {
@@ -3192,9 +3650,9 @@ struct RenderGraphImpl {
                          from_it->second, to_it->second, label);
     }
 
-    if (!plan_.release_barriers.empty()) {
+    if (!plan.release_barriers.empty()) {
       out += "  release [shape=box,style=dashed,label=\"Release\"];\n";
-      for (const BarrierPlan &barrier : plan_.release_barriers) {
+      for (const BarrierPlan &barrier : plan.release_barriers) {
         const auto res_it = resource_ids.find(barrier.resource);
         if (res_it != resource_ids.end()) {
           out += std::format("  {} -> release [label=\"layout\"];\n", res_it->second);
@@ -3527,9 +3985,24 @@ void RenderGraph::AddPass(std::string_view name, std::function<void(PassBuilder 
   if (!impl_->CanEdit()) {
     return;
   }
-  impl_->passes_.push_back(detail::PassRecord{});
-  const auto pass_index = static_cast<std::uint32_t>(impl_->passes_.size() - 1);
-  impl_->passes_[pass_index].name = std::string(name);
+  const auto pass_index = impl_->pass_count_++;
+  if (pass_index >= impl_->passes_.size()) {
+    impl_->passes_.emplace_back();
+  }
+  detail::PassRecord &record = impl_->passes_[pass_index];
+  record.name.assign(name);
+  record.uses.clear();
+  record.render.colors.clear();
+  record.render.has_depth = false;
+  record.render.depth = detail::DepthTargetDecl{};
+  record.render.has_render_area = false;
+  record.render.render_area = {};
+  record.render.custom_rendering = false;
+  record.render.auto_viewport_scissor = true;
+  record.after.clear();
+  record.record = nullptr;
+  record.queue_index = 0;
+  record.side_effect = false;
   PassBuilder builder(*impl_, pass_index);
   if (setup) {
     setup(builder);
@@ -3725,7 +4198,7 @@ auto RenderGraph::RecordBatches(std::span<const VkCommandBuffer> command_buffers
   return impl_->RecordInternal(command_buffers, true, device, allocator, options);
 }
 
-auto RenderGraph::Plan() const -> const GraphPlan & { return impl_->plan_; }
+auto RenderGraph::Plan() const -> const GraphPlan & { return impl_->EnsurePlanBuilt(); }
 
 auto RenderGraph::Dump() const -> std::string { return impl_->Dump(); }
 

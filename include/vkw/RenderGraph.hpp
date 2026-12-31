@@ -50,7 +50,12 @@ class Allocator;
 //
 // Plan() exposes the compiled plan as structured data (pass accesses, resource
 // metadata/effective usage, dependency edges, barriers, command batches);
-// Dump()/DumpDot() render it as text or Graphviz DOT. PassBuilder::Queue()
+// the GraphPlan snapshot is built lazily on Plan()/Dump()/DumpDot(). If the
+// declared structure is identical to the previous compiled frame (handles and
+// pass callbacks may change), Compile() reuses the cached topology (validation,
+// DAG, DCE, schedule, usage inference and batches) and only recomputes the
+// per-frame barriers. Dump()/DumpDot() render the plan as text or Graphviz DOT.
+// PassBuilder::Queue()
 // hints a queue slot; Compile groups consecutive same-queue passes into
 // GraphPlan::batches with cross-queue wait_batches; RecordBatches() records
 // each batch into its own command buffer (waits and submission remain the
@@ -416,7 +421,10 @@ struct RenderBufferDesc {
 // Graph-managed rendering scope (dynamic rendering)
 // ---------------------------------------------------------------------------
 
-// Optional resolve target for a graph-managed color attachment (MSAA resolve).
+// Optional resolve target for a graph-managed color or depth/stencil
+// attachment (MSAA resolve). For depth/stencil resolve set `stage`/`access`
+// to the depth/stencil resolve write scope (e.g. late fragment tests +
+// depth/stencil attachment write).
 struct ResolveTarget {
   ImageHandle image{};
   VkResolveModeFlagBits mode = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -452,6 +460,7 @@ struct DepthStencilTargetDesc {
   VkPipelineStageFlags2 stage =
       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
   VkAccessFlags2 access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  ResolveTarget resolve{};
 };
 
 struct CompileOptions {

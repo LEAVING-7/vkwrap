@@ -34,6 +34,7 @@
 #include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 #include "vkw/Reflection.hpp"
+#include "vkw/RenderGraph.hpp"
 #include "vkw/Swapchain.hpp"
 
 #include <volk.h>
@@ -639,6 +640,8 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     return false;
   }
 
+  vkw::RenderGraph graph;
+
   vkw::FrameSync frame_sync;
   if (frame_sync.Init(dev, swapchain.FramesInFlight()) != VK_SUCCESS) {
     return false;
@@ -706,6 +709,18 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     }
   }
 
+  // Persistent graph resource: the shadow map survives across frames and its
+  // layout state is tracked by the render graph.
+  const vkw::ImageHandle shadow_handle = graph.ImportImage(
+      vkw::RenderImageDesc{
+          .name = "shadow",
+          .format = kDepthFormat,
+          .extent = {kShadowMapSize, kShadowMapSize},
+          .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+          .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      },
+      shadow_image.Handle(), shadow_view.Handle(), VK_IMAGE_LAYOUT_UNDEFINED);
+
   // Nearest sampler for the depth combined descriptor read by tile culling.
   vkw::Sampler nearest_sampler;
   {
@@ -750,8 +765,6 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   vkw::ImageView msaa_depth_view;
   vkw::Image msaa_color_image;
   vkw::ImageView msaa_color_view;
-  bool forward_initialized = false;
-  bool shadow_initialized = false;
 
   const auto create_pass_resources = [&](VkExtent2D extent) -> bool {
     const auto make_image_view = [&](VkFormat format, VkSampleCountFlagBits samples,
@@ -801,8 +814,6 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
                             msaa_color_image, msaa_color_view)) {
       return false;
     }
-    forward_initialized = false;
-
     const VkDescriptorImageInfo shadow_info{
         .sampler = shadow_sampler.Handle(),
         .imageView = shadow_view.Handle(),
@@ -1063,6 +1074,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
   };
 
   bool ok = true;
+  bool printed_graph = false;
   std::uint64_t frames_presented = 0;
   auto last_frame_time = std::chrono::steady_clock::now();
 
@@ -1093,6 +1105,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
         ok = false;
         break;
       }
+      printed_graph = false;
     }
 
     const auto extent = swapchain.Extent();
@@ -1193,188 +1206,250 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
     };
     VKW_ASSERT(dev->vkBeginCommandBuffer(cmd, &begin_info) == VK_SUCCESS);
 
-    // --- Shadow pass (depth only) into the shadow map.
-    vkw::CmdImageBarrier(dev, cmd, shadow_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                         shadow_initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kTopOfPipe, access::kNone,
-                         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-                         access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite,
-                         0, 1, 0, 1);
-    {
-      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-          shadow_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
-      const VkExtent2D shadow_extent{.width = kShadowMapSize, .height = kShadowMapSize};
-      vkw::CmdBeginRendering(dev, cmd, shadow_extent, {}, &depth_attachment);
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline.Handle());
-      vkw::CmdSetViewportScissor(dev, cmd, shadow_extent);
-      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdBindVertexBuffer(dev, cmd, 0, gpu_scene.VertexBuffer());
-      vkw::CmdBindIndexBuffer(dev, cmd, gpu_scene.IndexBuffer(), 0,
-                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, true, false, camera_position);
-      vkw::CmdEndRendering(dev, cmd);
-    }
-    vkw::CmdImageBarrier(dev, cmd, shadow_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                         stage::kLateFragmentTests, access::kDepthStencilAttachmentWrite,
-                         stage::kFragmentShader, access::kShaderSampledRead, 0, 1, 0, 1);
-    shadow_initialized = true;
+    // --- Build and record this frame's render graph.
+    graph.BeginFrame();
 
-    // --- Forward+: depth prepass, tile light culling, forward shading.
-    if (!forward_initialized) {
-      vkw::CmdInitImageGeneral(dev, cmd, msaa_color_image.Handle());
-      vkw::CmdInitImageGeneral(dev, cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT);
-      vkw::CmdImageBarrier(
-          dev, cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kTopOfPipe, access::kNone,
-          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
-    } else {
-      vkw::CmdImageBarrier(
-          dev, cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-          VK_IMAGE_LAYOUT_GENERAL, stage::kFragmentShader | stage::kColorAttachmentOutput,
-          access::kShaderSampledRead | access::kColorAttachmentWrite, stage::kColorAttachmentOutput,
-          access::kColorAttachmentWrite, 0, 1, 0, 1);
-      vkw::CmdImageBarrier(
-          dev, cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite,
-          stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-          access::kDepthStencilAttachmentRead | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
-      vkw::CmdImageBarrier(
-          dev, cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_GENERAL,
-          VK_IMAGE_LAYOUT_GENERAL, stage::kComputeShader, access::kShaderRead,
-          stage::kColorAttachmentOutput | stage::kLateFragmentTests,
-          access::kColorAttachmentWrite | access::kDepthStencilAttachmentWrite, 0, 1, 0, 1);
-    }
+    const vkw::ImageHandle swapchain_handle = graph.ImportFrameImage(
+        vkw::RenderImageDesc{
+            .name = "swapchain",
+            .format = swapchain.Format(),
+            .extent = extent,
+            .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        },
+        swapchain.Image(), swapchain.ImageView(), VK_IMAGE_LAYOUT_UNDEFINED);
+    const vkw::ImageHandle msaa_color_handle = graph.ImportFrameImage(
+        vkw::RenderImageDesc{
+            .name = "msaa_color",
+            .format = swapchain.Format(),
+            .extent = extent,
+            .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .samples = VK_SAMPLE_COUNT_4_BIT,
+        },
+        msaa_color_image.Handle(), msaa_color_view.Handle(), VK_IMAGE_LAYOUT_UNDEFINED);
+    const vkw::ImageHandle msaa_depth_handle = graph.ImportFrameImage(
+        vkw::RenderImageDesc{
+            .name = "msaa_depth",
+            .format = kDepthFormat,
+            .extent = extent,
+            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            .samples = VK_SAMPLE_COUNT_4_BIT,
+        },
+        msaa_depth_image.Handle(), msaa_depth_view.Handle(), VK_IMAGE_LAYOUT_UNDEFINED);
+    const vkw::ImageHandle depth_handle = graph.ImportFrameImage(
+        vkw::RenderImageDesc{
+            .name = "depth",
+            .format = kDepthFormat,
+            .extent = extent,
+            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        },
+        depth_image.Handle(), depth_view.Handle(), VK_IMAGE_LAYOUT_UNDEFINED);
+    const vkw::BufferHandle tile_info_handle = graph.ImportFrameBuffer(
+        vkw::RenderBufferDesc{
+            .name = "tile_info",
+            .size = tile_info_buffers[slot].Size(),
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        },
+        tile_info_buffers[slot].Handle());
+    const vkw::BufferHandle tile_light_handle = graph.ImportFrameBuffer(
+        vkw::RenderBufferDesc{
+            .name = "tile_lights",
+            .size = tile_light_buffers[slot].Size(),
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        },
+        tile_light_buffers[slot].Handle());
 
-    // Depth prepass into the MSAA depth attachment, resolved (average) to
-    // the single-sampled depth image sampled by the culling pass.
-    {
-      VkRenderingAttachmentInfo depth_attachment =
-          vkw::MakeDepthAttachment(msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_CLEAR,
-                                   VK_ATTACHMENT_STORE_OP_STORE);
-      depth_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      depth_attachment.resolveImageView = depth_view.Handle();
-      depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-      vkw::CmdBeginRendering(dev, cmd, extent, {}, &depth_attachment);
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipeline.Handle());
-      vkw::CmdSetViewportScissor(dev, cmd, extent);
-      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdBindVertexBuffer(dev, cmd, 0, gpu_scene.VertexBuffer());
-      vkw::CmdBindIndexBuffer(dev, cmd, gpu_scene.IndexBuffer(), 0,
-                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, false, false, camera_position);
-      vkw::CmdEndRendering(dev, cmd);
-    }
+    graph.AddPass("shadow", [&](vkw::PassBuilder &pass) {
+      pass.DepthStencilTarget(shadow_handle, vkw::DepthStencilTargetDesc{
+                                                 .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                 .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                                 .clear_value = vkw::ClearDepth(1.0F),
+                                                 .layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                             });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             shadow_pipeline.Handle());
+        bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
+        vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
+                                scene.Indices().size() * sizeof(std::uint32_t),
+                                VK_INDEX_TYPE_UINT32);
+        draw_scene(pass_cmd, true, false, camera_position);
+      });
+    });
 
-    // The resolved depth is readable by the culling compute pass.
-    vkw::CmdImageBarrier(dev, cmd, depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                         stage::kColorAttachmentOutput | stage::kLateFragmentTests,
-                         access::kColorAttachmentWrite | access::kDepthStencilAttachmentWrite,
-                         stage::kComputeShader, access::kShaderRead, 0, 1, 0, 1);
+    graph.AddPass("depth prepass", [&](vkw::PassBuilder &pass) {
+      pass.DepthStencilTarget(msaa_depth_handle,
+                              vkw::DepthStencilTargetDesc{
+                                  .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                  .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                  .clear_value = vkw::ClearDepth(1.0F),
+                                  .layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                  .resolve =
+                                      vkw::ResolveTarget{
+                                          .image = depth_handle,
+                                          .mode = VK_RESOLVE_MODE_AVERAGE_BIT,
+                                          .layout = VK_IMAGE_LAYOUT_GENERAL,
+                                          .stage = vkw::stage::kLateFragmentTests,
+                                          .access = vkw::access::kDepthStencilAttachmentWrite,
+                                      },
+                              });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             depth_pipeline.Handle());
+        bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
+        vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
+                                scene.Indices().size() * sizeof(std::uint32_t),
+                                VK_INDEX_TYPE_UINT32);
+        draw_scene(pass_cmd, false, false, camera_position);
+      });
+    });
 
-    // Forward+ tile culling: one workgroup per kTileSize x kTileSize tile.
-    {
-      const std::uint32_t tiles_x = (extent.width + kTileSize - 1) / kTileSize;
-      const std::uint32_t tiles_y = (extent.height + kTileSize - 1) / kTileSize;
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline.Handle());
-      vkw::CmdBindDescriptorSet(dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout.Handle(),
-                                0, frame_sets[slot]);
-      vkw::CmdBindDescriptorSet(dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout.Handle(),
-                                1, pass_set);
-      vkw::CmdDispatch(dev, cmd, tiles_x, tiles_y);
-    }
-    vkw::CmdBufferBarrier(dev, cmd, tile_info_buffers[slot].Handle(), stage::kComputeShader,
-                          access::kShaderWrite, stage::kFragmentShader, access::kShaderRead);
-    vkw::CmdBufferBarrier(dev, cmd, tile_light_buffers[slot].Handle(), stage::kComputeShader,
-                          access::kShaderWrite, stage::kFragmentShader, access::kShaderRead);
+    graph.AddPass("light cull", [&](vkw::PassBuilder &pass) {
+      pass.Read(depth_handle, vkw::ImageAccess{
+                                  .stage = vkw::stage::kComputeShader,
+                                  .access = vkw::access::kShaderSampledRead,
+                                  .layout = VK_IMAGE_LAYOUT_GENERAL,
+                              });
+      pass.Write(tile_info_handle, vkw::BufferAccess{
+                                       .stage = vkw::stage::kComputeShader,
+                                       .access = vkw::access::kShaderStorageWrite,
+                                   });
+      pass.Write(tile_light_handle, vkw::BufferAccess{
+                                        .stage = vkw::stage::kComputeShader,
+                                        .access = vkw::access::kShaderStorageWrite,
+                                    });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        const std::uint32_t tiles_x = (extent.width + kTileSize - 1) / kTileSize;
+        const std::uint32_t tiles_y = (extent.height + kTileSize - 1) / kTileSize;
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline.Handle());
+        vkw::CmdBindDescriptorSet(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  pipeline_layout.Handle(), 0, frame_sets[slot]);
+        vkw::CmdBindDescriptorSet(dev, pass_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  pipeline_layout.Handle(), 1, pass_set);
+        vkw::CmdDispatch(dev, pass_cmd, tiles_x, tiles_y);
+      });
+    });
 
-    // Forward shading of opaque geometry directly into the MSAA color
-    // attachment, testing against the prepass depth loaded from the same
-    // MSAA depth image. No resolve here: the transparent pass below blends
-    // into the same multisampled buffer and resolves to the swapchain.
-    vkw::CmdImageBarrier(dev, cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kLateFragmentTests,
-                         access::kDepthStencilAttachmentWrite,
-                         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-                         access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
-    vkw::CmdTransitionSwapchainToGeneral(dev, cmd, swapchain.Image());
-    // Default sky into the MSAA color buffer; the opaque pass below loads
-    // it (only pixels not covered by geometry keep the sky).
-    {
-      const VkRenderingAttachmentInfo color_attachment =
-          vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F));
-      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
-      vkw::CmdBeginRendering(dev, cmd, extent, color_attachments);
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipeline.Handle());
-      vkw::CmdSetViewportScissor(dev, cmd, extent);
-      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdDraw(dev, cmd, 3);
-      vkw::CmdEndRendering(dev, cmd);
-    }
-    vkw::CmdImageBarrier(dev, cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite,
-                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite, 0, 1, 0, 1);
-    {
-      const VkRenderingAttachmentInfo color_attachment =
-          vkw::MakeColorAttachment(msaa_color_view.Handle(), vkw::ClearColor(0.11F, 0.13F, 0.17F),
-                                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
-      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-          msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
-      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
-      vkw::CmdBeginRendering(dev, cmd, extent, color_attachments, &depth_attachment);
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, forward_pipeline.Handle());
-      vkw::CmdSetViewportScissor(dev, cmd, extent);
-      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdBindVertexBuffer(dev, cmd, 0, gpu_scene.VertexBuffer());
-      vkw::CmdBindIndexBuffer(dev, cmd, gpu_scene.IndexBuffer(), 0,
-                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, false, false, camera_position);
-      vkw::CmdEndRendering(dev, cmd);
-    }
+    graph.AddPass("sky", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(msaa_color_handle, vkw::ColorTargetDesc{
+                                              .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                              .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                              .clear_value = vkw::ClearColor(0.11F, 0.13F, 0.17F),
+                                              .layout = VK_IMAGE_LAYOUT_GENERAL,
+                                          });
+      pass.Read(shadow_handle, vkw::ImageAccess{
+                                   .stage = vkw::stage::kFragmentShader,
+                                   .access = vkw::access::kShaderSampledRead,
+                                   .layout = VK_IMAGE_LAYOUT_GENERAL,
+                               });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipeline.Handle());
+        bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        vkw::CmdDraw(dev, pass_cmd, 3);
+      });
+    });
 
-    // Transparent pass: BLEND / transmission materials blended back-to-front
-    // over the opaque result in the same MSAA buffers (depth is loaded from
-    // the prepass and never written, so transparents sort against opaque
-    // geometry by test and against each other by draw order).
-    vkw::CmdImageBarrier(dev, cmd, msaa_color_image.Handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite,
-                         stage::kColorAttachmentOutput, access::kColorAttachmentWrite, 0, 1, 0, 1);
-    vkw::CmdImageBarrier(dev, cmd, msaa_depth_image.Handle(), VK_IMAGE_ASPECT_DEPTH_BIT,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, stage::kLateFragmentTests,
-                         access::kDepthStencilAttachmentWrite,
-                         stage::kEarlyFragmentTests | stage::kLateFragmentTests,
-                         access::kDepthStencilAttachmentRead, 0, 1, 0, 1);
-    {
-      VkRenderingAttachmentInfo color_attachment = vkw::MakeColorAttachment(
-          msaa_color_view.Handle(), vkw::ClearColor(0.0F, 0.0F, 0.0F, 0.0F),
-          VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
-      color_attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-      color_attachment.resolveImageView = swapchain.ImageView();
-      color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-      const VkRenderingAttachmentInfo depth_attachment = vkw::MakeDepthAttachment(
-          msaa_depth_view.Handle(), 1.0F, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
-      const std::array<VkRenderingAttachmentInfo, 1> color_attachments = {color_attachment};
-      vkw::CmdBeginRendering(dev, cmd, extent, color_attachments, &depth_attachment);
-      vkw::CmdBindPipeline(dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                           transparent_pipeline.Handle());
-      vkw::CmdSetViewportScissor(dev, cmd, extent);
-      bind_all_sets(cmd, pipeline_layout.Handle(), frame_sets[slot]);
-      vkw::CmdBindVertexBuffer(dev, cmd, 0, gpu_scene.VertexBuffer());
-      vkw::CmdBindIndexBuffer(dev, cmd, gpu_scene.IndexBuffer(), 0,
-                              scene.Indices().size() * sizeof(std::uint32_t), VK_INDEX_TYPE_UINT32);
-      draw_scene(cmd, false, true, camera_position);
-      vkw::CmdEndRendering(dev, cmd);
+    const auto add_forward_resources = [&](vkw::PassBuilder &pass) {
+      pass.Read(shadow_handle, vkw::ImageAccess{
+                                   .stage = vkw::stage::kFragmentShader,
+                                   .access = vkw::access::kShaderSampledRead,
+                                   .layout = VK_IMAGE_LAYOUT_GENERAL,
+                               });
+      pass.Read(tile_info_handle, vkw::BufferAccess{
+                                      .stage = vkw::stage::kFragmentShader,
+                                      .access = vkw::access::kShaderStorageRead,
+                                  });
+      pass.Read(tile_light_handle, vkw::BufferAccess{
+                                       .stage = vkw::stage::kFragmentShader,
+                                       .access = vkw::access::kShaderStorageRead,
+                                   });
+    };
+
+    graph.AddPass("forward opaque", [&](vkw::PassBuilder &pass) {
+      add_forward_resources(pass);
+      pass.ColorTarget(msaa_color_handle, vkw::ColorTargetDesc{
+                                              .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                              .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                              .layout = VK_IMAGE_LAYOUT_GENERAL,
+                                          });
+      pass.DepthStencilTarget(msaa_depth_handle,
+                              vkw::DepthStencilTargetDesc{
+                                  .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                  .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                  .layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                              });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             forward_pipeline.Handle());
+        bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
+        vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
+                                scene.Indices().size() * sizeof(std::uint32_t),
+                                VK_INDEX_TYPE_UINT32);
+        draw_scene(pass_cmd, false, false, camera_position);
+      });
+    });
+
+    graph.AddPass("forward transparent", [&](vkw::PassBuilder &pass) {
+      add_forward_resources(pass);
+      pass.ColorTarget(msaa_color_handle, vkw::ColorTargetDesc{
+                                              .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                              .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                              .layout = VK_IMAGE_LAYOUT_GENERAL,
+                                              .resolve =
+                                                  vkw::ResolveTarget{
+                                                      .image = swapchain_handle,
+                                                      .mode = VK_RESOLVE_MODE_AVERAGE_BIT,
+                                                      .layout = VK_IMAGE_LAYOUT_GENERAL,
+                                                  },
+                                          });
+      pass.DepthStencilTarget(msaa_depth_handle,
+                              vkw::DepthStencilTargetDesc{
+                                  .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                  .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                  .layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                              });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const VkCommandBuffer pass_cmd = ctx.Cmd();
+        vkw::CmdBindPipeline(dev, pass_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             transparent_pipeline.Handle());
+        bind_all_sets(pass_cmd, pipeline_layout.Handle(), frame_sets[slot]);
+        vkw::CmdBindVertexBuffer(dev, pass_cmd, 0, gpu_scene.VertexBuffer());
+        vkw::CmdBindIndexBuffer(dev, pass_cmd, gpu_scene.IndexBuffer(), 0,
+                                scene.Indices().size() * sizeof(std::uint32_t),
+                                VK_INDEX_TYPE_UINT32);
+        draw_scene(pass_cmd, false, true, camera_position);
+      });
+    });
+
+    graph.ReleaseImage(swapchain_handle, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+
+    if (!graph.Compile()) {
+      std::fprintf(stderr, "render graph compile failed: %.*s\n",
+                   static_cast<int>(graph.LastError().size()), graph.LastError().data());
+      ok = false;
+      break;
     }
-    vkw::CmdTransitionSwapchainToPresent(dev, cmd, swapchain.Image());
-    forward_initialized = true;
+    if (!printed_graph) {
+      std::printf("%s", graph.DumpDot().c_str());
+      printed_graph = true;
+    }
+    if (!graph.Record(cmd, dev, &allocator)) {
+      std::fprintf(stderr, "render graph record failed: %.*s\n",
+                   static_cast<int>(graph.LastError().size()), graph.LastError().data());
+      ok = false;
+      break;
+    }
 
     VKW_ASSERT(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
