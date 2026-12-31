@@ -40,9 +40,11 @@ struct QueueSelection {
 };
 
 struct DeviceCreateInfo {
-  // Required device extensions. VK_EXT_vertex_input_dynamic_state and
-  // VK_EXT_shader_module_identifier are optional: the wrapper enables them
-  // automatically when the selected device supports them.
+  // Required device extensions. VK_EXT_load_store_op_none is mandatory and
+  // always enabled automatically; physical devices lacking it are rejected.
+  // VK_EXT_vertex_input_dynamic_state and VK_EXT_shader_module_identifier
+  // are optional: the wrapper enables them automatically when the selected
+  // device supports them.
   std::span<const char *const> device_extensions;
   // Requested queues used by the one-shot Init(). Empty selects one graphics +
   // compute queue. Ignored by the explicit SelectPhysicalDevice()/InitDevice()

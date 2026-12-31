@@ -22,6 +22,7 @@
 #include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
 #include "vkw/Reflection.hpp"
+#include "vkw/RenderGraph.hpp"
 
 namespace {
 
@@ -1266,6 +1267,736 @@ auto TestMultipleDevices() -> void {
   dev_b->vkDeviceWaitIdle(dev_b.Handle());
 }
 
+auto TestRenderGraph() -> void {
+  PrintLine("test: render graph targets, built-ins and in-flight pooling");
+  vkw::Instance inst;
+  vkw::Device dev;
+  REQUIRE_OK(inst.Init(vkw::InstanceCreateInfo{.app_name = "vkw_tests"}));
+  REQUIRE_OK(dev.Init(inst, vkw::DeviceCreateInfo{}));
+  REQUIRE_TRUE(dev.HasDevExtension(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME));
+  vkw::Allocator allocator;
+  REQUIRE_OK(allocator.Init(dev));
+
+  constexpr std::uint32_t kExtent = 16;
+  constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  constexpr VkDeviceSize kReadbackSize = static_cast<VkDeviceSize>(kExtent) * kExtent * 4;
+
+  vkw::Image output_image = allocator.CreateImage(
+      vkw::MakeImageCreateInfo2D(kFormat, {kExtent, kExtent},
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                     | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+  REQUIRE_TRUE(output_image.Handle() != VK_NULL_HANDLE);
+  vkw::ImageView output_view = allocator.CreateImageView(
+      vkw::MakeImageViewCreateInfo2D(output_image.Handle(), kFormat, VK_IMAGE_ASPECT_COLOR_BIT));
+  REQUIRE_TRUE(output_view.Handle() != VK_NULL_HANDLE);
+  vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = kReadbackSize,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO,
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+  });
+  REQUIRE_TRUE(readback.Handle() != VK_NULL_HANDLE);
+
+  // Draw pipeline for the auto viewport/scissor test.
+  const std::array<VertexColor, 3> vertices = {{
+      {-1.0F, -1.0F, 1.0F, 0.0F, 0.0F},
+      {3.0F, -1.0F, 1.0F, 0.0F, 0.0F},
+      {-1.0F, 3.0F, 1.0F, 0.0F, 0.0F},
+  }};
+  vkw::Uploader uploader;
+  REQUIRE_OK(uploader.Init(dev, dev.GraphicsQueue()));
+  vkw::Buffer vertex_buffer = uploader.UploadBuffer(allocator, VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT,
+                                                    std::as_bytes(std::span(vertices)));
+  REQUIRE_TRUE(vertex_buffer.Handle() != VK_NULL_HANDLE);
+  std::uint64_t upload_value = 0;
+  REQUIRE_OK(uploader.Flush(upload_value));
+  REQUIRE_OK(uploader.Wait(upload_value));
+
+  const auto vert_spirv =
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.vert.spv");
+  REQUIRE_TRUE(!vert_spirv.empty());
+  const auto frag_spirv =
+      ReadSpirvFile(std::filesystem::path(VKW_TEST_SHADER_DIR) / "vertex_color.frag.spv");
+  REQUIRE_TRUE(!frag_spirv.empty());
+  vkw::PipelineLayout pipeline_layout;
+  REQUIRE_OK(pipeline_layout.Init(dev));
+  vkw::SpirvReflection vert_reflection;
+  REQUIRE_TRUE(vert_reflection.AddStage(VK_SHADER_STAGE_VERTEX_BIT, vert_spirv));
+  const std::array<VkFormat, 1> color_formats = {kFormat};
+  vkw::GraphicsPipeline pipeline;
+  REQUIRE_OK((vkw::GraphicsPipelineBuilder(pipeline_layout.Handle(), vert_spirv, frag_spirv)
+                  .ColorFormats(color_formats)
+                  .VertexInput(vert_reflection.VertexInputBindings(),
+                               vert_reflection.VertexInputAttributes())
+                  .DynamicState(VK_DYNAMIC_STATE_CULL_MODE)
+                  .Build(dev, pipeline)));
+
+  vkw::CommandPool pool;
+  REQUIRE_OK(pool.Init(dev, dev.GraphicsQueue().family_index));
+
+  vkw::RenderGraph graph;
+  const vkw::ImageHandle output = graph.ImportImage(
+      vkw::RenderImageDesc{
+          .name = "output",
+          .format = kFormat,
+          .extent = {kExtent, kExtent},
+          .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+          .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                   | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      },
+      output_image.Handle(), output_view.Handle(), VK_IMAGE_LAYOUT_GENERAL);
+  const vkw::BufferHandle readback_handle = graph.ImportBuffer(
+      vkw::RenderBufferDesc{
+          .name = "readback", .size = kReadbackSize, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT},
+      readback.Handle());
+  vkw::Buffer texel_storage = allocator.CreateBuffer(vkw::BufferDesc{
+      .size = 16,
+      .usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+      .memory_usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+  });
+  REQUIRE_TRUE(texel_storage.Handle() != VK_NULL_HANDLE);
+  const vkw::BufferHandle texel_handle = graph.ImportBuffer(
+      vkw::RenderBufferDesc{
+          .name = "texels", .size = 16, .usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT},
+      texel_storage.Handle());
+  graph.SetFinalLayout(output, VK_IMAGE_LAYOUT_GENERAL);
+
+  const auto record_submit_and_readback = [&]() -> bool {
+    const VkCommandBuffer cmd = pool.Allocate();
+    if (cmd == VK_NULL_HANDLE) {
+      return false;
+    }
+    vkw::CmdBeginCommandBuffer(dev, cmd);
+    if (!graph.Record(cmd, dev, &allocator)) {
+      PrintError("render graph record failed: {}", graph.LastError());
+      return false;
+    }
+    vkw::CmdEndCommandBuffer(dev, cmd);
+    if (SubmitAndWait(dev, cmd) != VK_SUCCESS) {
+      return false;
+    }
+    return readback.Invalidate();
+  };
+
+  const auto pixel_at = [&](std::uint32_t x, std::uint32_t y) -> std::array<std::uint8_t, 4> {
+    const auto *pixels = static_cast<const std::uint8_t *>(readback.Mapped());
+    const std::size_t index = (static_cast<std::size_t>(y) * kExtent + x) * 4;
+    return {pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]};
+  };
+  const auto check_uniform_color = [&](std::array<std::uint8_t, 4> expected) -> bool {
+    for (std::uint32_t y = 0; y < kExtent; ++y) {
+      for (std::uint32_t x = 0; x < kExtent; ++x) {
+        const auto actual = pixel_at(x, y);
+        for (std::size_t c = 0; c < 4; ++c) {
+          const int diff = static_cast<int>(actual[c]) - static_cast<int>(expected[c]);
+          if (diff < -1 || diff > 1) {
+            PrintError("render graph pixel ({}, {}) channel {}: got {}, expected {}", x, y, c,
+                       static_cast<int>(actual[c]), static_cast<int>(expected[c]));
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const auto add_readback_passes = [&]() {
+    const VkBufferImageCopy to_readback = vkw::MakeBufferImageCopy({kExtent, kExtent});
+    graph.AddCopyImageToBufferPass("readback copy", output, readback_handle,
+                                   std::span(&to_readback, 1));
+    graph.AddPass("host read", [&](vkw::PassBuilder &pass) {
+      pass.Read(readback_handle, vkw::BufferAccess{
+                                     .stage = vkw::stage::kHost,
+                                     .access = vkw::access::kHostRead,
+                                 });
+      pass.SideEffect();
+    });
+  };
+
+  // Frame 1: graph-managed color target with loadOp CLEAR, no callback work,
+  // followed by a built-in image copy and image->buffer copy.
+  graph.BeginFrame();
+  REQUIRE_TRUE(graph.FrameIndex() == 1);
+  {
+    const vkw::ImageHandle target =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "target",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    graph.AddPass("clear target", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(target, vkw::ColorTargetDesc{
+                                   .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .clear_value = vkw::ClearColor(0.25F, 0.5F, 0.75F, 1.0F),
+                               });
+    });
+    graph.AddCopyImagePass("copy target", target, output, vkw::MakeImageCopy({kExtent, kExtent}));
+    add_readback_passes();
+  }
+  REQUIRE_TRUE(graph.Compile());
+  bool saw_auto_render = false;
+  for (const auto &pass : graph.Plan().passes) {
+    if (pass.name == "clear target" && pass.auto_rendering) {
+      saw_auto_render = true;
+    }
+  }
+  REQUIRE_TRUE(saw_auto_render);
+  bool saw_auto_release = false;
+  for (const auto &barrier : graph.Plan().release_barriers) {
+    if (barrier.resource == "output" && barrier.new_layout == VK_IMAGE_LAYOUT_GENERAL) {
+      saw_auto_release = true;
+    }
+  }
+  REQUIRE_TRUE(saw_auto_release);
+
+  const auto find_pass = [&](std::string_view name) -> const vkw::PassPlan * {
+    for (const auto &pass : graph.Plan().passes) {
+      if (pass.name == name) {
+        return &pass;
+      }
+    }
+    return nullptr;
+  };
+  const vkw::PassPlan *clear_pass = find_pass("clear target");
+  REQUIRE_TRUE(clear_pass != nullptr);
+  REQUIRE_TRUE(clear_pass->accesses.size() == 1);
+  REQUIRE_TRUE(clear_pass->accesses[0].resource == "target");
+  REQUIRE_TRUE(clear_pass->accesses[0].kind == vkw::ResourceKind::Image);
+  REQUIRE_TRUE(clear_pass->accesses[0].write && !clear_pass->accesses[0].read);
+  REQUIRE_TRUE(clear_pass->accesses[0].layout == VK_IMAGE_LAYOUT_GENERAL);
+  REQUIRE_TRUE(clear_pass->accesses[0].range.aspect == VK_IMAGE_ASPECT_COLOR_BIT);
+
+  const vkw::ResourcePlan *target_plan = nullptr;
+  for (const auto &resource : graph.Plan().resources) {
+    if (resource.name == "target") {
+      target_plan = &resource;
+    }
+  }
+  REQUIRE_TRUE(target_plan != nullptr);
+  REQUIRE_TRUE(target_plan->used);
+  REQUIRE_TRUE(target_plan->origin == vkw::ResourceOrigin::Transient);
+  REQUIRE_TRUE(target_plan->format == kFormat);
+  REQUIRE_TRUE(target_plan->image_type == VK_IMAGE_TYPE_2D);
+  REQUIRE_TRUE(target_plan->extent.width == kExtent && target_plan->extent.height == kExtent
+               && target_plan->extent.depth == 1);
+  REQUIRE_TRUE(target_plan->mip_levels == 1 && target_plan->array_layers == 1);
+  REQUIRE_TRUE((target_plan->image_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
+  REQUIRE_TRUE((target_plan->image_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+
+  bool saw_data_dependency = false;
+  for (const auto &dependency : graph.Plan().dependencies) {
+    if (dependency.from == "clear target" && dependency.to == "copy target" && dependency.data) {
+      saw_data_dependency = true;
+    }
+  }
+  REQUIRE_TRUE(saw_data_dependency);
+
+  const std::string dot = graph.DumpDot();
+  REQUIRE_TRUE(dot.find("digraph RenderGraph") != std::string::npos);
+  REQUIRE_TRUE(dot.find("clear target") != std::string::npos);
+  REQUIRE_TRUE(dot.find("copy target") != std::string::npos);
+  REQUIRE_TRUE(dot.find("target") != std::string::npos);
+  REQUIRE_TRUE(dot.find(" -> ") != std::string::npos);
+
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({64, 128, 191, 255}));
+
+  // Frame 2: draw into a graph-managed target; the graph sets viewport/scissor.
+  graph.BeginFrame();
+  REQUIRE_TRUE(graph.FrameIndex() == 2);
+  {
+    const vkw::ImageHandle target =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "target",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    graph.AddPass("draw", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(target, vkw::ColorTargetDesc{
+                                   .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .clear_value = vkw::ClearColor(0.0F, 0.0F, 1.0F, 1.0F),
+                               });
+      pass.Record([&](vkw::PassContext &ctx) {
+        const vkw::Device &dev_ctx = ctx.Device();
+        vkw::CmdBindPipeline(dev_ctx, ctx.Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             pipeline.Handle());
+        vkw::CmdSetCullMode(dev_ctx, ctx.Cmd(), VK_CULL_MODE_NONE);
+        vkw::CmdBindVertexBuffer(dev_ctx, ctx.Cmd(), 0, vertex_buffer.Handle());
+        vkw::CmdDraw(dev_ctx, ctx.Cmd(), 3, 1, 0, 0);
+      });
+    });
+    graph.AddCopyImagePass("copy target", target, output, vkw::MakeImageCopy({kExtent, kExtent}));
+    add_readback_passes();
+  }
+  REQUIRE_TRUE(graph.Compile());
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({255, 0, 0, 255}));
+
+  // Frame 3: MSAA color target + depth/stencil target cleared by the graph,
+  // then resolved with the built-in resolve pass.
+  graph.BeginFrame();
+  {
+    const vkw::ImageHandle msaa =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "msaa",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                               .samples = VK_SAMPLE_COUNT_4_BIT});
+    const vkw::ImageHandle depth =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "depth",
+                                               .format = VK_FORMAT_D32_SFLOAT,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                               .samples = VK_SAMPLE_COUNT_4_BIT});
+    const vkw::ImageHandle resolved =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "resolved",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    graph.AddPass("render msaa", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(msaa, vkw::ColorTargetDesc{
+                                 .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                 .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .clear_value = vkw::ClearColor(1.0F, 0.0F, 0.0F, 1.0F),
+                             });
+      pass.DepthStencilTarget(depth, vkw::DepthStencilTargetDesc{
+                                         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                         .clear_value = vkw::ClearDepth(1.0F),
+                                     });
+    });
+    const VkImageResolve resolve_region{
+        .srcSubresource = vkw::MakeImageSubresourceLayers(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = vkw::MakeImageSubresourceLayers(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
+        .dstOffset = {0, 0, 0},
+        .extent = {kExtent, kExtent, 1},
+    };
+    graph.AddResolveImagePass("resolve msaa", msaa, resolved, std::span(&resolve_region, 1));
+    graph.AddCopyImagePass("copy resolved", resolved, output,
+                           vkw::MakeImageCopy({kExtent, kExtent}));
+    add_readback_passes();
+  }
+  REQUIRE_TRUE(graph.Compile());
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({255, 0, 0, 255}));
+
+  // Frame 4: built-in clear color pass + copy image, plus an attachment using
+  // VK_ATTACHMENT_STORE_OP_NONE (guaranteed by VK_EXT_load_store_op_none).
+  graph.BeginFrame();
+  {
+    const vkw::ImageHandle source =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "source",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    const vkw::ImageHandle discarded =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "discarded",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    graph.AddClearColorPass("clear source", source,
+                            vkw::MakeClearColorValue(0.0F, 1.0F, 0.0F, 1.0F));
+    graph.AddPass("store none target", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(discarded, vkw::ColorTargetDesc{
+                                      .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                      .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+                                      .clear_value = vkw::ClearColor(0.1F, 0.2F, 0.3F, 1.0F),
+                                  });
+      pass.SideEffect();
+    });
+    graph.AddCopyImagePass("copy source", source, output, vkw::MakeImageCopy({kExtent, kExtent}));
+    add_readback_passes();
+  }
+  REQUIRE_TRUE(graph.Compile());
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({0, 255, 0, 255}));
+
+  // Frame 5: CustomRendering() escape hatch: graph still plans the attachment
+  // access/barrier, callback records its own dynamic rendering scope.
+  graph.BeginFrame();
+  {
+    const vkw::ImageHandle target =
+        graph.CreateImage(vkw::RenderImageDesc{.name = "target",
+                                               .format = kFormat,
+                                               .extent = {kExtent, kExtent},
+                                               .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    graph.AddPass("manual render", [&](vkw::PassBuilder &pass) {
+      pass.ColorTarget(target, vkw::ColorTargetDesc{
+                                   .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .clear_value = vkw::ClearColor(0.5F, 0.5F, 0.5F, 1.0F),
+                               });
+      pass.CustomRendering();
+      pass.Record([&](vkw::PassContext &ctx) {
+        const vkw::Device &dev_ctx = ctx.Device();
+        const std::array<VkRenderingAttachmentInfo, 1> attachments = {
+            vkw::MakeColorAttachment(ctx.ImageView(target),
+                                     vkw::ClearColor(0.5F, 0.5F, 0.5F, 1.0F)),
+        };
+        vkw::CmdBeginRendering(dev_ctx, ctx.Cmd(), {kExtent, kExtent}, attachments);
+        vkw::CmdEndRendering(dev_ctx, ctx.Cmd());
+      });
+    });
+    graph.AddCopyImagePass("copy target", target, output, vkw::MakeImageCopy({kExtent, kExtent}));
+    add_readback_passes();
+  }
+  REQUIRE_TRUE(graph.Compile());
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({128, 128, 128, 255}));
+
+  // Frame-less pooling check: transient reuse must respect the completed frame
+  // index supplied to BeginFrame(completed_frame_index).
+  {
+    vkw::RenderGraph pool_graph;
+    const auto record_pool_frame = [&](std::uint64_t completed, VkImage &out_image) -> bool {
+      pool_graph.BeginFrame(completed);
+      const vkw::ImageHandle temp =
+          pool_graph.CreateImage(vkw::RenderImageDesc{.name = "temp",
+                                                      .format = kFormat,
+                                                      .extent = {kExtent, kExtent},
+                                                      .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+      out_image = VK_NULL_HANDLE;
+      pool_graph.AddPass("use", [&](vkw::PassBuilder &pass) {
+        pass.Write(temp, vkw::ImageAccess{
+                             .stage = vkw::stage::kClear,
+                             .access = vkw::access::kTransferWrite,
+                             .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         });
+        pass.SideEffect();
+        pass.Record([&](vkw::PassContext &ctx) { out_image = ctx.Image(temp); });
+      });
+      if (!pool_graph.Compile()) {
+        PrintError("pool graph compile failed: {}", pool_graph.LastError());
+        return false;
+      }
+      const VkCommandBuffer cmd = pool.Allocate();
+      if (cmd == VK_NULL_HANDLE) {
+        return false;
+      }
+      vkw::CmdBeginCommandBuffer(dev, cmd);
+      const bool ok = pool_graph.Record(cmd, dev, &allocator);
+      if (!ok) {
+        PrintError("pool graph record failed: {}", pool_graph.LastError());
+      }
+      vkw::CmdEndCommandBuffer(dev, cmd);
+      return ok;
+    };
+
+    VkImage frame1 = VK_NULL_HANDLE;
+    VkImage frame2 = VK_NULL_HANDLE;
+    VkImage frame3 = VK_NULL_HANDLE;
+    REQUIRE_TRUE(record_pool_frame(0, frame1));
+    REQUIRE_TRUE(record_pool_frame(0, frame2));
+    REQUIRE_TRUE(frame1 != VK_NULL_HANDLE && frame2 != VK_NULL_HANDLE);
+    REQUIRE_TRUE(frame1 != frame2);
+    REQUIRE_TRUE(record_pool_frame(1, frame3));
+    REQUIRE_TRUE(frame3 == frame1);
+  }
+
+  // Aspect-split tracking: depth and stencil aspects of a combined
+  // depth/stencil image keep independent layouts and barriers.
+  {
+    vkw::RenderGraph aspect_graph;
+    aspect_graph.BeginFrame();
+    const vkw::ImageHandle ds = aspect_graph.CreateImage(vkw::RenderImageDesc{
+        .name = "ds",
+        .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .extent = {kExtent, kExtent},
+        .aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+    });
+    const auto ds_stage = vkw::stage::kEarlyFragmentTests | vkw::stage::kLateFragmentTests;
+    aspect_graph.AddPass("depth write", [&](vkw::PassBuilder &pass) {
+      pass.Write(ds, vkw::ImageAccess{
+                         .stage = ds_stage,
+                         .access = vkw::access::kDepthStencilAttachmentWrite,
+                         .layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         .range = vkw::SubresourceRange::Aspect(VK_IMAGE_ASPECT_DEPTH_BIT),
+                     });
+      pass.SideEffect();
+    });
+    aspect_graph.AddPass("stencil write", [&](vkw::PassBuilder &pass) {
+      pass.Write(ds, vkw::ImageAccess{
+                         .stage = ds_stage,
+                         .access = vkw::access::kDepthStencilAttachmentWrite,
+                         .layout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                         .range = vkw::SubresourceRange::Aspect(VK_IMAGE_ASPECT_STENCIL_BIT),
+                     });
+      pass.SideEffect();
+    });
+    aspect_graph.AddPass("depth read", [&](vkw::PassBuilder &pass) {
+      pass.Read(ds, vkw::ImageAccess{
+                        .stage = ds_stage,
+                        .access = vkw::access::kDepthStencilAttachmentRead,
+                        .layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+                        .range = vkw::SubresourceRange::Aspect(VK_IMAGE_ASPECT_DEPTH_BIT),
+                    });
+      pass.SideEffect();
+    });
+    REQUIRE_TRUE(aspect_graph.Compile());
+    const auto find_pass = [&](std::string_view name) -> const vkw::PassPlan * {
+      for (const auto &pass : aspect_graph.Plan().passes) {
+        if (pass.name == name) {
+          return &pass;
+        }
+      }
+      return nullptr;
+    };
+    const vkw::PassPlan *depth_write = find_pass("depth write");
+    const vkw::PassPlan *stencil_write = find_pass("stencil write");
+    const vkw::PassPlan *depth_read = find_pass("depth read");
+    REQUIRE_TRUE(depth_write != nullptr && stencil_write != nullptr && depth_read != nullptr);
+    REQUIRE_TRUE(depth_write->barriers_before.size() == 1);
+    REQUIRE_TRUE(depth_write->barriers_before[0].range.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    REQUIRE_TRUE(depth_write->barriers_before[0].new_layout
+                 == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    REQUIRE_TRUE(stencil_write->barriers_before.size() == 1);
+    REQUIRE_TRUE(stencil_write->barriers_before[0].range.aspect == VK_IMAGE_ASPECT_STENCIL_BIT);
+    REQUIRE_TRUE(stencil_write->barriers_before[0].new_layout
+                 == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL);
+    REQUIRE_TRUE(depth_read->barriers_before.size() == 1);
+    REQUIRE_TRUE(depth_read->barriers_before[0].range.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    REQUIRE_TRUE(depth_read->barriers_before[0].old_layout
+                 == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    REQUIRE_TRUE(depth_read->barriers_before[0].new_layout
+                 == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+  }
+
+  // Semantic access helpers produce the expected raw sync2 combinations.
+  {
+    constexpr auto sampled = vkw::image_access::SampledRead();
+    REQUIRE_TRUE(sampled.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    REQUIRE_TRUE(sampled.access == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    constexpr auto storage =
+        vkw::image_access::StorageReadWrite().WithAspect(VK_IMAGE_ASPECT_COLOR_BIT);
+    REQUIRE_TRUE(storage.layout == VK_IMAGE_LAYOUT_GENERAL);
+    REQUIRE_TRUE(storage.range.aspect == VK_IMAGE_ASPECT_COLOR_BIT);
+    constexpr auto uniform = vkw::buffer_access::UniformRead();
+    REQUIRE_TRUE(uniform.access == VK_ACCESS_2_UNIFORM_READ_BIT);
+    constexpr auto copy_dst = vkw::buffer_access::TransferDst();
+    REQUIRE_TRUE(copy_dst.stage == VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+  }
+
+  // Per-access views: cube view, mutable-format view, 3D image view and
+  // buffer view (cached per frame and released with multi-frame safety).
+  graph.BeginFrame();
+  VkImageView cube_view = VK_NULL_HANDLE;
+  VkImageView srgb_view = VK_NULL_HANDLE;
+  VkImageView volume_view = VK_NULL_HANDLE;
+  VkBufferView texel_view = VK_NULL_HANDLE;
+  {
+    const vkw::ImageHandle cube_image = graph.CreateImage(
+        vkw::RenderImageDesc{.name = "cube_image",
+                             .format = kFormat,
+                             .extent = {kExtent, kExtent},
+                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             .mip_levels = 1,
+                             .array_layers = 6});
+    graph.AddPass("cube view", [&](vkw::PassBuilder &pass) {
+      pass.Write(cube_image, vkw::ImageAccess{
+                                 .stage = vkw::stage::kTransfer,
+                                 .access = vkw::access::kTransferWrite,
+                                 .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 .view = vkw::ImageViewDesc{.view_type = VK_IMAGE_VIEW_TYPE_CUBE},
+                             });
+      pass.SideEffect();
+      pass.Record([&](vkw::PassContext &ctx) { cube_view = ctx.ImageView(cube_image); });
+    });
+
+    const vkw::ImageHandle mutable_image = graph.CreateImage(
+        vkw::RenderImageDesc{.name = "mutable_image",
+                             .format = kFormat,
+                             .extent = {kExtent, kExtent},
+                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             .view_formats = {VK_FORMAT_R8G8B8A8_SRGB}});
+    graph.AddPass("format view", [&](vkw::PassBuilder &pass) {
+      pass.Write(mutable_image, vkw::ImageAccess{
+                                    .stage = vkw::stage::kTransfer,
+                                    .access = vkw::access::kTransferWrite,
+                                    .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .view = vkw::ImageViewDesc{.format = VK_FORMAT_R8G8B8A8_SRGB,
+                                                               .view_type = VK_IMAGE_VIEW_TYPE_2D},
+                                });
+      pass.SideEffect();
+      pass.Record([&](vkw::PassContext &ctx) { srgb_view = ctx.ImageView(mutable_image); });
+    });
+
+    const vkw::ImageHandle volume_image = graph.CreateImage(
+        vkw::RenderImageDesc{.name = "volume_image",
+                             .format = kFormat,
+                             .extent = {4, 4},
+                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             .image_type = VK_IMAGE_TYPE_3D,
+                             .depth = 4});
+    graph.AddPass("volume view", [&](vkw::PassBuilder &pass) {
+      pass.Write(volume_image, vkw::ImageAccess{
+                                   .stage = vkw::stage::kTransfer,
+                                   .access = vkw::access::kTransferWrite,
+                                   .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   .view = vkw::ImageViewDesc{.view_type = VK_IMAGE_VIEW_TYPE_3D},
+                               });
+      pass.SideEffect();
+      pass.Record([&](vkw::PassContext &ctx) { volume_view = ctx.ImageView(volume_image); });
+    });
+
+    graph.AddPass("buffer view", [&](vkw::PassBuilder &pass) {
+      pass.Read(texel_handle,
+                vkw::BufferAccess{
+                    .stage = vkw::stage::kComputeShader,
+                    .access = vkw::access::kUniformRead,
+                    .view = vkw::BufferViewDesc{.format = VK_FORMAT_R32_SFLOAT, .range = 16},
+                });
+      pass.SideEffect();
+      pass.Record([&](vkw::PassContext &ctx) { texel_view = ctx.BufferView(texel_handle); });
+    });
+  }
+  if (!graph.Compile()) {
+    PrintError("view graph compile failed: {}", graph.LastError());
+    REQUIRE_TRUE(false);
+  }
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(cube_view != VK_NULL_HANDLE);
+  REQUIRE_TRUE(srgb_view != VK_NULL_HANDLE);
+  REQUIRE_TRUE(volume_view != VK_NULL_HANDLE);
+  REQUIRE_TRUE(texel_view != VK_NULL_HANDLE);
+
+  // Transient memory aliasing: two images with disjoint lifetimes share one
+  // memory block at offset 0 and produce valid output.
+  graph.BeginFrame();
+  const vkw::ImageHandle alias_a =
+      graph.CreateImage(vkw::RenderImageDesc{.name = "alias_a",
+                                             .format = kFormat,
+                                             .extent = {kExtent, kExtent},
+                                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+  const vkw::ImageHandle alias_b =
+      graph.CreateImage(vkw::RenderImageDesc{.name = "alias_b",
+                                             .format = kFormat,
+                                             .extent = {kExtent, kExtent},
+                                             .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+  graph.AddClearColorPass("clear alias a", alias_a,
+                          vkw::MakeClearColorValue(0.0F, 1.0F, 0.0F, 1.0F));
+  graph.AddCopyImagePass("copy alias a", alias_a, output, vkw::MakeImageCopy({kExtent, kExtent}));
+  graph.AddClearColorPass("clear alias b", alias_b,
+                          vkw::MakeClearColorValue(1.0F, 0.0F, 0.0F, 1.0F));
+  graph.AddCopyImagePass("copy alias b", alias_b, output, vkw::MakeImageCopy({kExtent, kExtent}));
+  add_readback_passes();
+  if (!graph.Compile(vkw::CompileOptions{.enable_memory_aliasing = true})) {
+    PrintError("aliasing graph compile failed: {}", graph.LastError());
+    REQUIRE_TRUE(false);
+  }
+  REQUIRE_TRUE(record_submit_and_readback());
+  REQUIRE_TRUE(check_uniform_color({255, 0, 0, 255}));
+  const vkw::ResourcePlan *alias_a_plan = nullptr;
+  const vkw::ResourcePlan *alias_b_plan = nullptr;
+  for (const auto &resource : graph.Plan().resources) {
+    if (resource.name == "alias_a") {
+      alias_a_plan = &resource;
+    } else if (resource.name == "alias_b") {
+      alias_b_plan = &resource;
+    }
+  }
+  REQUIRE_TRUE(alias_a_plan != nullptr && alias_b_plan != nullptr);
+  REQUIRE_TRUE(alias_a_plan->memory_size > 0 && alias_b_plan->memory_size > 0);
+  REQUIRE_TRUE(alias_a_plan->memory_aliased && alias_b_plan->memory_aliased);
+  REQUIRE_TRUE(alias_a_plan->memory_offset == alias_b_plan->memory_offset);
+
+  // Command batches and queue hints: [graphics, async, graphics] produces
+  // three batches with a cross-queue wait from the async batch to the join.
+  {
+    vkw::RenderGraph queue_graph;
+    queue_graph.BeginFrame();
+    const auto q0 =
+        queue_graph.CreateImage(vkw::RenderImageDesc{.name = "q0",
+                                                     .format = kFormat,
+                                                     .extent = {kExtent, kExtent},
+                                                     .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+    const auto q1 =
+        queue_graph.CreateImage(vkw::RenderImageDesc{.name = "q1",
+                                                     .format = kFormat,
+                                                     .extent = {kExtent, kExtent},
+                                                     .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+    const auto q2 =
+        queue_graph.CreateImage(vkw::RenderImageDesc{.name = "q2",
+                                                     .format = kFormat,
+                                                     .extent = {kExtent, kExtent},
+                                                     .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+    const auto add_write_pass = [&](const char *name, vkw::ImageHandle image, std::uint32_t queue,
+                                    const char *after) {
+      queue_graph.AddPass(name, [&](vkw::PassBuilder &pass) {
+        pass.Queue(queue);
+        pass.Write(image, vkw::ImageAccess{
+                              .stage = vkw::stage::kTransfer,
+                              .access = vkw::access::kTransferWrite,
+                              .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          });
+        if (after != nullptr) {
+          pass.After(after);
+        }
+        pass.SideEffect();
+      });
+    };
+    add_write_pass("graphics a", q0, 0, nullptr);
+    add_write_pass("async b", q1, 1, nullptr);
+    add_write_pass("join c", q2, 0, "async b");
+    REQUIRE_TRUE(queue_graph.Compile());
+    const auto &batches = queue_graph.Plan().batches;
+    REQUIRE_TRUE(batches.size() == 3);
+    REQUIRE_TRUE(batches[0].queue_index == 0 && batches[0].first_pass == 0
+                 && batches[0].pass_count == 1);
+    REQUIRE_TRUE(batches[1].queue_index == 1 && batches[1].first_pass == 1
+                 && batches[1].pass_count == 1);
+    REQUIRE_TRUE(batches[2].queue_index == 0 && batches[2].first_pass == 2
+                 && batches[2].pass_count == 1);
+    REQUIRE_TRUE(batches[0].wait_batches.empty());
+    REQUIRE_TRUE(batches[1].wait_batches.empty());
+    REQUIRE_TRUE(batches[2].wait_batches.size() == 1 && batches[2].wait_batches[0] == 1);
+    REQUIRE_TRUE(queue_graph.Plan().passes[0].queue_index == 0);
+    REQUIRE_TRUE(queue_graph.Plan().passes[1].queue_index == 1);
+    REQUIRE_TRUE(queue_graph.Plan().passes[2].queue_index == 0);
+  }
+
+  // RecordBatches records each batch into its own command buffer.
+  {
+    vkw::RenderGraph batch_graph;
+    batch_graph.BeginFrame();
+    VkCommandBuffer seen_a = VK_NULL_HANDLE;
+    VkCommandBuffer seen_b = VK_NULL_HANDLE;
+    const auto add_barrier_pass = [&](const char *name, std::uint32_t queue,
+                                      VkCommandBuffer *seen) {
+      batch_graph.AddPass(name, [&](vkw::PassBuilder &pass) {
+        pass.Queue(queue);
+        pass.SideEffect();
+        pass.Record([seen](vkw::PassContext &ctx) {
+          *seen = ctx.Cmd();
+          vkw::CmdMemoryBarrier(ctx.Device(), ctx.Cmd(), vkw::stage::kTopOfPipe, vkw::access::kNone,
+                                vkw::stage::kBottomOfPipe, vkw::access::kNone);
+        });
+      });
+    };
+    add_barrier_pass("batch a", 0, &seen_a);
+    add_barrier_pass("batch b", 1, &seen_b);
+    REQUIRE_TRUE(batch_graph.Compile());
+    REQUIRE_TRUE(batch_graph.Plan().batches.size() == 2);
+    const VkCommandBuffer cmds[2] = {pool.Allocate(), pool.Allocate()};
+    REQUIRE_TRUE(cmds[0] != VK_NULL_HANDLE && cmds[1] != VK_NULL_HANDLE);
+    vkw::CmdBeginCommandBuffer(dev, cmds[0]);
+    vkw::CmdBeginCommandBuffer(dev, cmds[1]);
+    // Wrong command buffer count is rejected without consuming the frame.
+    REQUIRE_TRUE(!batch_graph.RecordBatches(std::span(cmds, 1), dev, &allocator));
+    REQUIRE_TRUE(batch_graph.RecordBatches(std::span(cmds, 2), dev, &allocator));
+    vkw::CmdEndCommandBuffer(dev, cmds[0]);
+    vkw::CmdEndCommandBuffer(dev, cmds[1]);
+    REQUIRE_TRUE(seen_a == cmds[0] && seen_b == cmds[1]);
+    REQUIRE_OK(SubmitAndWait(dev, cmds[0]));
+    REQUIRE_OK(SubmitAndWait(dev, cmds[1]));
+  }
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -1273,6 +2004,7 @@ auto main() -> int {
   TestComputeBda();
   TestOffscreenGraphics();
   TestVertexInputModes();
+  TestRenderGraph();
   TestQueueSubmit();
   TestFrameSync();
   TestDeviceQueueSelection();

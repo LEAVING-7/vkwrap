@@ -310,6 +310,107 @@ class ImageView final {
   VkImageView view_ = VK_NULL_HANDLE;
 };
 
+// Move-only RAII wrapper over a VkBufferView.
+class BufferView final {
+ public:
+  BufferView() = default;
+  BufferView(const BufferView &) = delete;
+  auto operator=(const BufferView &) -> BufferView & = delete;
+
+  BufferView(BufferView &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(BufferView &&other) noexcept -> BufferView & {
+    if (this != &other) {
+      Reset();
+      dev_ = std::exchange(other.dev_, nullptr);
+      view_ = std::exchange(other.view_, VK_NULL_HANDLE);
+    }
+    return *this;
+  }
+
+  ~BufferView() { Reset(); }
+
+  void Reset() {
+    if (dev_ != nullptr && view_ != VK_NULL_HANDLE) {
+      dev_->DevTable().vkDestroyBufferView(dev_->Handle(), view_, nullptr);
+    }
+    dev_ = nullptr;
+    view_ = VK_NULL_HANDLE;
+  }
+
+  [[nodiscard]]
+  auto Handle() const -> VkBufferView {
+    return view_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return view_ != VK_NULL_HANDLE;
+  }
+
+ private:
+  friend class Allocator;
+
+  BufferView(const Device &dev, VkBufferView view) noexcept : dev_(&dev), view_(view) {}
+
+  const Device *dev_ = nullptr;
+  VkBufferView view_ = VK_NULL_HANDLE;
+};
+
+// Move-only RAII wrapper over a VMA memory allocation used as a heap for
+// aliased resources. Images/buffers bound to the block with
+// Allocator::CreateImageOnMemory / CreateBufferOnMemory must be destroyed
+// before the block.
+class MemoryBlock final {
+ public:
+  MemoryBlock() = default;
+  MemoryBlock(const MemoryBlock &) = delete;
+  auto operator=(const MemoryBlock &) -> MemoryBlock & = delete;
+
+  MemoryBlock(MemoryBlock &&other) noexcept { *this = std::move(other); }
+
+  auto operator=(MemoryBlock &&other) noexcept -> MemoryBlock & {
+    if (this != &other) {
+      Reset();
+      allocator_ = std::exchange(other.allocator_, nullptr);
+      allocation_ = std::exchange(other.allocation_, nullptr);
+      size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+  }
+
+  ~MemoryBlock() { Reset(); }
+
+  void Reset() {
+    if (allocator_ != nullptr && allocation_ != nullptr) {
+      vmaFreeMemory(allocator_, allocation_);
+    }
+    allocator_ = nullptr;
+    allocation_ = nullptr;
+    size_ = 0;
+  }
+
+  [[nodiscard]]
+  auto Size() const -> VkDeviceSize {
+    return size_;
+  }
+
+  [[nodiscard]]
+  explicit operator bool() const noexcept {
+    return allocation_ != nullptr;
+  }
+
+ private:
+  friend class Allocator;
+
+  MemoryBlock(VmaAllocator allocator, VmaAllocation allocation, VkDeviceSize size) noexcept
+      : allocator_(allocator), allocation_(allocation), size_(size) {}
+
+  VmaAllocator allocator_ = nullptr;
+  VmaAllocation allocation_ = nullptr;
+  VkDeviceSize size_ = 0;
+};
+
 // Move-only RAII wrapper over a VkSampler.
 class Sampler final {
  public:
@@ -440,7 +541,22 @@ class Allocator final {
   auto CreateBuffer(const BufferDesc &desc) -> Buffer;
   auto CreateImage(const VkImageCreateInfo &info) -> Image;
   auto CreateImageView(const VkImageViewCreateInfo &info) -> ImageView;
+  auto CreateBufferView(const VkBufferViewCreateInfo &info) -> BufferView;
   auto CreateSampler(const VkSamplerCreateInfo &info) -> Sampler;
+
+  // Memory aliasing helpers. Query*MemoryRequirements use maintenance4
+  // (vkGetDevice*MemoryRequirements) without creating a resource.
+  // AllocateMemoryBlock reserves a VMA allocation usable as an aliasing heap;
+  // CreateImageOnMemory / CreateBufferOnMemory create a resource and bind it
+  // at `offset` inside `block` (the wrapper does NOT own the allocation, so it
+  // must be destroyed before the block).
+  auto QueryImageMemoryRequirements(const VkImageCreateInfo &info) -> VkMemoryRequirements;
+  auto QueryBufferMemoryRequirements(const BufferDesc &desc) -> VkMemoryRequirements;
+  auto AllocateMemoryBlock(const VkMemoryRequirements &requirements) -> MemoryBlock;
+  auto CreateImageOnMemory(MemoryBlock &block, VkDeviceSize offset, const VkImageCreateInfo &info)
+      -> Image;
+  auto CreateBufferOnMemory(MemoryBlock &block, VkDeviceSize offset, const BufferDesc &desc)
+      -> Buffer;
 
   [[nodiscard]]
   auto Raw() const -> VmaAllocator {

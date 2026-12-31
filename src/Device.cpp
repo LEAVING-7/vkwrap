@@ -21,6 +21,9 @@ constexpr const char *kVertexInputDynamicStateExtension =
     VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
 constexpr const char *kShaderModuleIdentifierExtension =
     VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME;
+// Mandatory across vkwrap: render graph load/store ops (including
+// VK_ATTACHMENT_STORE_OP_NONE for transient attachments) rely on it.
+constexpr const char *kLoadStoreOpNoneExtension = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
 
 auto HasExtension(const std::vector<VkExtensionProperties> &available, const char *name) -> bool {
   return std::any_of(available.begin(), available.end(),
@@ -305,6 +308,8 @@ Device::~Device() { Shutdown(); }
 
 void Device::SetupDeviceExtensions(const DeviceCreateInfo &create_info) {
   enabled_extensions_.clear();
+  // VK_EXT_load_store_op_none is required for every vkwrap device.
+  enabled_extensions_.emplace_back(kLoadStoreOpNoneExtension);
   for (const char *name : create_info.device_extensions) {
     VKW_ASSERT(name != nullptr);
     const bool duplicate =

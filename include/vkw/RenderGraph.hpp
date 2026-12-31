@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,12 +23,14 @@ class Allocator;
 //
 // The graph separates compilation from recording:
 //
-//   BeginFrame
+//   BeginFrame[(completed_frame_index)]
 //     ImportImage / ImportBuffer        persistent resources (cross-frame state)
 //     ImportFrameImage/ImportFrameBuffer per-frame external resources
 //     CreateImage / CreateBuffer        transient graph-owned resources
 //     AddPass(name, setup)              declare reads/writes with Vulkan sync2
+//     AddClear* / AddCopy* / AddResolve* built-in passes (optional)
 //     ReleaseImage(swapchain, PRESENT)  final external layout
+//     SetFinalLayout(image, layout)     opt-in automatic postamble transition
 //   Compile                              DAG + schedule + cull + lifetime + barriers
 //   Record                               emit synchronization2 barriers + callbacks
 //
@@ -39,10 +42,34 @@ class Allocator;
 //                       .access = vkw::access::kShaderRead,
 //                       .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
 //
+// A pass that declares ColorTarget()/DepthStencilTarget() gets a graph-managed
+// dynamic rendering scope (implicit vkCmdBeginRendering/EndRendering around
+// the callback, automatic viewport/scissor, loadOp/storeOp/clear/resolve from
+// the declarations) unless CustomRendering() opts out. Passes without targets
+// stay plain command callbacks.
+//
+// Plan() exposes the compiled plan as structured data (pass accesses, resource
+// metadata/effective usage, dependency edges, barriers, command batches);
+// Dump()/DumpDot() render it as text or Graphviz DOT. PassBuilder::Queue()
+// hints a queue slot; Compile groups consecutive same-queue passes into
+// GraphPlan::batches with cross-queue wait_batches; RecordBatches() records
+// each batch into its own command buffer (waits and submission remain the
+// caller's responsibility).
+//
 // The compiler lowers declarations into per-subresource hazards and barrier
-// batches. Pointers returned by PassContext stay valid for the duration of one
-// Record call only. The RenderPass / dynamic-rendering scope is owned by the
-// pass callback, not by the graph.
+// batches (mip/layer, plus independent depth/stencil aspect tracking when an
+// image has both). Pointers returned by PassContext stay valid for the
+// duration of one Record call only. Transient resources are pooled by
+// descriptor signature; entries used by frames that have not completed
+// (BeginFrame(completed_frame)) are never reused.
+//
+// Semantic access helpers are available in vkw::image_access / vkw::buffer_access
+// (e.g. image_access::SampledRead(), buffer_access::UniformRead()); raw sync2
+// declarations remain supported. ImageAccess::view / BufferAccess::view declare
+// per-access views (format/view type/components or buffer view format/range)
+// created and cached by Record; PassContext::ImageView() returns the pass view.
+// Devices are required to enable VK_EXT_load_store_op_none, so
+// VK_ATTACHMENT_STORE_OP_NONE is always valid.
 
 // Typed generational handles backed by vkw::SlotPool. A default-constructed
 // handle is invalid; releasing a resource invalidates all outstanding copies.
@@ -92,13 +119,16 @@ constexpr auto HasReadAccess(VkAccessFlags2 access) -> bool {
 inline constexpr std::uint32_t kAllMipLevels = 0xFFFFFFFFu;
 inline constexpr std::uint32_t kAllArrayLayers = 0xFFFFFFFFu;
 
-// Image subresource selection, used for per-mip/per-layer state tracking and
-// barrier emission. Defaults to the whole image.
+// Image subresource selection, used for per-mip/per-layer/per-aspect state
+// tracking and barrier emission. Defaults to the whole image. `aspect` 0 means
+// the image's aspect from RenderImageDesc; depth and stencil aspects are
+// tracked/transitioned independently when an image has both.
 struct SubresourceRange {
   std::uint32_t base_mip = 0;
   std::uint32_t mip_count = kAllMipLevels;
   std::uint32_t base_layer = 0;
   std::uint32_t layer_count = kAllArrayLayers;
+  VkImageAspectFlags aspect = 0;
 
   [[nodiscard]]
   static constexpr auto Full() -> SubresourceRange {
@@ -114,6 +144,39 @@ struct SubresourceRange {
   static constexpr auto Layer(std::uint32_t base, std::uint32_t count = 1) -> SubresourceRange {
     return {0, kAllMipLevels, base, count};
   }
+
+  [[nodiscard]]
+  static constexpr auto Aspect(VkImageAspectFlags aspect_mask) -> SubresourceRange {
+    return {0, kAllMipLevels, 0, kAllArrayLayers, aspect_mask};
+  }
+
+  [[nodiscard]]
+  constexpr auto WithAspect(VkImageAspectFlags aspect_mask) const -> SubresourceRange {
+    auto copy = *this;
+    copy.aspect = aspect_mask;
+    return copy;
+  }
+};
+
+// Optional per-access image view override. Any non-default field makes the
+// graph create a dedicated VkImageView for this access (cached per frame and
+// destroyed once the frame has completed); `PassContext::ImageView(image)`
+// returns it inside the pass. view_type == VK_IMAGE_VIEW_TYPE_MAX_ENUM infers
+// the type from the image description and access range; format
+// VK_FORMAT_UNDEFINED uses the image format.
+struct ImageViewDesc {
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+  VkComponentMapping components{};
+};
+
+// Optional per-access buffer view. A non-UNDEFINED format makes the graph
+// create a dedicated VkBufferView for this access, returned by
+// PassContext::BufferView(buffer).
+struct BufferViewDesc {
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkDeviceSize offset = 0;
+  VkDeviceSize range = VK_WHOLE_SIZE;
 };
 
 struct ImageAccess {
@@ -122,18 +185,33 @@ struct ImageAccess {
   // Layout of the image during this access; must not be VK_IMAGE_LAYOUT_UNDEFINED.
   VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
   SubresourceRange range{};
+  ImageViewDesc view{};
 
   [[nodiscard]]
-  auto WithRange(SubresourceRange range_in) const -> ImageAccess {
+  constexpr auto WithRange(SubresourceRange range_in) const -> ImageAccess {
     auto copy = *this;
     copy.range = range_in;
     return copy;
   }
 
   [[nodiscard]]
-  auto WithLayout(VkImageLayout layout_in) const -> ImageAccess {
+  constexpr auto WithAspect(VkImageAspectFlags aspect_mask) const -> ImageAccess {
+    auto copy = *this;
+    copy.range = copy.range.WithAspect(aspect_mask);
+    return copy;
+  }
+
+  [[nodiscard]]
+  constexpr auto WithLayout(VkImageLayout layout_in) const -> ImageAccess {
     auto copy = *this;
     copy.layout = layout_in;
+    return copy;
+  }
+
+  [[nodiscard]]
+  constexpr auto WithView(ImageViewDesc view_in) const -> ImageAccess {
+    auto copy = *this;
+    copy.view = view_in;
     return copy;
   }
 };
@@ -141,7 +219,164 @@ struct ImageAccess {
 struct BufferAccess {
   VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
   VkAccessFlags2 access = VK_ACCESS_2_NONE;
+  BufferViewDesc view{};
+
+  [[nodiscard]]
+  constexpr auto WithView(BufferViewDesc view_in) const -> BufferAccess {
+    auto copy = *this;
+    copy.view = view_in;
+    return copy;
+  }
 };
+
+// ---------------------------------------------------------------------------
+// Semantic access helpers (additive convenience over raw stage/access/layout)
+// ---------------------------------------------------------------------------
+
+namespace image_access {
+
+[[nodiscard]]
+inline constexpr auto ColorAttachment(VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL)
+    -> ImageAccess {
+  return ImageAccess{.stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     .access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                     .layout = layout};
+}
+
+[[nodiscard]]
+inline constexpr auto ColorAttachmentReadWrite(VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL)
+    -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+      .layout = layout};
+}
+
+[[nodiscard]]
+inline constexpr auto DepthStencilAttachment(
+    VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+               | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .layout = layout,
+  };
+}
+
+[[nodiscard]]
+inline constexpr auto DepthStencilRead(
+    VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+               | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      .layout = layout,
+  };
+}
+
+[[nodiscard]]
+inline constexpr auto SampledRead(VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .layout = layout,
+  };
+}
+
+[[nodiscard]]
+inline constexpr auto StorageRead(VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .layout = layout,
+  };
+}
+
+[[nodiscard]]
+inline constexpr auto StorageReadWrite(VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL)
+    -> ImageAccess {
+  return ImageAccess{
+      .stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .layout = layout,
+  };
+}
+
+[[nodiscard]]
+inline constexpr auto TransferSrc(VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    -> ImageAccess {
+  return ImageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     .access = VK_ACCESS_2_TRANSFER_READ_BIT,
+                     .layout = layout};
+}
+
+[[nodiscard]]
+inline constexpr auto TransferDst(VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+    -> ImageAccess {
+  return ImageAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     .access = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     .layout = layout};
+}
+
+}  // namespace image_access
+
+namespace buffer_access {
+
+[[nodiscard]]
+inline constexpr auto UniformRead(
+    VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+                                  | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) -> BufferAccess {
+  return BufferAccess{.stage = stage, .access = VK_ACCESS_2_UNIFORM_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto StorageRead(
+    VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+                                  | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) -> BufferAccess {
+  return BufferAccess{.stage = stage, .access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto StorageReadWrite(
+    VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+                                  | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) -> BufferAccess {
+  return BufferAccess{
+      .stage = stage,
+      .access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto VertexRead() -> BufferAccess {
+  return BufferAccess{.stage = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                      .access = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto IndexRead() -> BufferAccess {
+  return BufferAccess{.stage = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+                      .access = VK_ACCESS_2_INDEX_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto IndirectRead() -> BufferAccess {
+  return BufferAccess{.stage = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                      .access = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto TransferSrc() -> BufferAccess {
+  return BufferAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                      .access = VK_ACCESS_2_TRANSFER_READ_BIT};
+}
+
+[[nodiscard]]
+inline constexpr auto TransferDst() -> BufferAccess {
+  return BufferAccess{.stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                      .access = VK_ACCESS_2_TRANSFER_WRITE_BIT};
+}
+
+}  // namespace buffer_access
 
 // ---------------------------------------------------------------------------
 // Resource descriptions
@@ -157,6 +392,17 @@ struct RenderImageDesc {
   std::uint32_t mip_levels = 1;
   std::uint32_t array_layers = 1;
   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+  // 3D images use `depth` as extent.depth (and must have array_layers == 1);
+  // 1D images must have height == 1.
+  VkImageType image_type = VK_IMAGE_TYPE_2D;
+  std::uint32_t depth = 1;
+  // Extra create flags for graph-owned transient images. Mutable-format /
+  // cube-compatible / 2D-array-compatible bits needed by declared views are
+  // added automatically on top of these.
+  VkImageCreateFlags flags = 0;
+  // Additional formats the image may be viewed with (mutable format); custom
+  // access views may use the base format or one of these entries.
+  std::vector<VkFormat> view_formats;
 };
 
 struct RenderBufferDesc {
@@ -166,12 +412,59 @@ struct RenderBufferDesc {
   VkBufferUsageFlags usage = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Graph-managed rendering scope (dynamic rendering)
+// ---------------------------------------------------------------------------
+
+// Optional resolve target for a graph-managed color attachment (MSAA resolve).
+struct ResolveTarget {
+  ImageHandle image{};
+  VkResolveModeFlagBits mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+  VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+  VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+};
+
+// Declares a graph-managed color attachment. Declaring the target also adds
+// the corresponding write access (dependency edge + barrier planning) to the
+// pass; the image does not need to be written with Write() separately.
+struct ColorTargetDesc {
+  VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+  // VK_ATTACHMENT_STORE_OP_NONE is always available: devices are required to
+  // enable VK_EXT_load_store_op_none.
+  VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE;
+  VkClearValue clear_value{};
+  VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+  VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+  ResolveTarget resolve{};
+};
+
+// Declares a graph-managed depth/stencil attachment. Like ColorTargetDesc it
+// also adds the corresponding write access to the pass.
+struct DepthStencilTargetDesc {
+  VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+  // VK_ATTACHMENT_STORE_OP_NONE is always available: devices are required to
+  // enable VK_EXT_load_store_op_none.
+  VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE;
+  VkClearValue clear_value{};
+  VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+  VkPipelineStageFlags2 stage =
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+  VkAccessFlags2 access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+};
+
 struct CompileOptions {
   // Keep declaration order whenever the dependency DAG allows it.
   bool keep_program_order = true;
   // Remove passes that do not contribute to a persistent/frame/released
   // output and are not marked SideEffect().
   bool enable_dead_code_elimination = true;
+  // Opt-in transient memory aliasing: transient resources with disjoint
+  // lifetimes are suballocated into shared memory blocks (and alias each
+  // other's bytes) during Record. Requires a non-null allocator; resources are
+  // recreated per frame and kept alive until the frame has completed.
+  bool enable_memory_aliasing = false;
 };
 
 struct RecordOptions {
@@ -194,11 +487,48 @@ struct BarrierPlan {
   SubresourceRange range{};
 };
 
+// Resolved access declaration of one live pass.
+struct AccessPlan {
+  std::string resource;
+  ResourceKind kind = ResourceKind::Image;
+  bool read = false;
+  bool write = false;
+  VkPipelineStageFlags2 stage = 0;
+  VkAccessFlags2 access = 0;
+  VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  SubresourceRange range{};
+};
+
 struct PassPlan {
   std::string name;
   std::uint32_t declaration_index = 0;
+  std::uint32_t queue_index = 0;
   bool side_effect = false;
+  // True when the graph wraps the pass callback in a dynamic rendering scope
+  // inferred from its declared color/depth targets.
+  bool auto_rendering = false;
+  std::vector<AccessPlan> accesses;
   std::vector<BarrierPlan> barriers_before;
+};
+
+// A contiguous run of scheduled passes assigned to one queue. `wait_batches`
+// lists earlier batch indices on other queues that must be waited on (e.g.
+// via semaphores) before this batch is submitted; dependencies inside the same
+// queue rely on in-order queue submission.
+struct BatchPlan {
+  std::uint32_t queue_index = 0;
+  // Indices into GraphPlan::passes, [first_pass, first_pass + pass_count).
+  std::uint32_t first_pass = 0;
+  std::uint32_t pass_count = 0;
+  std::vector<std::uint32_t> wait_batches;
+};
+
+// Dependency edge between two live passes in the compiled DAG.
+struct PassDependencyPlan {
+  std::string from;
+  std::string to;
+  bool data = false;
+  bool order = false;
 };
 
 struct ResourcePlan {
@@ -209,6 +539,26 @@ struct ResourcePlan {
   // Indices into GraphPlan::passes, inclusive.
   std::uint32_t first_pass = 0;
   std::uint32_t last_pass = 0;
+  // Image fields (kind == ResourceKind::Image).
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkImageType image_type = VK_IMAGE_TYPE_2D;
+  VkExtent3D extent{};
+  VkImageAspectFlags aspect = 0;
+  std::uint32_t mip_levels = 1;
+  std::uint32_t array_layers = 1;
+  VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+  VkImageCreateFlags create_flags = 0;
+  // Buffer fields (kind == ResourceKind::Buffer).
+  VkDeviceSize size = 0;
+  // Effective usage flags after inference / validation.
+  VkImageUsageFlags image_usage = 0;
+  VkBufferUsageFlags buffer_usage = 0;
+  // Populated after Record() when memory aliasing is enabled: resource size,
+  // placement offset inside its shared memory block and whether its memory is
+  // shared (aliased) with at least one other resource.
+  VkDeviceSize memory_size = 0;
+  VkDeviceSize memory_offset = 0;
+  bool memory_aliased = false;
 };
 
 struct GraphPlan {
@@ -218,7 +568,12 @@ struct GraphPlan {
   std::vector<std::string> eliminated_passes;
   // All resources registered this frame (plus persistent resources).
   std::vector<ResourcePlan> resources;
-  // Final external transitions requested with ReleaseImage().
+  // Command batches grouped by PassBuilder::Queue() (one batch when all passes
+  // use the default queue 0).
+  std::vector<BatchPlan> batches;
+  // Dependency edges between live passes (data hazards and explicit order).
+  std::vector<PassDependencyPlan> dependencies;
+  // Final external transitions requested with ReleaseImage() / SetFinalLayout().
   std::vector<BarrierPlan> release_barriers;
   std::uint32_t total_barriers = 0;
 };
@@ -245,6 +600,10 @@ class PassContext final {
 
   [[nodiscard]]
   auto Buffer(BufferHandle buffer) const -> VkBuffer;
+  // View declared through BufferAccess::view for the current pass, or
+  // VK_NULL_HANDLE when the pass declared no buffer view for `buffer`.
+  [[nodiscard]]
+  auto BufferView(BufferHandle buffer) const -> VkBufferView;
   [[nodiscard]]
   auto BufferAddress(BufferHandle buffer) const -> VkDeviceAddress;
   [[nodiscard]]
@@ -278,6 +637,25 @@ class PassBuilder final {
   auto After(std::string_view pass_name) -> PassBuilder &;
   // Keep the pass alive even if it has no side-effect-visible outputs.
   auto SideEffect() -> PassBuilder &;
+  // Preferred submission queue slot for batching (default 0). Consecutive
+  // scheduled passes with the same queue index form one BatchPlan.
+  auto Queue(std::uint32_t queue_index) -> PassBuilder &;
+
+  // Graph-managed rendering scope: declaring at least one color or
+  // depth/stencil target makes the graph emit vkCmdBeginRendering /
+  // vkCmdEndRendering around the pass callback, automatically set the
+  // viewport/scissor to the render area (unless CustomViewportScissor() is
+  // called) and drive loadOp/storeOp/clear/resolve through VkRenderingInfo.
+  // The target declarations also register the pass's write accesses.
+  auto ColorTarget(ImageHandle image, ColorTargetDesc desc = {}) -> PassBuilder &;
+  auto DepthStencilTarget(ImageHandle image, DepthStencilTargetDesc desc = {}) -> PassBuilder &;
+  // Explicit render area; defaults to the extent of the first declared target.
+  auto RenderArea(VkRect2D area) -> PassBuilder &;
+  // Escape hatch: keep the target declarations for barrier planning but let
+  // the callback manage vkCmdBeginRendering/EndRendering itself.
+  auto CustomRendering() -> PassBuilder &;
+  // Escape hatch: do not emit automatic viewport/scissor state for the pass.
+  auto CustomViewportScissor() -> PassBuilder &;
 
  private:
   friend class RenderGraph;
@@ -298,7 +676,21 @@ class RenderGraph final {
 
   // Starts a new frame: clears frame resources, passes and compiled plan.
   // Persistent resources and their cross-frame access state are preserved.
+  // This overload assumes all previous frames have completed on the GPU, so
+  // transient pool entries may be reused immediately (same as before).
   void BeginFrame();
+
+  // Starts a new frame while telling the graph the highest frame index whose
+  // GPU work has finished (`completed_frame_index`, 0 when none; values are
+  // the FrameIndex() of previously started frames). Transient resources last
+  // used by a frame that has not completed are never reused, which makes
+  // transient pooling safe with multiple frames in flight.
+  void BeginFrame(std::uint64_t completed_frame_index);
+
+  // Monotonic frame counter starting at 1 after the first BeginFrame(); 0
+  // before any frame starts.
+  [[nodiscard]]
+  auto FrameIndex() const -> std::uint64_t;
 
   // Persistent resources: imported once, kept across BeginFrame.
   auto ImportImage(RenderImageDesc desc, VkImage image, VkImageView view,
@@ -334,15 +726,67 @@ class RenderGraph final {
   void ReleaseImage(ImageHandle image,
                     VkImageLayout final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
+  // Opt-in automatic postamble: after all passes the graph transitions the
+  // image (if it was used or its layout differs) to `final_layout`, exactly
+  // like an implicit ReleaseImage(). Explicit ReleaseImage() for the same
+  // image takes precedence. For persistent resources the final layout also
+  // becomes the starting state of the next frame. `final_layout` must not be
+  // VK_IMAGE_LAYOUT_UNDEFINED.
+  void SetFinalLayout(ImageHandle image, VkImageLayout final_layout);
+
+  // -------------------------------------------------------------------------
+  // Built-in graph passes (declare accesses + record the Vulkan command).
+  // -------------------------------------------------------------------------
+
+  // Clears a color image / range to a color via vkCmdClearColorImage.
+  void AddClearColorPass(std::string_view name, ImageHandle image, VkClearColorValue color,
+                         SubresourceRange range = {});
+  // Clears depth and/or stencil aspects via vkCmdClearDepthStencilImage.
+  void AddClearDepthStencilPass(std::string_view name, ImageHandle image,
+                                VkClearDepthStencilValue value,
+                                VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT
+                                                             | VK_IMAGE_ASPECT_STENCIL_BIT,
+                                SubresourceRange range = {});
+  // Copies with vkCmdCopyImage (regions copied by value).
+  void AddCopyImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                        std::span<const VkImageCopy> regions);
+  void AddCopyImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                        const VkImageCopy &region);
+  // Copies with vkCmdCopyBuffer.
+  void AddCopyBufferPass(std::string_view name, BufferHandle src, BufferHandle dst,
+                         std::span<const VkBufferCopy> regions);
+  // Copies with vkCmdCopyImageToBuffer / vkCmdCopyBufferToImage.
+  void AddCopyImageToBufferPass(std::string_view name, ImageHandle src, BufferHandle dst,
+                                std::span<const VkBufferImageCopy> regions);
+  void AddCopyBufferToImagePass(std::string_view name, BufferHandle src, ImageHandle dst,
+                                std::span<const VkBufferImageCopy> regions);
+  // Resolves with vkCmdResolveImage.
+  void AddResolveImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                           std::span<const VkImageResolve> regions);
+
   // Builds the dependency DAG from declared accesses, culls dead passes,
   // schedules live passes, computes resource lifetimes and the barrier plan
   // (including persistent cross-frame access state). Call once per frame.
   auto Compile(const CompileOptions &options = {}) -> bool;
 
   // Replays the compiled plan: emits synchronization2 barriers and invokes
-  // pass callbacks. Transient resources require a non-null allocator.
+  // pass callbacks. Transient resources require a non-null allocator. Records
+  // all passes in scheduled order into one command buffer (queue batches are
+  // ignored; equivalently a single-queue submission).
   auto Record(VkCommandBuffer cmd, const vkw::Device &device, vkw::Allocator *allocator = nullptr,
               const RecordOptions &options = {}) -> bool;
+
+  // Records each GraphPlan::batches entry into its own command buffer (size
+  // must match plan.batches.size(); buffers must already be in recording
+  // state). Passes in a batch are written to the batch's command buffer and
+  // release barriers go to the last batch. Wait dependencies are exposed via
+  // BatchPlan::wait_batches; cross-queue resource ownership/family handling
+  // and actual submission remain the caller's responsibility (batches are
+  // expected to run on queues of the same queue family or with caller-managed
+  // ownership transfers).
+  auto RecordBatches(std::span<const VkCommandBuffer> command_buffers, const vkw::Device &device,
+                     vkw::Allocator *allocator = nullptr, const RecordOptions &options = {})
+      -> bool;
 
   [[nodiscard]]
   auto Plan() const -> const GraphPlan &;
@@ -350,6 +794,11 @@ class RenderGraph final {
   // Human-readable pass order, lifetimes and barrier plan.
   [[nodiscard]]
   auto Dump() const -> std::string;
+
+  // Graphviz DOT visualization of the compiled plan: passes, live resource
+  // accesses (R/W edges) and DAG dependency edges.
+  [[nodiscard]]
+  auto DumpDot() const -> std::string;
 
   [[nodiscard]]
   auto LastError() const -> std::string_view;

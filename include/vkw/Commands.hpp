@@ -242,7 +242,8 @@ inline auto MakeDepthAttachment(VkImageView view, float clear_depth = 1.0F,
   };
 }
 
-inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkExtent2D extent,
+inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkRect2D render_area,
+                              std::uint32_t layer_count,
                               std::span<const VkRenderingAttachmentInfo> color_attachments,
                               const VkRenderingAttachmentInfo *depth_attachment = nullptr,
                               const VkRenderingAttachmentInfo *stencil_attachment = nullptr,
@@ -250,15 +251,24 @@ inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkExtent2D
   const VkRenderingInfo info{
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .flags = flags,
-      .renderArea = {.offset = {0, 0}, .extent = extent},
-      .layerCount = 1,
+      .renderArea = render_area,
+      .layerCount = layer_count,
       .viewMask = 0,
       .colorAttachmentCount = static_cast<std::uint32_t>(color_attachments.size()),
-      .pColorAttachments = color_attachments.data(),
+      .pColorAttachments = color_attachments.empty() ? nullptr : color_attachments.data(),
       .pDepthAttachment = depth_attachment,
       .pStencilAttachment = stencil_attachment,
   };
   dev->vkCmdBeginRendering(cmd, &info);
+}
+
+inline void CmdBeginRendering(const Device &dev, VkCommandBuffer cmd, VkExtent2D extent,
+                              std::span<const VkRenderingAttachmentInfo> color_attachments,
+                              const VkRenderingAttachmentInfo *depth_attachment = nullptr,
+                              const VkRenderingAttachmentInfo *stencil_attachment = nullptr,
+                              VkRenderingFlags flags = 0) {
+  CmdBeginRendering(dev, cmd, VkRect2D{.offset = {0, 0}, .extent = extent}, 1, color_attachments,
+                    depth_attachment, stencil_attachment, flags);
 }
 
 inline void CmdEndRendering(const Device &dev, VkCommandBuffer cmd) { dev->vkCmdEndRendering(cmd); }

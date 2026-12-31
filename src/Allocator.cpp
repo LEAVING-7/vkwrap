@@ -273,12 +273,131 @@ auto Allocator::CreateImageView(const VkImageViewCreateInfo &info) -> ImageView 
   return ImageView(*dev_, view);
 }
 
+auto Allocator::CreateBufferView(const VkBufferViewCreateInfo &info) -> BufferView {
+  VKW_ASSERT(dev_ != nullptr);
+  VkBufferView view = VK_NULL_HANDLE;
+  VKW_ASSERT(dev_->DevTable().vkCreateBufferView(dev_->Handle(), &info, nullptr, &view)
+             == VK_SUCCESS);
+  return BufferView(*dev_, view);
+}
+
 auto Allocator::CreateSampler(const VkSamplerCreateInfo &info) -> Sampler {
   VKW_ASSERT(dev_ != nullptr);
   VkSampler sampler = VK_NULL_HANDLE;
   VKW_ASSERT(dev_->DevTable().vkCreateSampler(dev_->Handle(), &info, nullptr, &sampler)
              == VK_SUCCESS);
   return Sampler(*dev_, sampler);
+}
+
+auto Allocator::QueryImageMemoryRequirements(const VkImageCreateInfo &info)
+    -> VkMemoryRequirements {
+  if (dev_ == nullptr) {
+    return {};
+  }
+  const VkDeviceImageMemoryRequirements requirement_info{
+      .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+      .pCreateInfo = &info,
+  };
+  VkMemoryRequirements2 requirements{.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+  dev_->DevTable().vkGetDeviceImageMemoryRequirements(dev_->Handle(), &requirement_info,
+                                                      &requirements);
+  return requirements.memoryRequirements;
+}
+
+auto Allocator::QueryBufferMemoryRequirements(const BufferDesc &desc) -> VkMemoryRequirements {
+  if (dev_ == nullptr) {
+    return {};
+  }
+  const VkBufferUsageFlags2CreateInfo usage_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = desc.usage,
+  };
+  const VkBufferCreateInfo info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &usage_info,
+      .size = desc.size,
+  };
+  const VkDeviceBufferMemoryRequirements requirement_info{
+      .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+      .pCreateInfo = &info,
+  };
+  VkMemoryRequirements2 requirements{.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+  dev_->DevTable().vkGetDeviceBufferMemoryRequirements(dev_->Handle(), &requirement_info,
+                                                       &requirements);
+  return requirements.memoryRequirements;
+}
+
+auto Allocator::AllocateMemoryBlock(const VkMemoryRequirements &requirements) -> MemoryBlock {
+  VKW_ASSERT(allocator_ != nullptr);
+  if (requirements.size == 0 || requirements.memoryTypeBits == 0) {
+    return {};
+  }
+  VmaAllocationCreateInfo create_info{};
+  create_info.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+  create_info.flags = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
+  VmaAllocation allocation = nullptr;
+  if (vmaAllocateMemory(allocator_, &requirements, &create_info, &allocation, nullptr)
+      != VK_SUCCESS) {
+    return {};
+  }
+  return MemoryBlock(allocator_, allocation, requirements.size);
+}
+
+auto Allocator::CreateImageOnMemory(MemoryBlock &block, VkDeviceSize offset,
+                                    const VkImageCreateInfo &info) -> Image {
+  if (dev_ == nullptr || allocator_ == nullptr || !block || block.allocator_ != allocator_) {
+    return {};
+  }
+  VkImage image = VK_NULL_HANDLE;
+  if (dev_->DevTable().vkCreateImage(dev_->Handle(), &info, nullptr, &image) != VK_SUCCESS) {
+    return {};
+  }
+  if (vmaBindImageMemory2(allocator_, block.allocation_, offset, image, nullptr) != VK_SUCCESS) {
+    dev_->DevTable().vkDestroyImage(dev_->Handle(), image, nullptr);
+    return {};
+  }
+  return Image(allocator_, image, nullptr, info.format, info.extent, info.imageType, info.tiling,
+               info.samples, info.mipLevels, info.arrayLayers, info.usage);
+}
+
+auto Allocator::CreateBufferOnMemory(MemoryBlock &block, VkDeviceSize offset,
+                                     const BufferDesc &desc) -> Buffer {
+  if (dev_ == nullptr || allocator_ == nullptr || !block || block.allocator_ != allocator_
+      || desc.size == 0) {
+    return {};
+  }
+  const bool wants_address = (desc.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) != 0;
+  const VkBufferUsageFlags2CreateInfo usage_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = desc.usage,
+  };
+  const bool concurrent = desc.sharing_mode == VK_SHARING_MODE_CONCURRENT;
+  const VkBufferCreateInfo info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &usage_info,
+      .size = desc.size,
+      .sharingMode = desc.sharing_mode,
+      .queueFamilyIndexCount =
+          concurrent ? static_cast<std::uint32_t>(desc.queue_families.size()) : 0,
+      .pQueueFamilyIndices = concurrent ? desc.queue_families.data() : nullptr,
+  };
+  VkBuffer buffer = VK_NULL_HANDLE;
+  if (dev_->DevTable().vkCreateBuffer(dev_->Handle(), &info, nullptr, &buffer) != VK_SUCCESS) {
+    return {};
+  }
+  if (vmaBindBufferMemory2(allocator_, block.allocation_, offset, buffer, nullptr) != VK_SUCCESS) {
+    dev_->DevTable().vkDestroyBuffer(dev_->Handle(), buffer, nullptr);
+    return {};
+  }
+  VkDeviceAddress address = 0;
+  if (wants_address) {
+    const VkBufferDeviceAddressInfo address_info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buffer,
+    };
+    address = dev_->DevTable().vkGetBufferDeviceAddress(dev_->Handle(), &address_info);
+  }
+  return Buffer(allocator_, buffer, nullptr, desc.size, address, nullptr);
 }
 
 namespace {

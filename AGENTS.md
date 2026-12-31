@@ -7,7 +7,7 @@ agent 与维护者参考；面向使用者的快速开始、依赖与构建见 [
 
 ### 固定 Vulkan 1.4
 
-`Instance` / `Device` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用 Vulkan 1.4 必需的核心特性：
+`Instance` / `Device` 强制要求 Vulkan 1.4 loader / 设备，并校验、启用 Vulkan 1.4 必需的核心特性；此外 `Device` 强制要求设备扩展 `VK_EXT_load_store_op_none`（缺失该扩展的物理设备会被拒绝，渲染图的目标附件 `VK_ATTACHMENT_STORE_OP_NONE` 依赖它）：
 
 - 动态渲染（`dynamicRendering`，无 `VkRenderPass` / `VkFramebuffer`）
 - `synchronization2`（`vkCmdPipelineBarrier2` / `vkQueueSubmit2`）
@@ -183,6 +183,22 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   验证消息与框架上报错误都汇入实例的诊断回调。
 - `ReportError` 内部使用 `std::format`；`VkResultName` 使用 SDK 的
   `vulkan/vk_enum_string_helper.h`（`string_VkResult`），不手写枚举名表。
+
+### Render Graph（RenderGraph）
+
+`RenderGraph` 是 RPS 风格的图编译器 + sync2 录制器（仅 Vulkan，不提供 DSL）：
+
+- 资源：`ImportImage/Buffer`（persistent，跨帧状态）、`ImportFrameImage/Buffer`、`CreateImage/Buffer`（瞬态，按描述符签名池化）；支持 mip/layer 子资源范围、usage 自动推断；depth+stencil 组合格式按 aspect 独立跟踪布局与 barrier（`SubresourceRange::Aspect()` / `ImageAccess::WithAspect()`）；`SubresourceRange::aspect` 为 0 时使用图片自身 aspect。
+- 访问声明：保留原始 sync2 `stage/access/layout` 入口，另外提供 `vkw::image_access::*` / `vkw::buffer_access::*` 语义 helper（如 `SampledRead()`、`StorageReadWrite()`、`UniformRead()`）作为合法组合的便捷构造。
+- 目标附件 `store_op` 可直接使用 `VK_ATTACHMENT_STORE_OP_NONE`：`Device` 强制要求并启用 `VK_EXT_load_store_op_none`，缺失该扩展的物理设备会被 `SelectPhysicalDevice()` 拒绝。
+- 资源描述与视图：`RenderImageDesc` 支持 `image_type`（1D/2D/3D）、`depth`、`flags` 与 `view_formats`（自动推断 `MUTABLE_FORMAT` / `CUBE_COMPATIBLE` 等 create flags，并为瞬态图像链入 `VkImageFormatListCreateInfo`）；`ImageAccess::view`（`ImageViewDesc`：格式/视图类型/组件映射，范围取 access range）与 `BufferAccess::view`（`BufferViewDesc`：格式/偏移/范围）声明 per-access 视图，由 `Record` 按帧创建/缓存并延迟到帧完成后销毁，pass 回调通过 `PassContext::ImageView()` / `PassContext::BufferView()` 获取；`Allocator` 新增 `BufferView` RAII 与 `CreateBufferView()`。
+- 帧生命周期：`BeginFrame()` 假设上一帧已完成；`BeginFrame(completed_frame_index)` 传入已完成的 `FrameIndex()`，未完成帧用过的瞬态池条目不会被复用；`FrameIndex()` 查询当前帧号。
+- Pass：`AddPass(name, setup)` 声明 `Read/Write/ReadWrite`（原始 sync2 stage/access/layout）、`After()`、`SideEffect()`；编译做 DAG、DCE、保序/关键路径调度、子资源状态机与 barrier 合并；`ReleaseImage()` / `SetFinalLayout()` 生成帧末布局转换。
+- 图托管渲染作用域：`PassBuilder::ColorTarget()` / `DepthStencilTarget()` 同时登记写访问并生成 `VkRenderingInfo`（loadOp/storeOp/clear/resolve），`Record` 自动 `vkCmdBeginRendering/EndRendering`、设置 viewport/scissor（`CustomViewportScissor()`、`CustomRendering()` 可关闭）；支持 `RenderArea()`；`PassPlan::auto_rendering` 反映是否托管。
+- 内置节点：`AddClearColorPass`、`AddClearDepthStencilPass`、`AddCopyImagePass`、`AddCopyBufferPass`、`AddCopyImageToBufferPass`、`AddCopyBufferToImagePass`、`AddResolveImagePass`（自动声明 transfer 访问与 barrier）。
+- 诊断：`Plan()` 提供结构化数据（每 pass 的 `AccessPlan`、资源元数据/有效 usage、`dependencies` 数据/顺序依赖边、barrier、`(auto-render)` 标记）；`Dump()` 文本计划；`DumpDot()` 输出 Graphviz DOT（资源/Pass 节点、R/W 访问边、DAG 依赖边和 Release 节点）；`LastError()`。
+- 显存 aliasing（opt-in）：`CompileOptions::enable_memory_aliasing` 开启后，Record 对瞬态资源按 `(size, alignment, memoryTypeBits)` 与生命周期做贪心堆内放置，生命周期不重叠且内存区间重叠的资源共享同一 `vkw::MemoryBlock`（`Allocator::Query*MemoryRequirements` / `AllocateMemoryBlock` / `CreateImageOnMemory` / `CreateBufferOnMemory`，图像自动加 `VK_IMAGE_CREATE_ALIAS_BIT`）；首次使用新别名资源前插入全局 `VkMemoryBarrier2` 等待旧别名资源的最后访问，资源按帧创建并延迟到完成帧后释放；`ResourcePlan::memory_size / memory_offset / memory_aliased` 在 Record 后填充。默认关闭，关闭时仍走跨帧描述符池化路径。
+- 命令批处理与队列规划：`PassBuilder::Queue(index)` 指定队列槽（默认 0）；`Compile` 将调度顺序中相邻同队列 pass 分组为 `GraphPlan::batches`（`BatchPlan`：`queue_index`、`first_pass`、`pass_count`、`wait_batches` 跨队列依赖，开启 aliasing 时强制链式等待）；`Record` 仍把全部 pass 按调度顺序录进单个 command buffer，`RecordBatches` 按 `batches` 把每个 batch 录进独立 command buffer（release barrier 写入最后一个 batch）。跨队列 semaphore 等待/信号、队列族所有权转移与实际提交由调用方负责。
 
 ## 依赖（详细）
 

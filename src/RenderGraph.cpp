@@ -79,6 +79,29 @@ auto KindName(ResourceKind kind) -> std::string_view {
   return kind == ResourceKind::Image ? "image" : "buffer";
 }
 
+auto IsIdentityComponents(const VkComponentMapping &mapping) -> bool {
+  return mapping.r == VK_COMPONENT_SWIZZLE_IDENTITY && mapping.g == VK_COMPONENT_SWIZZLE_IDENTITY
+         && mapping.b == VK_COMPONENT_SWIZZLE_IDENTITY
+         && mapping.a == VK_COMPONENT_SWIZZLE_IDENTITY;
+}
+
+auto HasCustomImageView(const ImageViewDesc &view) -> bool {
+  return view.format != VK_FORMAT_UNDEFINED || view.view_type != VK_IMAGE_VIEW_TYPE_MAX_ENUM
+         || !IsIdentityComponents(view.components);
+}
+
+auto HasCustomBufferView(const BufferViewDesc &view) -> bool {
+  return view.format != VK_FORMAT_UNDEFINED;
+}
+
+auto ImageAllowsViewFormat(const RenderImageDesc &desc, VkFormat format) -> bool {
+  if (format == desc.format) {
+    return true;
+  }
+  return std::find(desc.view_formats.begin(), desc.view_formats.end(), format)
+         != desc.view_formats.end();
+}
+
 auto OriginName(ResourceOrigin origin) -> std::string_view {
   switch (origin) {
     case ResourceOrigin::Persistent:
@@ -133,16 +156,30 @@ auto RequiredImageUsage(VkAccessFlags2 access, VkImageLayout layout) -> VkImageU
   return usage;
 }
 
-auto RequiredBufferUsage(VkAccessFlags2 access) -> VkBufferUsageFlags {
+auto RequiredBufferUsage(VkAccessFlags2 access, bool has_view = false) -> VkBufferUsageFlags {
   VkBufferUsageFlags usage = 0;
-  if ((access & VK_ACCESS_2_UNIFORM_READ_BIT) != 0) {
-    usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-  }
-  if ((access
-       & (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT
-          | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))
-      != 0) {
-    usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  constexpr VkAccessFlags2 kStorageShaderBits =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+  if (has_view) {
+    if ((access
+         & (VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT
+            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT))
+        != 0) {
+      usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    }
+    if ((access & kStorageShaderBits) != 0) {
+      usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    }
+  } else {
+    if ((access & VK_ACCESS_2_UNIFORM_READ_BIT) != 0) {
+      usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    }
+    if ((access
+         & (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))
+        != 0) {
+      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    }
   }
   if ((access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0) {
     usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -199,7 +236,65 @@ struct ResolvedRange {
   std::uint32_t mip_count = 1;
   std::uint32_t base_layer = 0;
   std::uint32_t layer_count = 1;
+  VkImageAspectFlags aspect = 0;
 };
+
+auto ResolveImageViewType(const RenderImageDesc &desc, const ResolvedRange &range,
+                          const ImageViewDesc &view, VkImageViewType &out_type, std::string &error)
+    -> bool {
+  if (view.view_type == VK_IMAGE_VIEW_TYPE_MAX_ENUM) {
+    if (desc.image_type == VK_IMAGE_TYPE_3D) {
+      out_type = VK_IMAGE_VIEW_TYPE_3D;
+    } else if (desc.image_type == VK_IMAGE_TYPE_1D) {
+      out_type = range.layer_count > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    } else {
+      out_type = range.layer_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    }
+    return true;
+  }
+  out_type = view.view_type;
+  auto fail = [&](std::string_view message) -> bool {
+    error = std::string(message);
+    return false;
+  };
+  if (desc.image_type == VK_IMAGE_TYPE_3D) {
+    if (out_type != VK_IMAGE_VIEW_TYPE_3D) {
+      return fail("3D image only supports 3D views");
+    }
+    if (range.layer_count != 1) {
+      return fail("3D image views require layer_count == 1");
+    }
+    return true;
+  }
+  if (desc.image_type == VK_IMAGE_TYPE_1D) {
+    if (out_type == VK_IMAGE_VIEW_TYPE_1D) {
+      return range.layer_count == 1 ? true : fail("1D view requires layer_count == 1");
+    }
+    if (out_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
+      return true;
+    }
+    return fail("1D image only supports 1D or 1D_ARRAY views");
+  }
+  if (desc.image_type == VK_IMAGE_TYPE_2D) {
+    if (out_type == VK_IMAGE_VIEW_TYPE_2D) {
+      return range.layer_count == 1 ? true : fail("2D view requires layer_count == 1");
+    }
+    if (out_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+      return true;
+    }
+    if (out_type == VK_IMAGE_VIEW_TYPE_CUBE) {
+      return range.layer_count == 6 ? true : fail("cube view requires layer_count == 6");
+    }
+    if (out_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      if (range.layer_count < 6 || range.layer_count % 6 != 0) {
+        return fail("cube array view requires a positive multiple of 6 layers");
+      }
+      return true;
+    }
+    return fail("2D image only supports 2D, 2D_ARRAY, CUBE or CUBE_ARRAY views");
+  }
+  return fail("unsupported image type for view");
+}
 
 auto ResolveRange(const RenderImageDesc &desc, SubresourceRange range, ResolvedRange &out,
                   std::string &error) -> bool {
@@ -209,6 +304,15 @@ auto ResolveRange(const RenderImageDesc &desc, SubresourceRange range, ResolvedR
   }
   out.base_mip = range.base_mip;
   out.base_layer = range.base_layer;
+  out.aspect = range.aspect != 0 ? range.aspect : desc.aspect;
+  if (out.aspect == 0) {
+    error = "subresource aspect must not be zero";
+    return false;
+  }
+  if ((out.aspect & ~desc.aspect) != 0) {
+    error = "subresource aspect is not part of the image aspect";
+    return false;
+  }
   if (range.mip_count == kAllMipLevels) {
     if (range.base_mip >= desc.mip_levels) {
       error = "base_mip is out of range";
@@ -261,13 +365,68 @@ struct ResourceSlot {
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceAddress address = 0;
   VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  bool has_final_layout = false;
+  VkImageLayout final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   std::vector<SubresourceState> state;
   VkImageUsageFlags effective_image_usage = 0;
+  VkImageCreateFlags effective_image_flags = 0;
   VkBufferUsageFlags effective_buffer_usage = 0;
+  std::uint32_t lifetime_first = 0;
+  std::uint32_t lifetime_last = 0;
+  VkPipelineStageFlags2 first_use_stage = 0;
+  VkAccessFlags2 first_use_access = 0;
+  VkPipelineStageFlags2 last_use_stage = 0;
+  VkAccessFlags2 last_use_access = 0;
+  std::size_t plan_index = 0;
 };
 
 auto SlotName(const ResourceSlot &slot) -> const std::string & {
   return slot.kind == ResourceKind::Image ? slot.image_desc.name : slot.buffer_desc.name;
+}
+
+struct AspectList {
+  VkImageAspectFlags bits[3] = {};
+  std::uint32_t count = 0;
+};
+
+auto HasSeparateDepthStencilAspects(const RenderImageDesc &desc) -> bool {
+  constexpr VkImageAspectFlags kDS = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+  return (desc.aspect & kDS) == kDS;
+}
+
+auto AspectSlotCount(const RenderImageDesc &desc) -> std::uint32_t {
+  return HasSeparateDepthStencilAspects(desc) ? 2u : 1u;
+}
+
+auto SplitAspects(VkImageAspectFlags mask) -> AspectList {
+  AspectList list;
+  if ((mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+    list.bits[list.count++] = VK_IMAGE_ASPECT_DEPTH_BIT;
+  }
+  if ((mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+    list.bits[list.count++] = VK_IMAGE_ASPECT_STENCIL_BIT;
+  }
+  const VkImageAspectFlags other =
+      mask & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+  if (other != 0) {
+    list.bits[list.count++] = other;
+  }
+  return list;
+}
+
+auto AspectSlotOf(const RenderImageDesc &desc, VkImageAspectFlags aspect) -> std::uint32_t {
+  if (HasSeparateDepthStencilAspects(desc) && (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
+      && (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) {
+    return 1;
+  }
+  return 0;
+}
+
+auto SubresourceIndex(const RenderImageDesc &desc, VkImageAspectFlags aspect, std::uint32_t layer,
+                      std::uint32_t mip) -> std::size_t {
+  const std::uint32_t mips = std::max<std::uint32_t>(1, desc.mip_levels);
+  const std::uint32_t layers = std::max<std::uint32_t>(1, desc.array_layers);
+  return (static_cast<std::size_t>(AspectSlotOf(desc, aspect)) * layers + layer) * mips + mip;
 }
 
 auto SubresourceCount(const ResourceSlot &slot) -> std::uint32_t {
@@ -276,7 +435,27 @@ auto SubresourceCount(const ResourceSlot &slot) -> std::uint32_t {
   }
   const std::uint32_t mips = std::max<std::uint32_t>(1, slot.image_desc.mip_levels);
   const std::uint32_t layers = std::max<std::uint32_t>(1, slot.image_desc.array_layers);
-  return mips * layers;
+  return AspectSlotCount(slot.image_desc) * mips * layers;
+}
+
+auto ResolveImageSubresourceRange(const RenderImageDesc &desc, SubresourceRange range,
+                                  VkImageAspectFlags aspects = 0) -> VkImageSubresourceRange {
+  const std::uint32_t mip_count =
+      range.mip_count == kAllMipLevels ? desc.mip_levels - range.base_mip : range.mip_count;
+  const std::uint32_t layer_count = range.layer_count == kAllArrayLayers
+                                        ? desc.array_layers - range.base_layer
+                                        : range.layer_count;
+  VkImageAspectFlags aspect_mask = aspects != 0 ? aspects : range.aspect;
+  if (aspect_mask == 0) {
+    aspect_mask = desc.aspect;
+  }
+  return VkImageSubresourceRange{
+      .aspectMask = aspect_mask,
+      .baseMipLevel = range.base_mip,
+      .levelCount = mip_count,
+      .baseArrayLayer = range.base_layer,
+      .layerCount = layer_count,
+  };
 }
 
 auto InitSlotState(ResourceSlot &slot) -> void {
@@ -303,13 +482,37 @@ struct ResourceUseDecl {
   VkAccessFlags2 access = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   SubresourceRange range{};
+  ImageViewDesc image_view{};
+  BufferViewDesc buffer_view{};
+};
+
+struct ColorTargetDecl {
+  ImageHandle image;
+  ColorTargetDesc desc;
+};
+
+struct DepthTargetDecl {
+  ImageHandle image;
+  DepthStencilTargetDesc desc;
+};
+
+struct PassRenderDecl {
+  std::vector<ColorTargetDecl> colors;
+  bool has_depth = false;
+  DepthTargetDecl depth{};
+  bool has_render_area = false;
+  VkRect2D render_area{};
+  bool custom_rendering = false;
+  bool auto_viewport_scissor = true;
 };
 
 struct PassRecord {
   std::string name;
   std::vector<ResourceUseDecl> uses;
+  PassRenderDecl render;
   std::vector<std::string> after;
   std::function<void(PassContext &)> record;
+  std::uint32_t queue_index = 0;
   bool side_effect = false;
 };
 
@@ -326,11 +529,37 @@ struct ResolvedUse {
   VkAccessFlags2 access = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   ResolvedRange range{};
+  ImageViewDesc image_view{};
+  BufferViewDesc buffer_view{};
+};
+
+struct CompiledAttachment {
+  std::uint32_t slot_index = 0;
+  VkClearValue clear_value{};
+  VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  bool has_resolve = false;
+  std::uint32_t resolve_slot_index = 0;
+  VkResolveModeFlagBits resolve_mode = VK_RESOLVE_MODE_NONE;
+  VkImageLayout resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+};
+
+struct CompiledRenderPass {
+  bool auto_rendering = false;
+  bool auto_viewport_scissor = true;
+  VkRect2D render_area{};
+  std::uint32_t layer_count = 1;
+  std::vector<CompiledAttachment> colors;
+  bool has_depth = false;
+  CompiledAttachment depth{};
 };
 
 struct ValidatedPass {
   std::vector<ResolvedUse> uses;
+  CompiledRenderPass render_pass;
   std::vector<std::uint32_t> after_nodes;
+  std::uint32_t queue_index = 0;
   bool side_effect = false;
 };
 
@@ -353,6 +582,8 @@ struct InternalBarrier {
 
 struct CompiledPass {
   std::uint32_t pass_decl_index = 0;
+  CompiledRenderPass render_pass;
+  std::vector<ResolvedUse> uses;
   std::vector<InternalBarrier> barriers_before;
 };
 
@@ -361,6 +592,7 @@ struct RawBarrier {
   ResourceKind kind = ResourceKind::Image;
   std::uint32_t mip = 0;
   std::uint32_t layer = 0;
+  VkImageAspectFlags aspect = 0;
   VkPipelineStageFlags2 src_stage = 0;
   VkAccessFlags2 src_access = 0;
   VkPipelineStageFlags2 dst_stage = 0;
@@ -499,7 +731,7 @@ struct RenderGraphImpl {
     vkw::Image image;
     vkw::ImageView view;
     vkw::Buffer buffer;
-    std::uint32_t last_used_frame = 0;
+    std::uint64_t last_used_frame = 0;
     bool used_this_frame = false;
   };
 
@@ -518,12 +750,62 @@ struct RenderGraphImpl {
   SlotPool<BufferTag> buffer_pool_;
   std::vector<PassRecord> passes_;
   std::vector<ReleaseDecl> releases_;
-  std::uint32_t frame_serial_ = 0;
+  std::uint64_t current_frame_ = 0;
+  std::uint64_t completed_frame_ = 0;
   GraphPlan plan_;
   std::vector<CompiledPass> compiled_passes_;
   std::vector<InternalBarrier> release_barriers_;
   std::vector<TransientSlotRef> used_transient_slots_;
   std::vector<PoolEntry> pool_;
+
+  struct CachedImageView {
+    std::uint32_t slot_index = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    VkComponentMapping components{};
+    VkImageAspectFlags aspect = 0;
+    std::uint32_t base_mip = 0;
+    std::uint32_t mip_count = 1;
+    std::uint32_t base_layer = 0;
+    std::uint32_t layer_count = 1;
+    VkImageView handle = VK_NULL_HANDLE;
+  };
+
+  struct CachedBufferView {
+    std::uint32_t slot_index = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = VK_WHOLE_SIZE;
+    VkBufferView handle = VK_NULL_HANDLE;
+  };
+
+  struct PendingImageView {
+    std::uint64_t frame = 0;
+    vkw::ImageView view;
+  };
+
+  struct PendingBufferView {
+    std::uint64_t frame = 0;
+    vkw::BufferView view;
+  };
+
+  std::vector<CachedImageView> frame_image_views_;
+  std::vector<CachedBufferView> frame_buffer_views_;
+  std::vector<PendingImageView> pending_image_views_;
+  std::vector<PendingBufferView> pending_buffer_views_;
+  std::unordered_map<std::uint32_t, VkImageView> active_image_views_;
+  std::unordered_map<std::uint32_t, VkBufferView> active_buffer_views_;
+
+  struct FrameAliasResources {
+    std::uint64_t frame = 0;
+    std::vector<vkw::MemoryBlock> blocks;
+    std::vector<vkw::Image> images;
+    std::vector<vkw::ImageView> image_views;
+    std::vector<vkw::Buffer> buffers;
+  };
+
+  std::vector<std::unique_ptr<FrameAliasResources>> pending_alias_frames_;
+  bool memory_aliasing_enabled_ = false;
   bool compiled_ = false;
   bool recorded_ = false;
   std::string error_;
@@ -599,6 +881,7 @@ struct RenderGraphImpl {
   auto AddImageSlot(ResourceSlot slot) -> ImageHandle {
     InitSlotState(slot);
     slot.effective_image_usage = slot.image_desc.usage;
+    slot.effective_image_flags = slot.image_desc.flags;
     const ImageHandle handle = image_pool_.Acquire();
     if (!handle) {
       error_ = "image resource pool capacity exceeded";
@@ -636,7 +919,34 @@ struct RenderGraphImpl {
     return handle;
   }
 
-  void BeginFrame() {
+  void BeginFrameInternal(std::uint64_t next_frame, std::uint64_t completed_frame) {
+    current_frame_ = next_frame;
+    completed_frame_ = completed_frame;
+    frame_image_views_.clear();
+    frame_buffer_views_.clear();
+    active_image_views_.clear();
+    active_buffer_views_.clear();
+    // Views of frames that have completed on the GPU can be destroyed; any
+    // still-in-flight frame keeps its cached views alive.
+    pending_image_views_.erase(
+        std::remove_if(pending_image_views_.begin(), pending_image_views_.end(),
+                       [completed_frame](const PendingImageView &entry) {
+                         return entry.frame <= completed_frame;
+                       }),
+        pending_image_views_.end());
+    pending_buffer_views_.erase(
+        std::remove_if(pending_buffer_views_.begin(), pending_buffer_views_.end(),
+                       [completed_frame](const PendingBufferView &entry) {
+                         return entry.frame <= completed_frame;
+                       }),
+        pending_buffer_views_.end());
+    for (auto it = pending_alias_frames_.begin(); it != pending_alias_frames_.end();) {
+      if ((*it)->frame <= completed_frame) {
+        it = pending_alias_frames_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (ImageHandle handle : frame_image_handles_) {
       image_pool_.Release(handle);
       if (handle.index < image_slots_.size()) {
@@ -670,15 +980,12 @@ struct RenderGraphImpl {
     compiled_ = false;
     recorded_ = false;
     error_.clear();
-    ++frame_serial_;
-    if (frame_serial_ == 0) {
-      frame_serial_ = 1;
-    }
   }
 
   auto AddUse(std::uint32_t pass_index, UseMode mode, ResourceKind kind, std::uint32_t handle_index,
               std::uint32_t handle_generation, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
-              VkImageLayout layout, SubresourceRange range) -> void {
+              VkImageLayout layout, SubresourceRange range, ImageViewDesc image_view,
+              BufferViewDesc buffer_view) -> void {
     if (pass_index >= passes_.size()) {
       return;
     }
@@ -691,6 +998,8 @@ struct RenderGraphImpl {
         .access = access,
         .layout = layout,
         .range = range,
+        .image_view = image_view,
+        .buffer_view = buffer_view,
     });
   }
 
@@ -699,6 +1008,7 @@ struct RenderGraphImpl {
     struct BarrierKey {
       std::uint32_t slot_index = 0;
       ResourceKind kind = ResourceKind::Image;
+      VkImageAspectFlags aspect = 0;
       VkPipelineStageFlags2 src_stage = 0;
       VkAccessFlags2 src_access = 0;
       VkPipelineStageFlags2 dst_stage = 0;
@@ -707,10 +1017,10 @@ struct RenderGraphImpl {
       VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
       auto operator==(const BarrierKey &other) const -> bool {
-        return slot_index == other.slot_index && kind == other.kind && src_stage == other.src_stage
-               && src_access == other.src_access && dst_stage == other.dst_stage
-               && dst_access == other.dst_access && old_layout == other.old_layout
-               && new_layout == other.new_layout;
+        return slot_index == other.slot_index && kind == other.kind && aspect == other.aspect
+               && src_stage == other.src_stage && src_access == other.src_access
+               && dst_stage == other.dst_stage && dst_access == other.dst_access
+               && old_layout == other.old_layout && new_layout == other.new_layout;
       }
     };
 
@@ -726,6 +1036,7 @@ struct RenderGraphImpl {
       const BarrierKey key{
           .slot_index = barrier.slot_index,
           .kind = barrier.kind,
+          .aspect = barrier.aspect,
           .src_stage = barrier.src_stage,
           .src_access = barrier.src_access,
           .dst_stage = barrier.dst_stage,
@@ -776,6 +1087,7 @@ struct RenderGraphImpl {
         plan.range.mip_count = mip_count;
         plan.range.base_layer = base_layer;
         plan.range.layer_count = layer_count;
+        plan.range.aspect = group.key.aspect;
         plan_out.push_back(plan);
 
         InternalBarrier internal;
@@ -791,6 +1103,7 @@ struct RenderGraphImpl {
         internal.range.mip_count = mip_count;
         internal.range.base_layer = base_layer;
         internal.range.layer_count = layer_count;
+        internal.range.aspect = group.key.aspect;
         internal_out.push_back(internal);
       };
 
@@ -844,6 +1157,7 @@ struct RenderGraphImpl {
     compiled_passes_.clear();
     release_barriers_.clear();
     used_transient_slots_.clear();
+    memory_aliasing_enabled_ = options.enable_memory_aliasing;
     recorded_ = false;
 
     // ---- Validate resources -------------------------------------------------
@@ -857,14 +1171,35 @@ struct RenderGraphImpl {
         if (desc.format == VK_FORMAT_UNDEFINED) {
           return Fail(std::format("image '{}': format must not be VK_FORMAT_UNDEFINED", name));
         }
+        if (desc.image_type != VK_IMAGE_TYPE_1D && desc.image_type != VK_IMAGE_TYPE_2D
+            && desc.image_type != VK_IMAGE_TYPE_3D) {
+          return Fail(std::format("image '{}': image_type must be 1D, 2D or 3D", name));
+        }
         if (desc.extent.width == 0 || desc.extent.height == 0) {
           return Fail(std::format("image '{}': extent must be non-zero", name));
+        }
+        if (desc.image_type == VK_IMAGE_TYPE_1D && desc.extent.height != 1) {
+          return Fail(std::format("image '{}': 1D image height must be 1", name));
+        }
+        if (desc.image_type == VK_IMAGE_TYPE_3D && desc.depth == 0) {
+          return Fail(std::format("image '{}': 3D image depth must be >= 1", name));
+        }
+        if (desc.image_type != VK_IMAGE_TYPE_3D && desc.depth != 1) {
+          return Fail(std::format("image '{}': depth must be 1 for non-3D images", name));
+        }
+        if (desc.image_type == VK_IMAGE_TYPE_3D && desc.array_layers != 1) {
+          return Fail(std::format("image '{}': 3D images require array_layers == 1", name));
         }
         if (desc.aspect == 0) {
           return Fail(std::format("image '{}': aspect must be non-zero", name));
         }
         if (desc.mip_levels == 0 || desc.array_layers == 0) {
           return Fail(std::format("image '{}': mip_levels and array_layers must be >= 1", name));
+        }
+        for (VkFormat view_format : desc.view_formats) {
+          if (view_format == VK_FORMAT_UNDEFINED) {
+            return Fail(std::format("image '{}': view_formats must not contain UNDEFINED", name));
+          }
         }
         if (slot.origin != ResourceOrigin::Transient && slot.image == VK_NULL_HANDLE) {
           return Fail(std::format("image '{}': VkImage must not be null", name));
@@ -915,6 +1250,23 @@ struct RenderGraphImpl {
       }
       validated_releases.push_back(ValidatedRelease{slot_index, release.layout});
     }
+    // Implicit postamble releases from SetFinalLayout(); explicit ReleaseImage()
+    // for the same image takes precedence.
+    for (ImageHandle handle : image_handles_) {
+      const ResourceSlot &slot = image_slots_[handle.index];
+      if (!slot.has_final_layout) {
+        continue;
+      }
+      const std::uint64_t key = make_resource_key(ResourceKind::Image, handle.index);
+      if (released_keys.contains(key)) {
+        continue;
+      }
+      if (slot.final_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return Fail(std::format("image '{}': final layout must not be UNDEFINED", SlotName(slot)));
+      }
+      released_keys.insert(key);
+      validated_releases.push_back(ValidatedRelease{handle.index, slot.final_layout});
+    }
 
     // ---- Validate passes and resolve uses -----------------------------------
     const std::uint32_t pass_count = static_cast<std::uint32_t>(passes_.size());
@@ -934,6 +1286,7 @@ struct RenderGraphImpl {
       const PassRecord &pass = passes_[i];
       ValidatedPass &validated = validated_passes[i];
       validated.side_effect = pass.side_effect;
+      validated.queue_index = pass.queue_index;
 
       std::unordered_set<std::uint64_t> seen_resources;
       for (const ResourceUseDecl &use : pass.uses) {
@@ -978,13 +1331,42 @@ struct RenderGraphImpl {
         }
 
         ResolvedRange resolved_range{};
+        ImageViewDesc resolved_image_view = use.image_view;
         if (use.kind == ResourceKind::Image) {
           if (!ResolveRange(slot->image_desc, use.range, resolved_range, error)) {
             return Fail(
                 std::format("pass '{}' resource '{}': {}", pass.name, resource_name, error));
           }
+          if (HasCustomImageView(use.image_view)) {
+            if (use.image_view.format != VK_FORMAT_UNDEFINED
+                && !ImageAllowsViewFormat(slot->image_desc, use.image_view.format)) {
+              return Fail(std::format(
+                  "pass '{}' resource '{}': view format {} is neither the image format nor listed "
+                  "in RenderImageDesc::view_formats",
+                  pass.name, resource_name, static_cast<int>(use.image_view.format)));
+            }
+            VkImageViewType resolved_view_type = VK_IMAGE_VIEW_TYPE_2D;
+            if (!ResolveImageViewType(slot->image_desc, resolved_range, use.image_view,
+                                      resolved_view_type, error)) {
+              return Fail(
+                  std::format("pass '{}' resource '{}': {}", pass.name, resource_name, error));
+            }
+            resolved_image_view.view_type = resolved_view_type;
+          }
         } else {
           resolved_range = ResolvedRange{0, 1, 0, 1};
+          if (HasCustomBufferView(use.buffer_view)) {
+            if (use.buffer_view.offset >= slot->buffer_desc.size) {
+              return Fail(std::format("pass '{}' buffer '{}': view offset is out of range",
+                                      pass.name, resource_name));
+            }
+            if (use.buffer_view.range != VK_WHOLE_SIZE
+                && (use.buffer_view.range == 0
+                    || use.buffer_view.range > slot->buffer_desc.size - use.buffer_view.offset)) {
+              return Fail(std::format("pass '{}' buffer '{}': view range is out of bounds",
+                                      pass.name, resource_name));
+            }
+          }
         }
 
         validated.uses.push_back(ResolvedUse{
@@ -995,7 +1377,188 @@ struct RenderGraphImpl {
             .access = use.access,
             .layout = use.layout,
             .range = resolved_range,
+            .image_view = resolved_image_view,
+            .buffer_view = use.buffer_view,
         });
+      }
+
+      // ---- Validate graph-managed rendering targets -------------------------
+      const PassRenderDecl &render_decl = pass.render;
+      CompiledRenderPass &compiled_render = validated.render_pass;
+      compiled_render.auto_viewport_scissor = render_decl.auto_viewport_scissor;
+      compiled_render.layer_count = 1;
+      const bool has_targets = !render_decl.colors.empty() || render_decl.has_depth;
+      if (has_targets) {
+        VkExtent2D base_extent{};
+        bool have_base_extent = false;
+
+        auto add_attachment = [&](ImageHandle handle, const char *role, VkPipelineStageFlags2 stage,
+                                  VkAccessFlags2 access, VkImageLayout layout,
+                                  std::uint32_t &out_slot) -> bool {
+          if (!handle) {
+            return Fail(std::format("pass '{}': invalid {} image handle", pass.name, role));
+          }
+          std::uint32_t slot_index = 0;
+          ResourceSlot *slot =
+              ResolveHandle(ResourceKind::Image, handle.index, handle.generation, slot_index);
+          if (slot == nullptr) {
+            return Fail(
+                std::format("pass '{}': unknown or stale {} image handle", pass.name, role));
+          }
+          const std::uint64_t key = make_resource_key(ResourceKind::Image, slot_index);
+          if (!seen_resources.insert(key).second) {
+            return Fail(std::format("pass '{}': resource '{}' is declared more than once",
+                                    pass.name, SlotName(*slot)));
+          }
+          std::string error;
+          if (!ValidateAccess(ResourceKind::Image, stage, access, layout, error)) {
+            return Fail(
+                std::format("pass '{}' {} '{}': {}", pass.name, role, SlotName(*slot), error));
+          }
+          if (!IsWriteAccess(access)) {
+            return Fail(
+                std::format("pass '{}' {} '{}': attachment access must include a write flag",
+                            pass.name, role, SlotName(*slot)));
+          }
+          ResolvedRange resolved{};
+          if (!ResolveRange(slot->image_desc, SubresourceRange::Full(), resolved, error)) {
+            return Fail(
+                std::format("pass '{}' {} '{}': {}", pass.name, role, SlotName(*slot), error));
+          }
+          validated.uses.push_back(ResolvedUse{
+              .slot_index = slot_index,
+              .kind = ResourceKind::Image,
+              .mode = UseMode::Write,
+              .stage = stage,
+              .access = access,
+              .layout = layout,
+              .range = resolved,
+          });
+          out_slot = slot_index;
+          return true;
+        };
+
+        auto track_extent = [&](const RenderImageDesc &desc, const std::string &name) -> bool {
+          if (!have_base_extent) {
+            base_extent = desc.extent;
+            have_base_extent = true;
+            return true;
+          }
+          if (desc.extent.width != base_extent.width || desc.extent.height != base_extent.height) {
+            return Fail(std::format("pass '{}': attachment '{}' extent {}x{} differs from {}x{}",
+                                    pass.name, name, desc.extent.width, desc.extent.height,
+                                    base_extent.width, base_extent.height));
+          }
+          return true;
+        };
+
+        for (const ColorTargetDecl &decl : render_decl.colors) {
+          const ColorTargetDesc &desc = decl.desc;
+          CompiledAttachment attachment{};
+          if (!add_attachment(decl.image, "color target", desc.stage, desc.access, desc.layout,
+                              attachment.slot_index)) {
+            return false;
+          }
+          const ResourceSlot &slot = SlotAt(ResourceKind::Image, attachment.slot_index);
+          if ((slot.image_desc.aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+            return Fail(std::format("pass '{}': color target '{}' is not a color image", pass.name,
+                                    SlotName(slot)));
+          }
+          if (!track_extent(slot.image_desc, SlotName(slot))) {
+            return false;
+          }
+          attachment.load_op = desc.load_op;
+          attachment.store_op = desc.store_op;
+          attachment.clear_value = desc.clear_value;
+          attachment.layout = desc.layout;
+          if (desc.resolve.image) {
+            if (desc.resolve.mode == VK_RESOLVE_MODE_NONE) {
+              return Fail(std::format("pass '{}': resolve target '{}' uses resolve mode NONE",
+                                      pass.name, SlotName(slot)));
+            }
+            CompiledAttachment &att = attachment;
+            if (!add_attachment(desc.resolve.image, "resolve target", desc.resolve.stage,
+                                desc.resolve.access, desc.resolve.layout, att.resolve_slot_index)) {
+              return false;
+            }
+            const ResourceSlot &resolve_slot = SlotAt(ResourceKind::Image, att.resolve_slot_index);
+            if ((resolve_slot.image_desc.aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+              return Fail(std::format("pass '{}': resolve target '{}' is not a color image",
+                                      pass.name, SlotName(resolve_slot)));
+            }
+            if (resolve_slot.image_desc.format != slot.image_desc.format
+                || resolve_slot.image_desc.extent.width != slot.image_desc.extent.width
+                || resolve_slot.image_desc.extent.height != slot.image_desc.extent.height) {
+              return Fail(std::format(
+                  "pass '{}': resolve target '{}' must match color target '{}' format and extent",
+                  pass.name, SlotName(resolve_slot), SlotName(slot)));
+            }
+            if (slot.image_desc.samples == VK_SAMPLE_COUNT_1_BIT) {
+              return Fail(std::format(
+                  "pass '{}': color target '{}' must be multisampled when resolve is used",
+                  pass.name, SlotName(slot)));
+            }
+            if (resolve_slot.image_desc.samples != VK_SAMPLE_COUNT_1_BIT) {
+              return Fail(std::format("pass '{}': resolve target '{}' must be single-sampled",
+                                      pass.name, SlotName(resolve_slot)));
+            }
+            att.has_resolve = true;
+            att.resolve_mode = desc.resolve.mode;
+            att.resolve_layout = desc.resolve.layout;
+          }
+          compiled_render.colors.push_back(std::move(attachment));
+        }
+
+        if (render_decl.has_depth) {
+          const DepthStencilTargetDesc &desc = render_decl.depth.desc;
+          CompiledAttachment attachment{};
+          if (!add_attachment(render_decl.depth.image, "depth/stencil target", desc.stage,
+                              desc.access, desc.layout, attachment.slot_index)) {
+            return false;
+          }
+          const ResourceSlot &slot = SlotAt(ResourceKind::Image, attachment.slot_index);
+          if ((slot.image_desc.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+              == 0) {
+            return Fail(
+                std::format("pass '{}': depth/stencil target '{}' has no depth/stencil aspect",
+                            pass.name, SlotName(slot)));
+          }
+          if (!track_extent(slot.image_desc, SlotName(slot))) {
+            return false;
+          }
+          attachment.load_op = desc.load_op;
+          attachment.store_op = desc.store_op;
+          attachment.clear_value = desc.clear_value;
+          attachment.layout = desc.layout;
+          compiled_render.has_depth = true;
+          compiled_render.depth = attachment;
+        }
+
+        VkRect2D render_area{};
+        if (render_decl.has_render_area) {
+          render_area = render_decl.render_area;
+          if (render_area.extent.width == 0 || render_area.extent.height == 0) {
+            return Fail(std::format("pass '{}': render area extent must be non-zero", pass.name));
+          }
+        } else {
+          render_area = VkRect2D{.offset = {0, 0}, .extent = base_extent};
+        }
+        if (render_area.offset.x < 0 || render_area.offset.y < 0
+            || static_cast<std::uint32_t>(render_area.offset.x) + render_area.extent.width
+                   > base_extent.width
+            || static_cast<std::uint32_t>(render_area.offset.y) + render_area.extent.height
+                   > base_extent.height) {
+          return Fail(
+              std::format("pass '{}': render area is outside the attachment extent", pass.name));
+        }
+        compiled_render.render_area = render_area;
+        compiled_render.auto_rendering = !render_decl.custom_rendering;
+      } else {
+        if (render_decl.has_render_area || !render_decl.auto_viewport_scissor) {
+          return Fail(
+              std::format("pass '{}': rendering options require at least one color or depth target",
+                          pass.name));
+        }
       }
 
       for (const std::string &after_name : pass.after) {
@@ -1068,12 +1631,16 @@ struct RenderGraphImpl {
           process_conflict(conflicts[0], i, is_write, has_read);
           continue;
         }
-        const std::uint32_t mips = slot.image_desc.mip_levels;
-        for (std::uint32_t layer = use.range.base_layer;
-             layer < use.range.base_layer + use.range.layer_count; ++layer) {
-          for (std::uint32_t mip = use.range.base_mip;
-               mip < use.range.base_mip + use.range.mip_count; ++mip) {
-            process_conflict(conflicts[layer * mips + mip], i, is_write, has_read);
+        const AspectList aspects = SplitAspects(use.range.aspect);
+        for (std::uint32_t ai = 0; ai < aspects.count; ++ai) {
+          const VkImageAspectFlags aspect = aspects.bits[ai];
+          for (std::uint32_t layer = use.range.base_layer;
+               layer < use.range.base_layer + use.range.layer_count; ++layer) {
+            for (std::uint32_t mip = use.range.base_mip;
+                 mip < use.range.base_mip + use.range.mip_count; ++mip) {
+              process_conflict(conflicts[SubresourceIndex(slot.image_desc, aspect, layer, mip)], i,
+                               is_write, has_read);
+            }
           }
         }
       }
@@ -1232,20 +1799,74 @@ struct RenderGraphImpl {
       }
     }
 
+    auto add_dependency = [&](std::uint32_t from, std::uint32_t to, bool is_data,
+                              bool is_order) -> void {
+      if (from == to || live[from] == 0 || live[to] == 0) {
+        return;
+      }
+      const std::string &from_name = passes_[from].name;
+      const std::string &to_name = passes_[to].name;
+      for (PassDependencyPlan &existing : plan_.dependencies) {
+        if (existing.from == from_name && existing.to == to_name) {
+          existing.data = existing.data || is_data;
+          existing.order = existing.order || is_order;
+          return;
+        }
+      }
+      plan_.dependencies.push_back(PassDependencyPlan{
+          .from = from_name,
+          .to = to_name,
+          .data = is_data,
+          .order = is_order,
+      });
+    };
+    for (std::uint32_t u = 0; u < pass_count; ++u) {
+      if (live[u] == 0) {
+        continue;
+      }
+      for (std::uint32_t v : data_out[u]) {
+        add_dependency(u, v, true, false);
+      }
+      for (std::uint32_t v : order_out[u]) {
+        add_dependency(u, v, false, true);
+      }
+    }
+
     // ---- Infer / validate usages -------------------------------------------
     std::vector<VkImageUsageFlags> required_img_usage(image_slots_.size(), 0);
     std::vector<VkBufferUsageFlags> required_buf_usage(buffer_slots_.size(), 0);
     std::vector<std::uint8_t> used_img(image_slots_.size(), 0);
     std::vector<std::uint8_t> used_buf(buffer_slots_.size(), 0);
+    std::vector<std::uint8_t> view_requested_img(image_slots_.size(), 0);
 
+    for (ImageHandle handle : image_handles_) {
+      image_slots_[handle.index].effective_image_flags =
+          image_slots_[handle.index].image_desc.flags;
+    }
     for (std::uint32_t node : scheduled) {
       for (const ResolvedUse &use : validated_passes[node].uses) {
         if (use.kind == ResourceKind::Image) {
           used_img[use.slot_index] = 1;
           required_img_usage[use.slot_index] |= RequiredImageUsage(use.access, use.layout);
+          ResourceSlot &slot = image_slots_[use.slot_index];
+          if (!slot.image_desc.view_formats.empty()) {
+            slot.effective_image_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+          }
+          if (HasCustomImageView(use.image_view)) {
+            view_requested_img[use.slot_index] = 1;
+            if (use.image_view.format != VK_FORMAT_UNDEFINED
+                && use.image_view.format != slot.image_desc.format) {
+              slot.effective_image_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            }
+            if (use.image_view.view_type == VK_IMAGE_VIEW_TYPE_CUBE
+                || use.image_view.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+              slot.effective_image_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            }
+          }
         } else {
           used_buf[use.slot_index] = 1;
-          required_buf_usage[use.slot_index] |= RequiredBufferUsage(use.access);
+          required_buf_usage[use.slot_index] |=
+              RequiredBufferUsage(use.access, HasCustomBufferView(use.buffer_view));
         }
       }
     }
@@ -1279,6 +1900,12 @@ struct RenderGraphImpl {
       const std::uint32_t i = handle.index;
       if (!resolve_usage(image_slots_[i], required_img_usage[i], used_img[i] != 0)) {
         return false;
+      }
+      if (view_requested_img[i] != 0 && !ImageSupportsView(image_slots_[i].effective_image_usage)) {
+        return Fail(std::format(
+            "image '{}': custom image views require a view-compatible usage bit (sampled, storage, "
+            "attachment, input attachment or transient attachment)",
+            SlotName(image_slots_[i])));
       }
     }
     for (BufferHandle handle : buffer_handles_) {
@@ -1315,14 +1942,29 @@ struct RenderGraphImpl {
       PassPlan pass_plan;
       pass_plan.name = passes_[node].name;
       pass_plan.declaration_index = node;
+      pass_plan.queue_index = pass.queue_index;
       pass_plan.side_effect = pass.side_effect;
+      pass_plan.auto_rendering = pass.render_pass.auto_rendering;
 
       CompiledPass compiled_pass;
       compiled_pass.pass_decl_index = node;
+      compiled_pass.render_pass = pass.render_pass;
+      compiled_pass.uses = pass.uses;
       std::vector<RawBarrier> raw_barriers;
 
       for (const ResolvedUse &use : pass.uses) {
         ResourceSlot &slot = SlotAt(use.kind, use.slot_index);
+        pass_plan.accesses.push_back(AccessPlan{
+            .resource = SlotName(slot),
+            .kind = use.kind,
+            .read = HasReadAccess(use.access),
+            .write = IsWriteAccess(use.access),
+            .stage = use.stage,
+            .access = use.access,
+            .layout = use.layout,
+            .range = SubresourceRange{use.range.base_mip, use.range.mip_count, use.range.base_layer,
+                                      use.range.layer_count, use.range.aspect},
+        });
         std::vector<SubresourceState> &states = use.kind == ResourceKind::Image
                                                     ? work_images[use.slot_index]
                                                     : work_buffers[use.slot_index];
@@ -1331,9 +1973,17 @@ struct RenderGraphImpl {
         if (!track.used) {
           track.used = true;
           track.first = sched_pos;
+          if (slot.origin == ResourceOrigin::Transient) {
+            slot.lifetime_first = sched_pos;
+            slot.first_use_stage = use.stage;
+            slot.first_use_access = use.access;
+          }
         }
         track.last = sched_pos;
         if (slot.origin == ResourceOrigin::Transient) {
+          slot.lifetime_last = sched_pos;
+          slot.last_use_stage = use.stage;
+          slot.last_use_access = use.access;
           if (use.kind == ResourceKind::Image) {
             seen_transient_images[use.slot_index] = 1;
           } else {
@@ -1345,8 +1995,9 @@ struct RenderGraphImpl {
         const VkImageLayout new_layout = is_image ? use.layout : VK_IMAGE_LAYOUT_UNDEFINED;
         const bool use_is_write = IsWriteAccess(use.access);
         std::string transient_error;
-        auto process_subresource = [&](std::uint32_t mip, std::uint32_t layer) -> bool {
-          const std::uint32_t index = is_image ? layer * slot.image_desc.mip_levels + mip : 0;
+        auto process_subresource = [&](std::uint32_t mip, std::uint32_t layer,
+                                       VkImageAspectFlags aspect) -> bool {
+          const auto index = is_image ? SubresourceIndex(slot.image_desc, aspect, layer, mip) : 0;
           SubresourceState &state = states[index];
           if (slot.origin == ResourceOrigin::Transient && !use_is_write && !state.valid) {
             transient_error =
@@ -1362,6 +2013,7 @@ struct RenderGraphImpl {
                 .kind = use.kind,
                 .mip = mip,
                 .layer = layer,
+                .aspect = is_image ? aspect : 0,
                 .src_stage = decision.src_stage,
                 .src_access = decision.src_access,
                 .dst_stage = use.stage,
@@ -1374,17 +2026,21 @@ struct RenderGraphImpl {
         };
 
         if (!is_image) {
-          if (!process_subresource(0, 0)) {
+          if (!process_subresource(0, 0, 0)) {
             return Fail(transient_error);
           }
           continue;
         }
-        for (std::uint32_t layer = use.range.base_layer;
-             layer < use.range.base_layer + use.range.layer_count; ++layer) {
-          for (std::uint32_t mip = use.range.base_mip;
-               mip < use.range.base_mip + use.range.mip_count; ++mip) {
-            if (!process_subresource(mip, layer)) {
-              return Fail(transient_error);
+        const AspectList aspects = SplitAspects(use.range.aspect);
+        for (std::uint32_t ai = 0; ai < aspects.count; ++ai) {
+          const VkImageAspectFlags aspect = aspects.bits[ai];
+          for (std::uint32_t layer = use.range.base_layer;
+               layer < use.range.base_layer + use.range.layer_count; ++layer) {
+            for (std::uint32_t mip = use.range.base_mip;
+                 mip < use.range.base_mip + use.range.mip_count; ++mip) {
+              if (!process_subresource(mip, layer, aspect)) {
+                return Fail(transient_error);
+              }
             }
           }
         }
@@ -1413,12 +2069,52 @@ struct RenderGraphImpl {
       std::vector<RawBarrier> raw_barriers;
       const std::uint32_t mips = slot.image_desc.mip_levels;
       const std::uint32_t layers = slot.image_desc.array_layers;
-      for (std::uint32_t layer = 0; layer < layers; ++layer) {
-        for (std::uint32_t mip = 0; mip < mips; ++mip) {
-          SubresourceState &state = states[layer * mips + mip];
-          const VkImageLayout old_layout = state.valid ? state.layout : slot.initial_layout;
-          const bool has_prior = state.valid && (state.has_write || state.has_read);
-          if (old_layout == release.layout && !has_prior) {
+      const AspectList aspects = SplitAspects(slot.image_desc.aspect);
+      for (std::uint32_t ai = 0; ai < aspects.count; ++ai) {
+        const VkImageAspectFlags aspect = aspects.bits[ai];
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+          for (std::uint32_t mip = 0; mip < mips; ++mip) {
+            SubresourceState &state = states[SubresourceIndex(slot.image_desc, aspect, layer, mip)];
+            const VkImageLayout old_layout = state.valid ? state.layout : slot.initial_layout;
+            const bool has_prior = state.valid && (state.has_write || state.has_read);
+            if (old_layout == release.layout && !has_prior) {
+              state.valid = true;
+              state.layout = release.layout;
+              state.write_stage = 0;
+              state.write_access = 0;
+              state.has_write = false;
+              state.read_stage = 0;
+              state.read_access = 0;
+              state.has_read = false;
+              state.synced_read_stage = 0;
+              state.synced_read_access = 0;
+              continue;
+            }
+            VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            VkAccessFlags2 src_access = 0;
+            if (state.valid) {
+              const VkPipelineStageFlags2 combined_stage =
+                  (state.has_write ? state.write_stage : 0)
+                  | (state.has_read ? state.read_stage : 0);
+              if (combined_stage != 0) {
+                src_stage = combined_stage;
+              }
+              src_access = (state.has_write ? state.write_access : 0)
+                           | (state.has_read ? state.read_access : 0);
+            }
+            raw_barriers.push_back(RawBarrier{
+                .slot_index = release.slot_index,
+                .kind = ResourceKind::Image,
+                .mip = mip,
+                .layer = layer,
+                .aspect = aspect,
+                .src_stage = src_stage,
+                .src_access = src_access,
+                .dst_stage = VK_PIPELINE_STAGE_2_NONE,
+                .dst_access = 0,
+                .old_layout = old_layout,
+                .new_layout = release.layout,
+            });
             state.valid = true;
             state.layout = release.layout;
             state.write_stage = 0;
@@ -1429,41 +2125,7 @@ struct RenderGraphImpl {
             state.has_read = false;
             state.synced_read_stage = 0;
             state.synced_read_access = 0;
-            continue;
           }
-          VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-          VkAccessFlags2 src_access = 0;
-          if (state.valid) {
-            const VkPipelineStageFlags2 combined_stage =
-                (state.has_write ? state.write_stage : 0) | (state.has_read ? state.read_stage : 0);
-            if (combined_stage != 0) {
-              src_stage = combined_stage;
-            }
-            src_access = (state.has_write ? state.write_access : 0)
-                         | (state.has_read ? state.read_access : 0);
-          }
-          raw_barriers.push_back(RawBarrier{
-              .slot_index = release.slot_index,
-              .kind = ResourceKind::Image,
-              .mip = mip,
-              .layer = layer,
-              .src_stage = src_stage,
-              .src_access = src_access,
-              .dst_stage = VK_PIPELINE_STAGE_2_NONE,
-              .dst_access = 0,
-              .old_layout = old_layout,
-              .new_layout = release.layout,
-          });
-          state.valid = true;
-          state.layout = release.layout;
-          state.write_stage = 0;
-          state.write_access = 0;
-          state.has_write = false;
-          state.read_stage = 0;
-          state.read_access = 0;
-          state.has_read = false;
-          state.synced_read_stage = 0;
-          state.synced_read_access = 0;
         }
       }
       MergeRawBarriers(raw_barriers, plan_.release_barriers, release_barriers_);
@@ -1483,7 +2145,7 @@ struct RenderGraphImpl {
       }
     }
 
-    auto add_resource_plan = [&](const ResourceSlot &slot, bool used, std::uint32_t first,
+    auto add_resource_plan = [&](ResourceSlot &slot, bool used, std::uint32_t first,
                                  std::uint32_t last) {
       ResourcePlan resource;
       resource.name = SlotName(slot);
@@ -1492,6 +2154,23 @@ struct RenderGraphImpl {
       resource.used = used;
       resource.first_pass = first;
       resource.last_pass = last;
+      slot.plan_index = plan_.resources.size();
+      if (slot.kind == ResourceKind::Image) {
+        const RenderImageDesc &desc = slot.image_desc;
+        resource.format = desc.format;
+        resource.image_type = desc.image_type;
+        resource.extent = {desc.extent.width, desc.extent.height,
+                           desc.image_type == VK_IMAGE_TYPE_3D ? desc.depth : 1};
+        resource.aspect = desc.aspect;
+        resource.mip_levels = desc.mip_levels;
+        resource.array_layers = desc.array_layers;
+        resource.samples = desc.samples;
+        resource.create_flags = slot.effective_image_flags;
+        resource.image_usage = slot.effective_image_usage;
+      } else {
+        resource.size = slot.buffer_desc.size;
+        resource.buffer_usage = slot.effective_buffer_usage;
+      }
       plan_.resources.push_back(std::move(resource));
     };
     for (ImageHandle handle : image_handles_) {
@@ -1503,6 +2182,57 @@ struct RenderGraphImpl {
       const std::uint32_t i = handle.index;
       add_resource_plan(buffer_slots_[i], track_buffers[i].used, track_buffers[i].first,
                         track_buffers[i].last);
+    }
+
+    // ---- Build command batches ---------------------------------------------
+    for (std::uint32_t sched_pos = 0; sched_pos < scheduled.size(); ++sched_pos) {
+      const std::uint32_t node = scheduled[sched_pos];
+      const std::uint32_t queue_index = validated_passes[node].queue_index;
+      if (plan_.batches.empty() || plan_.batches.back().queue_index != queue_index) {
+        plan_.batches.push_back(BatchPlan{
+            .queue_index = queue_index,
+            .first_pass = sched_pos,
+            .pass_count = 1,
+        });
+      } else {
+        plan_.batches.back().pass_count++;
+      }
+    }
+    if (memory_aliasing_enabled_ && plan_.batches.size() > 1) {
+      // Aliasing lifetime barriers assume scheduled order; chain batches.
+      for (std::size_t b = 1; b < plan_.batches.size(); ++b) {
+        plan_.batches[b].wait_batches.push_back(static_cast<std::uint32_t>(b - 1));
+      }
+    } else if (plan_.batches.size() > 1) {
+      std::unordered_map<std::string, std::uint32_t> pass_batch;
+      for (std::uint32_t b = 0; b < plan_.batches.size(); ++b) {
+        const BatchPlan &batch = plan_.batches[b];
+        for (std::uint32_t p = 0; p < batch.pass_count; ++p) {
+          pass_batch.emplace(plan_.passes[batch.first_pass + p].name, b);
+        }
+      }
+      for (const PassDependencyPlan &dependency : plan_.dependencies) {
+        const auto from_it = pass_batch.find(dependency.from);
+        const auto to_it = pass_batch.find(dependency.to);
+        if (from_it == pass_batch.end() || to_it == pass_batch.end()) {
+          continue;
+        }
+        const std::uint32_t from_batch = from_it->second;
+        const std::uint32_t to_batch = to_it->second;
+        if (from_batch >= to_batch) {
+          continue;
+        }
+        if (plan_.batches[from_batch].queue_index == plan_.batches[to_batch].queue_index) {
+          continue;
+        }
+        std::vector<std::uint32_t> &waits = plan_.batches[to_batch].wait_batches;
+        if (std::find(waits.begin(), waits.end(), from_batch) == waits.end()) {
+          waits.push_back(from_batch);
+        }
+      }
+      for (BatchPlan &batch : plan_.batches) {
+        std::sort(batch.wait_batches.begin(), batch.wait_batches.end());
+      }
     }
 
     plan_.total_barriers = 0;
@@ -1543,8 +2273,9 @@ struct RenderGraphImpl {
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = slot.image,
             .subresourceRange = MakeImageSubresourceRange(
-                slot.image_desc.aspect, barrier.range.base_mip, barrier.range.mip_count,
-                barrier.range.base_layer, barrier.range.layer_count),
+                barrier.range.aspect != 0 ? barrier.range.aspect : slot.image_desc.aspect,
+                barrier.range.base_mip, barrier.range.mip_count, barrier.range.base_layer,
+                barrier.range.layer_count),
         });
       } else {
         if (slot.buffer == VK_NULL_HANDLE) {
@@ -1570,8 +2301,9 @@ struct RenderGraphImpl {
     return true;
   }
 
-  auto Record(VkCommandBuffer cmd, const vkw::Device &device, vkw::Allocator *allocator,
-              const RecordOptions &options) -> bool {
+  auto RecordInternal(std::span<const VkCommandBuffer> batch_cmds, bool per_batch,
+                      const vkw::Device &device, vkw::Allocator *allocator,
+                      const RecordOptions &options) -> bool {
     error_.clear();
     if (!compiled_) {
       error_ = "Record: render graph is not compiled";
@@ -1585,145 +2317,720 @@ struct RenderGraphImpl {
       error_ = "Record: transient resources require a non-null vkw::Allocator";
       return false;
     }
-
-    for (PoolEntry &entry : pool_) {
-      entry.used_this_frame = false;
-    }
-
-    for (const TransientSlotRef &transient : used_transient_slots_) {
-      ResourceSlot &slot = SlotAt(transient.kind, transient.slot_index);
-      if (slot.origin != ResourceOrigin::Transient) {
-        continue;
-      }
-      const bool is_image = slot.kind == ResourceKind::Image;
-      std::size_t best_entry = pool_.size();
-      std::uint32_t best_last_used = std::numeric_limits<std::uint32_t>::max();
-      for (std::size_t i = 0; i < pool_.size(); ++i) {
-        PoolEntry &entry = pool_[i];
-        if (entry.used_this_frame || entry.kind != slot.kind) {
-          continue;
-        }
-        bool matches = false;
-        if (is_image) {
-          const RenderImageDesc &a = entry.image_desc;
-          const RenderImageDesc &b = slot.image_desc;
-          matches = a.format == b.format && a.extent.width == b.extent.width
-                    && a.extent.height == b.extent.height && a.aspect == b.aspect
-                    && a.usage == slot.effective_image_usage && a.mip_levels == b.mip_levels
-                    && a.array_layers == b.array_layers && a.samples == b.samples;
-        } else {
-          matches = entry.buffer_desc.size == slot.buffer_desc.size
-                    && entry.buffer_desc.usage == slot.effective_buffer_usage;
-        }
-        if (matches && entry.last_used_frame < best_last_used) {
-          best_entry = i;
-          best_last_used = entry.last_used_frame;
-        }
-      }
-
-      if (best_entry == pool_.size()) {
-        if (allocator == nullptr) {
-          error_ = "Record: transient resources require a non-null vkw::Allocator";
-          return false;
-        }
-        PoolEntry entry;
-        entry.kind = slot.kind;
-        if (is_image) {
-          const RenderImageDesc &desc = slot.image_desc;
-          entry.image_desc = desc;
-          entry.image_desc.usage = slot.effective_image_usage;
-          VkImageCreateInfo image_info =
-              vkw::MakeImageCreateInfo2D(desc.format, desc.extent, slot.effective_image_usage,
-                                         desc.mip_levels, desc.samples, VK_IMAGE_LAYOUT_UNDEFINED);
-          image_info.arrayLayers = desc.array_layers;
-          entry.image = allocator->CreateImage(image_info);
-          if (!entry.image) {
-            error_ = std::format("Record: failed to create transient image '{}'", SlotName(slot));
-            return false;
-          }
-          slot.image = entry.image.Handle();
-          slot.view = VK_NULL_HANDLE;
-          if (ImageSupportsView(slot.effective_image_usage)) {
-            VkImageViewCreateInfo view_info = vkw::MakeImageViewCreateInfo2D(
-                entry.image.Handle(), desc.format, desc.aspect, desc.mip_levels);
-            if (desc.array_layers > 1) {
-              view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-            }
-            view_info.subresourceRange.baseArrayLayer = 0;
-            view_info.subresourceRange.layerCount = desc.array_layers;
-            entry.view = allocator->CreateImageView(view_info);
-            if (!entry.view) {
-              error_ =
-                  std::format("Record: failed to create transient image view '{}'", SlotName(slot));
-              return false;
-            }
-            slot.view = entry.view.Handle();
-          }
-        } else {
-          entry.buffer_desc = slot.buffer_desc;
-          entry.buffer_desc.usage = slot.effective_buffer_usage;
-          entry.buffer = allocator->CreateBuffer(vkw::BufferDesc{
-              .size = slot.buffer_desc.size,
-              .usage = static_cast<VkBufferUsageFlags2>(slot.effective_buffer_usage),
-          });
-          if (!entry.buffer) {
-            error_ = std::format("Record: failed to create transient buffer '{}'", SlotName(slot));
-            return false;
-          }
-          slot.buffer = entry.buffer.Handle();
-          slot.address = entry.buffer.Address();
-        }
-        pool_.push_back(std::move(entry));
-        best_entry = pool_.size() - 1;
-      } else {
-        PoolEntry &entry = pool_[best_entry];
-        if (is_image) {
-          slot.image = entry.image.Handle();
-          slot.view = entry.view.Handle();
-        } else {
-          slot.buffer = entry.buffer.Handle();
-          slot.address = entry.buffer.Address();
-        }
-      }
-      pool_[best_entry].used_this_frame = true;
-      pool_[best_entry].last_used_frame = frame_serial_;
-    }
-
-    for (const CompiledPass &pass : compiled_passes_) {
-      const PassRecord &record = passes_[pass.pass_decl_index];
-      if (options.debug_labels) {
-        vkw::CmdBeginLabel(device, cmd, record.name.c_str());
-      }
-      if (!EmitBarriers(cmd, device, pass.barriers_before)) {
-        error_ = std::format("Record: missing Vulkan handle while emitting barriers for pass '{}'",
-                             record.name);
-        if (options.debug_labels) {
-          vkw::CmdEndLabel(device, cmd);
-        }
+    if (per_batch) {
+      if (batch_cmds.size() != plan_.batches.size()) {
+        error_ = "RecordBatches: command buffer count does not match plan batches";
         return false;
       }
+    } else if (batch_cmds.size() != 1 || batch_cmds[0] == VK_NULL_HANDLE) {
+      error_ = "Record: a valid command buffer is required";
+      return false;
+    }
+    for (const VkCommandBuffer command_buffer : batch_cmds) {
+      if (command_buffer == VK_NULL_HANDLE) {
+        error_ = "Record: command buffers must not be VK_NULL_HANDLE";
+        return false;
+      }
+    }
+    std::vector<VkCommandBuffer> pass_cmds(compiled_passes_.size(),
+                                           batch_cmds.empty() ? VK_NULL_HANDLE : batch_cmds[0]);
+    VkCommandBuffer release_cmd =
+        batch_cmds.empty() ? VK_NULL_HANDLE : batch_cmds[per_batch ? batch_cmds.size() - 1 : 0];
+    if (per_batch) {
+      for (std::size_t b = 0; b < plan_.batches.size(); ++b) {
+        const BatchPlan &batch = plan_.batches[b];
+        for (std::uint32_t p = 0; p < batch.pass_count; ++p) {
+          const std::size_t pass_index = batch.first_pass + p;
+          if (pass_index < pass_cmds.size()) {
+            pass_cmds[pass_index] = batch_cmds[b];
+          }
+        }
+      }
+    }
+    if (!release_barriers_.empty() && release_cmd == VK_NULL_HANDLE) {
+      error_ = "Record: release barriers require a command buffer";
+      return false;
+    }
+
+    const bool use_aliasing =
+        memory_aliasing_enabled_ && allocator != nullptr && !used_transient_slots_.empty();
+    std::vector<std::vector<VkMemoryBarrier2>> alias_memory_barriers;
+    if (!use_aliasing) {
+      for (PoolEntry &entry : pool_) {
+        entry.used_this_frame = false;
+      }
+
+      for (const TransientSlotRef &transient : used_transient_slots_) {
+        ResourceSlot &slot = SlotAt(transient.kind, transient.slot_index);
+        if (slot.origin != ResourceOrigin::Transient) {
+          continue;
+        }
+        const bool is_image = slot.kind == ResourceKind::Image;
+        std::size_t best_entry = pool_.size();
+        std::uint64_t best_last_used = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t i = 0; i < pool_.size(); ++i) {
+          PoolEntry &entry = pool_[i];
+          if (entry.used_this_frame || entry.kind != slot.kind) {
+            continue;
+          }
+          // Never reuse a transient resource that may still be referenced by
+          // GPU work of an incomplete frame.
+          if (entry.last_used_frame > completed_frame_) {
+            continue;
+          }
+          bool matches = false;
+          if (is_image) {
+            const RenderImageDesc &a = entry.image_desc;
+            const RenderImageDesc &b = slot.image_desc;
+            matches = a.format == b.format && a.extent.width == b.extent.width
+                      && a.extent.height == b.extent.height && a.aspect == b.aspect
+                      && a.usage == slot.effective_image_usage && a.mip_levels == b.mip_levels
+                      && a.array_layers == b.array_layers && a.samples == b.samples
+                      && a.image_type == b.image_type && a.depth == b.depth
+                      && a.flags == slot.effective_image_flags && a.view_formats == b.view_formats;
+          } else {
+            matches = entry.buffer_desc.size == slot.buffer_desc.size
+                      && entry.buffer_desc.usage == slot.effective_buffer_usage;
+          }
+          if (matches && entry.last_used_frame < best_last_used) {
+            best_entry = i;
+            best_last_used = entry.last_used_frame;
+          }
+        }
+
+        if (best_entry == pool_.size()) {
+          if (allocator == nullptr) {
+            error_ = "Record: transient resources require a non-null vkw::Allocator";
+            return false;
+          }
+          PoolEntry entry;
+          entry.kind = slot.kind;
+          if (is_image) {
+            const RenderImageDesc &desc = slot.image_desc;
+            entry.image_desc = desc;
+            entry.image_desc.usage = slot.effective_image_usage;
+            entry.image_desc.flags = slot.effective_image_flags;
+            const std::uint32_t depth = desc.image_type == VK_IMAGE_TYPE_3D ? desc.depth : 1;
+            VkImageCreateInfo image_info{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .flags = slot.effective_image_flags,
+                .imageType = desc.image_type,
+                .format = desc.format,
+                .extent = {.width = desc.extent.width,
+                           .height = desc.extent.height,
+                           .depth = depth},
+                .mipLevels = desc.mip_levels,
+                .arrayLayers = desc.array_layers,
+                .samples = desc.samples,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = slot.effective_image_usage,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+            std::vector<VkFormat> create_view_formats;
+            VkImageFormatListCreateInfo format_list{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            };
+            if (!desc.view_formats.empty()) {
+              // Every image view format, including the default view of the base
+              // format, must be included in the mutable format list.
+              create_view_formats.push_back(desc.format);
+              for (const VkFormat format : desc.view_formats) {
+                if (format != desc.format) {
+                  create_view_formats.push_back(format);
+                }
+              }
+              format_list.viewFormatCount = static_cast<std::uint32_t>(create_view_formats.size());
+              format_list.pViewFormats = create_view_formats.data();
+              image_info.pNext = &format_list;
+            }
+            entry.image = allocator->CreateImage(image_info);
+            if (!entry.image) {
+              error_ = std::format("Record: failed to create transient image '{}'", SlotName(slot));
+              return false;
+            }
+            slot.image = entry.image.Handle();
+            slot.view = VK_NULL_HANDLE;
+            if (ImageSupportsView(slot.effective_image_usage)) {
+              VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+              if (desc.image_type == VK_IMAGE_TYPE_3D) {
+                view_type = VK_IMAGE_VIEW_TYPE_3D;
+              } else if (desc.image_type == VK_IMAGE_TYPE_1D) {
+                view_type =
+                    desc.array_layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+              } else {
+                view_type =
+                    desc.array_layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+              }
+              const VkImageViewCreateInfo view_info{
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .image = entry.image.Handle(),
+                  .viewType = view_type,
+                  .format = desc.format,
+                  .subresourceRange = {.aspectMask = desc.aspect,
+                                       .baseMipLevel = 0,
+                                       .levelCount = desc.mip_levels,
+                                       .baseArrayLayer = 0,
+                                       .layerCount = desc.array_layers},
+              };
+              entry.view = allocator->CreateImageView(view_info);
+              if (!entry.view) {
+                error_ = std::format("Record: failed to create transient image view '{}'",
+                                     SlotName(slot));
+                return false;
+              }
+              slot.view = entry.view.Handle();
+            }
+          } else {
+            entry.buffer_desc = slot.buffer_desc;
+            entry.buffer_desc.usage = slot.effective_buffer_usage;
+            entry.buffer = allocator->CreateBuffer(vkw::BufferDesc{
+                .size = slot.buffer_desc.size,
+                .usage = static_cast<VkBufferUsageFlags2>(slot.effective_buffer_usage),
+            });
+            if (!entry.buffer) {
+              error_ =
+                  std::format("Record: failed to create transient buffer '{}'", SlotName(slot));
+              return false;
+            }
+            slot.buffer = entry.buffer.Handle();
+            slot.address = entry.buffer.Address();
+          }
+          pool_.push_back(std::move(entry));
+          best_entry = pool_.size() - 1;
+        } else {
+          PoolEntry &entry = pool_[best_entry];
+          if (is_image) {
+            slot.image = entry.image.Handle();
+            slot.view = entry.view.Handle();
+          } else {
+            slot.buffer = entry.buffer.Handle();
+            slot.address = entry.buffer.Address();
+          }
+        }
+        pool_[best_entry].used_this_frame = true;
+        pool_[best_entry].last_used_frame = current_frame_;
+      }
+    } else {
+      struct TransientCreate {
+        std::uint32_t slot_index = 0;
+        ResourceKind kind = ResourceKind::Image;
+        std::uint32_t first_pass = 0;
+        std::uint32_t last_pass = 0;
+        VkMemoryRequirements requirements{};
+        VkImageCreateInfo image_info{};
+        std::vector<VkFormat> view_formats;
+        VkImageFormatListCreateInfo format_list{};
+        vkw::BufferDesc buffer_desc;
+      };
+
+      std::vector<std::unique_ptr<TransientCreate>> creates;
+      creates.reserve(used_transient_slots_.size());
+      for (const TransientSlotRef &transient : used_transient_slots_) {
+        ResourceSlot &slot = SlotAt(transient.kind, transient.slot_index);
+        if (slot.origin != ResourceOrigin::Transient) {
+          continue;
+        }
+        auto create = std::make_unique<TransientCreate>();
+        create->slot_index = transient.slot_index;
+        create->kind = slot.kind;
+        create->first_pass = slot.lifetime_first;
+        create->last_pass = slot.lifetime_last;
+        if (slot.kind == ResourceKind::Image) {
+          const RenderImageDesc &desc = slot.image_desc;
+          const std::uint32_t depth = desc.image_type == VK_IMAGE_TYPE_3D ? desc.depth : 1;
+          create->image_info = VkImageCreateInfo{
+              .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+              .flags = slot.effective_image_flags | VK_IMAGE_CREATE_ALIAS_BIT,
+              .imageType = desc.image_type,
+              .format = desc.format,
+              .extent = {.width = desc.extent.width, .height = desc.extent.height, .depth = depth},
+              .mipLevels = desc.mip_levels,
+              .arrayLayers = desc.array_layers,
+              .samples = desc.samples,
+              .tiling = VK_IMAGE_TILING_OPTIMAL,
+              .usage = slot.effective_image_usage,
+              .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+              .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+          };
+          if (!desc.view_formats.empty()) {
+            create->view_formats.push_back(desc.format);
+            for (const VkFormat format : desc.view_formats) {
+              if (format != desc.format) {
+                create->view_formats.push_back(format);
+              }
+            }
+            create->format_list = VkImageFormatListCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                .viewFormatCount = static_cast<std::uint32_t>(create->view_formats.size()),
+                .pViewFormats = create->view_formats.data(),
+            };
+            create->image_info.pNext = &create->format_list;
+          }
+          create->requirements = allocator->QueryImageMemoryRequirements(create->image_info);
+        } else {
+          create->buffer_desc = vkw::BufferDesc{
+              .size = slot.buffer_desc.size,
+              .usage = static_cast<VkBufferUsageFlags2>(slot.effective_buffer_usage),
+          };
+          create->requirements = allocator->QueryBufferMemoryRequirements(create->buffer_desc);
+        }
+        if (create->requirements.size == 0 || create->requirements.memoryTypeBits == 0) {
+          error_ =
+              std::format("Record: failed to query memory requirements for '{}'", SlotName(slot));
+          return false;
+        }
+        creates.push_back(std::move(create));
+      }
+      std::sort(creates.begin(), creates.end(), [](const auto &lhs, const auto &rhs) {
+        if (lhs->first_pass != rhs->first_pass) {
+          return lhs->first_pass < rhs->first_pass;
+        }
+        return lhs->slot_index < rhs->slot_index;
+      });
+
+      struct Placement {
+        TransientCreate *create = nullptr;
+        VkDeviceSize offset = 0;
+      };
+
+      struct AliasHeap {
+        VkDeviceSize size = 0;
+        VkDeviceSize alignment = 1;
+        std::uint32_t memory_type_bits = ~0u;
+        std::vector<Placement> placements;
+      };
+
+      auto align_up = [](VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
+        return (value + alignment - 1) / alignment * alignment;
+      };
+      std::vector<AliasHeap> heaps;
+      for (const auto &create_ptr : creates) {
+        TransientCreate &c = *create_ptr;
+        const VkDeviceSize size = c.requirements.size;
+        const VkDeviceSize alignment = std::max<VkDeviceSize>(1, c.requirements.alignment);
+        bool placed = false;
+        for (AliasHeap &heap : heaps) {
+          if ((heap.memory_type_bits & c.requirements.memoryTypeBits) == 0) {
+            continue;
+          }
+          std::vector<VkDeviceSize> candidates = {0};
+          for (const Placement &placement : heap.placements) {
+            const bool lifetime_overlap = !(placement.create->last_pass < c.first_pass
+                                            || c.last_pass < placement.create->first_pass);
+            if (lifetime_overlap) {
+              candidates.push_back(
+                  align_up(placement.offset + placement.create->requirements.size, alignment));
+            }
+          }
+          std::sort(candidates.begin(), candidates.end());
+          candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+          bool found = false;
+          VkDeviceSize chosen = 0;
+          for (const VkDeviceSize candidate : candidates) {
+            const VkDeviceSize candidate_end = candidate + size;
+            bool conflict = false;
+            for (const Placement &placement : heap.placements) {
+              const bool lifetime_overlap = !(placement.create->last_pass < c.first_pass
+                                              || c.last_pass < placement.create->first_pass);
+              if (!lifetime_overlap) {
+                continue;
+              }
+              const VkDeviceSize other_end = placement.offset + placement.create->requirements.size;
+              if (!(candidate >= other_end || placement.offset >= candidate_end)) {
+                conflict = true;
+                break;
+              }
+            }
+            if (!conflict) {
+              chosen = candidate;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            continue;
+          }
+          heap.placements.push_back(Placement{&c, chosen});
+          heap.size = std::max(heap.size, chosen + size);
+          heap.alignment = std::max(heap.alignment, alignment);
+          heap.memory_type_bits &= c.requirements.memoryTypeBits;
+          placed = true;
+          break;
+        }
+        if (!placed) {
+          AliasHeap heap;
+          heap.size = size;
+          heap.alignment = alignment;
+          heap.memory_type_bits = c.requirements.memoryTypeBits;
+          heap.placements.push_back(Placement{&c, 0});
+          heaps.push_back(std::move(heap));
+        }
+      }
+
+      alias_memory_barriers.resize(compiled_passes_.size());
+      for (const AliasHeap &heap : heaps) {
+        for (std::size_t i = 0; i < heap.placements.size(); ++i) {
+          const Placement &p = heap.placements[i];
+          ResourceSlot &slot = SlotAt(p.create->kind, p.create->slot_index);
+          ResourcePlan &plan_resource = plan_.resources[slot.plan_index];
+          plan_resource.memory_offset = p.offset;
+          plan_resource.memory_size = p.create->requirements.size;
+          for (std::size_t j = 0; j < heap.placements.size(); ++j) {
+            if (i == j) {
+              continue;
+            }
+            const Placement &q = heap.placements[j];
+            const bool memory_overlap = p.offset < q.offset + q.create->requirements.size
+                                        && q.offset < p.offset + p.create->requirements.size;
+            if (!memory_overlap) {
+              continue;
+            }
+            plan_resource.memory_aliased = true;
+            if (p.create->last_pass < q.create->first_pass
+                && q.create->first_pass < alias_memory_barriers.size()) {
+              const ResourceSlot &previous = SlotAt(p.create->kind, p.create->slot_index);
+              const ResourceSlot &next = SlotAt(q.create->kind, q.create->slot_index);
+              alias_memory_barriers[q.create->first_pass].push_back(VkMemoryBarrier2{
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                  .srcStageMask = previous.last_use_stage,
+                  .srcAccessMask = previous.last_use_access,
+                  .dstStageMask = next.first_use_stage,
+                  .dstAccessMask = next.first_use_access,
+              });
+            }
+          }
+        }
+      }
+
+      auto frame_resources = std::make_unique<FrameAliasResources>();
+      frame_resources->frame = current_frame_;
+      for (const AliasHeap &heap : heaps) {
+        const VkMemoryRequirements heap_requirements{
+            .size = heap.size,
+            .alignment = heap.alignment,
+            .memoryTypeBits = heap.memory_type_bits,
+        };
+        vkw::MemoryBlock block = allocator->AllocateMemoryBlock(heap_requirements);
+        if (!block) {
+          error_ = "Record: failed to allocate aliased transient memory block";
+          return false;
+        }
+        frame_resources->blocks.push_back(std::move(block));
+        vkw::MemoryBlock &bound_block = frame_resources->blocks.back();
+        for (const Placement &placement : heap.placements) {
+          TransientCreate &c = *placement.create;
+          ResourceSlot &slot = SlotAt(c.kind, c.slot_index);
+          if (c.kind == ResourceKind::Image) {
+            vkw::Image image =
+                allocator->CreateImageOnMemory(bound_block, placement.offset, c.image_info);
+            if (!image) {
+              error_ = std::format("Record: failed to create aliased transient image '{}'",
+                                   SlotName(slot));
+              return false;
+            }
+            const VkImage image_handle = image.Handle();
+            frame_resources->images.push_back(std::move(image));
+            slot.image = image_handle;
+            slot.view = VK_NULL_HANDLE;
+            if (ImageSupportsView(slot.effective_image_usage)) {
+              const RenderImageDesc &desc = slot.image_desc;
+              VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+              if (desc.image_type == VK_IMAGE_TYPE_3D) {
+                view_type = VK_IMAGE_VIEW_TYPE_3D;
+              } else if (desc.image_type == VK_IMAGE_TYPE_1D) {
+                view_type =
+                    desc.array_layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+              } else {
+                view_type =
+                    desc.array_layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+              }
+              const VkImageViewCreateInfo view_info{
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .image = image_handle,
+                  .viewType = view_type,
+                  .format = desc.format,
+                  .subresourceRange = {.aspectMask = desc.aspect,
+                                       .baseMipLevel = 0,
+                                       .levelCount = desc.mip_levels,
+                                       .baseArrayLayer = 0,
+                                       .layerCount = desc.array_layers},
+              };
+              vkw::ImageView view = allocator->CreateImageView(view_info);
+              if (!view) {
+                error_ = std::format("Record: failed to create aliased transient image view '{}'",
+                                     SlotName(slot));
+                return false;
+              }
+              slot.view = view.Handle();
+              frame_resources->image_views.push_back(std::move(view));
+            }
+          } else {
+            vkw::Buffer buffer =
+                allocator->CreateBufferOnMemory(bound_block, placement.offset, c.buffer_desc);
+            if (!buffer) {
+              error_ = std::format("Record: failed to create aliased transient buffer '{}'",
+                                   SlotName(slot));
+              return false;
+            }
+            slot.buffer = buffer.Handle();
+            slot.address = buffer.Address();
+            frame_resources->buffers.push_back(std::move(buffer));
+          }
+        }
+      }
+      pending_alias_frames_.push_back(std::move(frame_resources));
+    }
+
+    auto make_rendering_attachment = [&](const CompiledAttachment &attachment, const char *role,
+                                         VkRenderingAttachmentInfo &out) -> bool {
+      const ResourceSlot &slot = SlotAt(ResourceKind::Image, attachment.slot_index);
+      if (slot.image == VK_NULL_HANDLE || slot.view == VK_NULL_HANDLE) {
+        error_ = std::format("Record: missing image/view for {} '{}'", role, SlotName(slot));
+        return false;
+      }
+      out = VkRenderingAttachmentInfo{
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = slot.view,
+          .imageLayout = attachment.layout,
+          .resolveMode = VK_RESOLVE_MODE_NONE,
+          .resolveImageView = VK_NULL_HANDLE,
+          .resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+          .loadOp = attachment.load_op,
+          .storeOp = attachment.store_op,
+          .clearValue = attachment.clear_value,
+      };
+      if (attachment.has_resolve) {
+        const ResourceSlot &resolve_slot =
+            SlotAt(ResourceKind::Image, attachment.resolve_slot_index);
+        if (resolve_slot.image == VK_NULL_HANDLE || resolve_slot.view == VK_NULL_HANDLE) {
+          error_ = std::format("Record: missing image/view for resolve target '{}'",
+                               SlotName(resolve_slot));
+          return false;
+        }
+        out.resolveMode = attachment.resolve_mode;
+        out.resolveImageView = resolve_slot.view;
+        out.resolveImageLayout = attachment.resolve_layout;
+      }
+      return true;
+    };
+
+    auto find_or_create_image_view = [&](const ResolvedUse &use, VkImageView &out) -> bool {
+      const ResourceSlot &slot = SlotAt(ResourceKind::Image, use.slot_index);
+      if (slot.image == VK_NULL_HANDLE) {
+        error_ = std::format("Record: missing image for view of '{}'", SlotName(slot));
+        return false;
+      }
+      const VkFormat format = use.image_view.format != VK_FORMAT_UNDEFINED ? use.image_view.format
+                                                                           : slot.image_desc.format;
+      const VkImageViewType view_type = use.image_view.view_type;
+      const VkComponentMapping &components = use.image_view.components;
+      for (const CachedImageView &cached : frame_image_views_) {
+        if (cached.slot_index == use.slot_index && cached.format == format
+            && cached.view_type == view_type && cached.components.r == components.r
+            && cached.components.g == components.g && cached.components.b == components.b
+            && cached.components.a == components.a && cached.aspect == use.range.aspect
+            && cached.base_mip == use.range.base_mip && cached.mip_count == use.range.mip_count
+            && cached.base_layer == use.range.base_layer
+            && cached.layer_count == use.range.layer_count) {
+          out = cached.handle;
+          return true;
+        }
+      }
+      if (allocator == nullptr) {
+        error_ = "Record: custom image views require a non-null vkw::Allocator";
+        return false;
+      }
+      const VkImageViewCreateInfo info{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+          .image = slot.image,
+          .viewType = view_type,
+          .format = format,
+          .components = components,
+          .subresourceRange = {.aspectMask = use.range.aspect,
+                               .baseMipLevel = use.range.base_mip,
+                               .levelCount = use.range.mip_count,
+                               .baseArrayLayer = use.range.base_layer,
+                               .layerCount = use.range.layer_count},
+      };
+      vkw::ImageView view = allocator->CreateImageView(info);
+      if (!view) {
+        error_ = std::format("Record: failed to create image view for '{}'", SlotName(slot));
+        return false;
+      }
+      out = view.Handle();
+      frame_image_views_.push_back(CachedImageView{
+          .slot_index = use.slot_index,
+          .format = format,
+          .view_type = view_type,
+          .components = components,
+          .aspect = use.range.aspect,
+          .base_mip = use.range.base_mip,
+          .mip_count = use.range.mip_count,
+          .base_layer = use.range.base_layer,
+          .layer_count = use.range.layer_count,
+          .handle = out,
+      });
+      PendingImageView pending;
+      pending.frame = current_frame_;
+      pending.view = std::move(view);
+      pending_image_views_.push_back(std::move(pending));
+      return true;
+    };
+
+    auto find_or_create_buffer_view = [&](const ResolvedUse &use, VkBufferView &out) -> bool {
+      const ResourceSlot &slot = SlotAt(ResourceKind::Buffer, use.slot_index);
+      if (slot.buffer == VK_NULL_HANDLE) {
+        error_ = std::format("Record: missing buffer for view of '{}'", SlotName(slot));
+        return false;
+      }
+      for (const CachedBufferView &cached : frame_buffer_views_) {
+        if (cached.slot_index == use.slot_index && cached.format == use.buffer_view.format
+            && cached.offset == use.buffer_view.offset && cached.range == use.buffer_view.range) {
+          out = cached.handle;
+          return true;
+        }
+      }
+      if (allocator == nullptr) {
+        error_ = "Record: custom buffer views require a non-null vkw::Allocator";
+        return false;
+      }
+      const VkBufferViewCreateInfo info{
+          .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+          .buffer = slot.buffer,
+          .format = use.buffer_view.format,
+          .offset = use.buffer_view.offset,
+          .range = use.buffer_view.range,
+      };
+      vkw::BufferView view = allocator->CreateBufferView(info);
+      if (!view) {
+        error_ = std::format("Record: failed to create buffer view for '{}'", SlotName(slot));
+        return false;
+      }
+      out = view.Handle();
+      frame_buffer_views_.push_back(CachedBufferView{
+          .slot_index = use.slot_index,
+          .format = use.buffer_view.format,
+          .offset = use.buffer_view.offset,
+          .range = use.buffer_view.range,
+          .handle = out,
+      });
+      PendingBufferView pending;
+      pending.frame = current_frame_;
+      pending.view = std::move(view);
+      pending_buffer_views_.push_back(std::move(pending));
+      return true;
+    };
+
+    for (std::size_t pass_index = 0; pass_index < compiled_passes_.size(); ++pass_index) {
+      const CompiledPass &pass = compiled_passes_[pass_index];
+      const VkCommandBuffer pass_cmd = pass_cmds[pass_index];
+      const PassRecord &record = passes_[pass.pass_decl_index];
+      const CompiledRenderPass &render_pass = pass.render_pass;
+      if (options.debug_labels) {
+        vkw::CmdBeginLabel(device, pass_cmd, record.name.c_str());
+      }
+      auto finish_pass_with_error = [&]() {
+        if (options.debug_labels) {
+          vkw::CmdEndLabel(device, pass_cmd);
+        }
+        return false;
+      };
+      if (pass_index < alias_memory_barriers.size() && !alias_memory_barriers[pass_index].empty()) {
+        vkw::CmdPipelineBarrier2(device, pass_cmd, alias_memory_barriers[pass_index]);
+      }
+      if (!EmitBarriers(pass_cmd, device, pass.barriers_before)) {
+        error_ = std::format("Record: missing Vulkan handle while emitting barriers for pass '{}'",
+                             record.name);
+        return finish_pass_with_error();
+      }
+
+      active_image_views_.clear();
+      active_buffer_views_.clear();
+      for (const ResolvedUse &use : pass.uses) {
+        if (use.kind == ResourceKind::Image) {
+          if (!HasCustomImageView(use.image_view)) {
+            continue;
+          }
+          VkImageView view = VK_NULL_HANDLE;
+          if (!find_or_create_image_view(use, view)) {
+            return finish_pass_with_error();
+          }
+          active_image_views_[use.slot_index] = view;
+        } else {
+          if (!HasCustomBufferView(use.buffer_view)) {
+            continue;
+          }
+          VkBufferView view = VK_NULL_HANDLE;
+          if (!find_or_create_buffer_view(use, view)) {
+            return finish_pass_with_error();
+          }
+          active_buffer_views_[use.slot_index] = view;
+        }
+      }
+
+      bool rendering_started = false;
+      if (render_pass.auto_rendering) {
+        std::vector<VkRenderingAttachmentInfo> color_attachments;
+        color_attachments.reserve(render_pass.colors.size());
+        for (const CompiledAttachment &attachment : render_pass.colors) {
+          VkRenderingAttachmentInfo info{};
+          if (!make_rendering_attachment(attachment, "color target", info)) {
+            return finish_pass_with_error();
+          }
+          color_attachments.push_back(info);
+        }
+        VkRenderingAttachmentInfo depth_attachment{};
+        if (render_pass.has_depth
+            && !make_rendering_attachment(render_pass.depth, "depth/stencil target",
+                                          depth_attachment)) {
+          return finish_pass_with_error();
+        }
+        vkw::CmdBeginRendering(device, pass_cmd, render_pass.render_area, render_pass.layer_count,
+                               color_attachments,
+                               render_pass.has_depth ? &depth_attachment : nullptr);
+        rendering_started = true;
+        if (render_pass.auto_viewport_scissor) {
+          const VkViewport viewport{
+              .x = static_cast<float>(render_pass.render_area.offset.x),
+              .y = static_cast<float>(render_pass.render_area.offset.y),
+              .width = static_cast<float>(render_pass.render_area.extent.width),
+              .height = static_cast<float>(render_pass.render_area.extent.height),
+              .minDepth = 0.0F,
+              .maxDepth = 1.0F,
+          };
+          const VkRect2D scissor = render_pass.render_area;
+          vkw::CmdSetViewport(device, pass_cmd, 0, std::span(&viewport, 1));
+          vkw::CmdSetScissor(device, pass_cmd, 0, std::span(&scissor, 1));
+        }
+      }
+
       if (record.record) {
-        PassContext context(*this, cmd, device);
+        PassContext context(*this, pass_cmd, device);
         record.record(context);
       }
+
+      if (rendering_started) {
+        vkw::CmdEndRendering(device, pass_cmd);
+      }
       if (options.debug_labels) {
-        vkw::CmdEndLabel(device, cmd);
+        vkw::CmdEndLabel(device, pass_cmd);
       }
     }
 
     if (!release_barriers_.empty()) {
       if (options.debug_labels) {
-        vkw::CmdBeginLabel(device, cmd, "RenderGraph::Release");
+        vkw::CmdBeginLabel(device, release_cmd, "RenderGraph::Release");
       }
-      if (!EmitBarriers(cmd, device, release_barriers_)) {
+      if (!EmitBarriers(release_cmd, device, release_barriers_)) {
         error_ = "Record: missing Vulkan handle while emitting release barriers";
         if (options.debug_labels) {
-          vkw::CmdEndLabel(device, cmd);
+          vkw::CmdEndLabel(device, release_cmd);
         }
         return false;
       }
       if (options.debug_labels) {
-        vkw::CmdEndLabel(device, cmd);
+        vkw::CmdEndLabel(device, release_cmd);
       }
     }
 
@@ -1738,7 +3045,8 @@ struct RenderGraphImpl {
     out += "Passes:\n";
     for (std::size_t i = 0; i < plan_.passes.size(); ++i) {
       const PassPlan &pass = plan_.passes[i];
-      out += std::format("  [{}] {}{}\n", i, pass.name, pass.side_effect ? " (side-effect)" : "");
+      out += std::format("  [{}] {}{}{}\n", i, pass.name, pass.side_effect ? " (side-effect)" : "",
+                         pass.auto_rendering ? " (auto-render)" : "");
       for (const BarrierPlan &barrier : pass.barriers_before) {
         if (barrier.kind == ResourceKind::Image) {
           out += std::format(
@@ -1793,6 +3101,109 @@ struct RenderGraphImpl {
     }
     return out;
   }
+
+  auto DumpDot() const -> std::string {
+    auto escape = [](std::string_view value) -> std::string {
+      std::string result;
+      result.reserve(value.size());
+      for (const char c : value) {
+        if (c == '"' || c == '\\') {
+          result.push_back('\\');
+          result.push_back(c);
+        } else if (c == '\n' || c == '\r') {
+          result.push_back(' ');
+        } else {
+          result.push_back(c);
+        }
+      }
+      return result;
+    };
+    std::string out;
+    out += "digraph RenderGraph {\n";
+    out += "  rankdir=LR;\n";
+    out += "  node [fontname=\"Helvetica\"];\n";
+
+    std::unordered_map<std::string, std::string> resource_ids;
+    for (std::size_t i = 0; i < plan_.resources.size(); ++i) {
+      const ResourcePlan &resource = plan_.resources[i];
+      if (!resource.used) {
+        continue;
+      }
+      const std::string id = std::format("res{}", i);
+      resource_ids.emplace(resource.name, id);
+      out += std::format("  {} [shape=ellipse,label=\"{}\"];\n", id,
+                         escape(std::format("{} ({})", resource.name, KindName(resource.kind))));
+    }
+
+    std::unordered_map<std::string, std::string> pass_ids;
+    for (std::size_t i = 0; i < plan_.passes.size(); ++i) {
+      const PassPlan &pass = plan_.passes[i];
+      const std::string id = std::format("p{}", i);
+      pass_ids.emplace(pass.name, id);
+      std::string label = pass.name;
+      if (pass.auto_rendering) {
+        label += "\\n[auto-render]";
+      }
+      if (pass.side_effect) {
+        label += "\\n[side-effect]";
+      }
+      out += std::format("  {} [shape=box,label=\"{}\"];\n", id, escape(label));
+    }
+    for (std::size_t i = 0; i < plan_.eliminated_passes.size(); ++i) {
+      out += std::format("  culled{} [shape=box,style=dashed,label=\"{}\"];\n", i,
+                         escape(plan_.eliminated_passes[i]));
+    }
+
+    for (const PassPlan &pass : plan_.passes) {
+      const auto pass_it = pass_ids.find(pass.name);
+      if (pass_it == pass_ids.end()) {
+        continue;
+      }
+      for (const AccessPlan &access : pass.accesses) {
+        const auto res_it = resource_ids.find(access.resource);
+        if (res_it == resource_ids.end()) {
+          continue;
+        }
+        if (access.read && access.write) {
+          out += std::format("  {} -> {} [label=\"RW\"];\n", pass_it->second, res_it->second);
+        } else if (access.write) {
+          out += std::format("  {} -> {} [label=\"W\"];\n", pass_it->second, res_it->second);
+        } else if (access.read) {
+          out += std::format("  {} -> {} [label=\"R\"];\n", res_it->second, pass_it->second);
+        }
+      }
+    }
+
+    for (const PassDependencyPlan &dependency : plan_.dependencies) {
+      const auto from_it = pass_ids.find(dependency.from);
+      const auto to_it = pass_ids.find(dependency.to);
+      if (from_it == pass_ids.end() || to_it == pass_ids.end()) {
+        continue;
+      }
+      std::string label;
+      if (dependency.data && dependency.order) {
+        label = "data+order";
+      } else if (dependency.data) {
+        label = "data";
+      } else {
+        label = "order";
+      }
+      out += std::format("  {} -> {} [style=dashed,color=\"gray40\",label=\"{}\"];\n",
+                         from_it->second, to_it->second, label);
+    }
+
+    if (!plan_.release_barriers.empty()) {
+      out += "  release [shape=box,style=dashed,label=\"Release\"];\n";
+      for (const BarrierPlan &barrier : plan_.release_barriers) {
+        const auto res_it = resource_ids.find(barrier.resource);
+        if (res_it != resource_ids.end()) {
+          out += std::format("  {} -> release [label=\"layout\"];\n", res_it->second);
+        }
+      }
+    }
+    out += "}\n";
+    return out;
+  }
 };
 
 }  // namespace detail
@@ -1812,7 +3223,16 @@ auto PassContext::Image(ImageHandle image) const -> VkImage {
 
 auto PassContext::ImageView(ImageHandle image) const -> VkImageView {
   const detail::ResourceSlot *slot = impl_ != nullptr ? impl_->FindImageSlot(image) : nullptr;
-  return slot != nullptr ? slot->view : VK_NULL_HANDLE;
+  if (slot == nullptr) {
+    return VK_NULL_HANDLE;
+  }
+  if (impl_ != nullptr) {
+    const auto it = impl_->active_image_views_.find(image.index);
+    if (it != impl_->active_image_views_.end()) {
+      return it->second;
+    }
+  }
+  return slot->view;
 }
 
 auto PassContext::ImageDesc(ImageHandle image) const -> const vkw::RenderImageDesc & {
@@ -1830,6 +3250,14 @@ auto PassContext::Buffer(BufferHandle buffer) const -> VkBuffer {
   return slot != nullptr ? slot->buffer : VK_NULL_HANDLE;
 }
 
+auto PassContext::BufferView(BufferHandle buffer) const -> VkBufferView {
+  if (impl_ == nullptr) {
+    return VK_NULL_HANDLE;
+  }
+  const auto it = impl_->active_buffer_views_.find(buffer.index);
+  return it != impl_->active_buffer_views_.end() ? it->second : VK_NULL_HANDLE;
+}
+
 auto PassContext::BufferAddress(BufferHandle buffer) const -> VkDeviceAddress {
   const detail::ResourceSlot *slot = impl_ != nullptr ? impl_->FindBufferSlot(buffer) : nullptr;
   return slot != nullptr ? slot->address : 0;
@@ -1845,40 +3273,43 @@ PassBuilder::PassBuilder(detail::RenderGraphImpl &impl, std::uint32_t pass_index
 
 auto PassBuilder::Read(ImageHandle image, ImageAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::Read, ResourceKind::Image, image.index,
-                image.generation, access.stage, access.access, access.layout, access.range);
+                image.generation, access.stage, access.access, access.layout, access.range,
+                access.view, {});
   return *this;
 }
 
 auto PassBuilder::Write(ImageHandle image, ImageAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::Write, ResourceKind::Image, image.index,
-                image.generation, access.stage, access.access, access.layout, access.range);
+                image.generation, access.stage, access.access, access.layout, access.range,
+                access.view, {});
   return *this;
 }
 
 auto PassBuilder::ReadWrite(ImageHandle image, ImageAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::ReadWrite, ResourceKind::Image, image.index,
-                image.generation, access.stage, access.access, access.layout, access.range);
+                image.generation, access.stage, access.access, access.layout, access.range,
+                access.view, {});
   return *this;
 }
 
 auto PassBuilder::Read(BufferHandle buffer, BufferAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::Read, ResourceKind::Buffer, buffer.index,
                 buffer.generation, access.stage, access.access, VK_IMAGE_LAYOUT_UNDEFINED,
-                SubresourceRange{});
+                SubresourceRange{}, {}, access.view);
   return *this;
 }
 
 auto PassBuilder::Write(BufferHandle buffer, BufferAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::Write, ResourceKind::Buffer, buffer.index,
                 buffer.generation, access.stage, access.access, VK_IMAGE_LAYOUT_UNDEFINED,
-                SubresourceRange{});
+                SubresourceRange{}, {}, access.view);
   return *this;
 }
 
 auto PassBuilder::ReadWrite(BufferHandle buffer, BufferAccess access) -> PassBuilder & {
   impl_->AddUse(pass_index_, detail::UseMode::ReadWrite, ResourceKind::Buffer, buffer.index,
                 buffer.generation, access.stage, access.access, VK_IMAGE_LAYOUT_UNDEFINED,
-                SubresourceRange{});
+                SubresourceRange{}, {}, access.view);
   return *this;
 }
 
@@ -1903,11 +3334,69 @@ auto PassBuilder::SideEffect() -> PassBuilder & {
   return *this;
 }
 
+auto PassBuilder::Queue(std::uint32_t queue_index) -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    impl_->passes_[pass_index_].queue_index = queue_index;
+  }
+  return *this;
+}
+
+auto PassBuilder::ColorTarget(ImageHandle image, ColorTargetDesc desc) -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    impl_->passes_[pass_index_].render.colors.push_back(
+        detail::ColorTargetDecl{image, std::move(desc)});
+  }
+  return *this;
+}
+
+auto PassBuilder::DepthStencilTarget(ImageHandle image, DepthStencilTargetDesc desc)
+    -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    auto &render = impl_->passes_[pass_index_].render;
+    render.has_depth = true;
+    render.depth = detail::DepthTargetDecl{image, std::move(desc)};
+  }
+  return *this;
+}
+
+auto PassBuilder::RenderArea(VkRect2D area) -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    auto &render = impl_->passes_[pass_index_].render;
+    render.has_render_area = true;
+    render.render_area = area;
+  }
+  return *this;
+}
+
+auto PassBuilder::CustomRendering() -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    impl_->passes_[pass_index_].render.custom_rendering = true;
+  }
+  return *this;
+}
+
+auto PassBuilder::CustomViewportScissor() -> PassBuilder & {
+  if (impl_ != nullptr && pass_index_ < impl_->passes_.size()) {
+    impl_->passes_[pass_index_].render.auto_viewport_scissor = false;
+  }
+  return *this;
+}
+
 RenderGraph::RenderGraph() : impl_(std::make_unique<detail::RenderGraphImpl>()) {}
 
 RenderGraph::~RenderGraph() = default;
 
-void RenderGraph::BeginFrame() { impl_->BeginFrame(); }
+void RenderGraph::BeginFrame() {
+  const std::uint64_t next = impl_->current_frame_ + 1;
+  impl_->BeginFrameInternal(next, next - 1);
+}
+
+void RenderGraph::BeginFrame(std::uint64_t completed_frame_index) {
+  const std::uint64_t next = impl_->current_frame_ + 1;
+  impl_->BeginFrameInternal(next, std::min(completed_frame_index, next - 1));
+}
+
+auto RenderGraph::FrameIndex() const -> std::uint64_t { return impl_->current_frame_; }
 
 auto RenderGraph::ImportImage(RenderImageDesc desc, VkImage image, VkImageView view,
                               VkImageLayout initial_layout) -> ImageHandle {
@@ -1957,6 +3446,7 @@ void RenderGraph::UpdateImage(ImageHandle image, RenderImageDesc desc, VkImage h
   slot->view = view;
   slot->initial_layout = initial_layout;
   slot->effective_image_usage = slot->image_desc.usage;
+  slot->effective_image_flags = slot->image_desc.flags;
   detail::InitSlotState(*slot);
 }
 
@@ -2053,16 +3543,193 @@ void RenderGraph::ReleaseImage(ImageHandle image, VkImageLayout final_layout) {
   impl_->releases_.push_back(detail::ReleaseDecl{image, final_layout});
 }
 
+void RenderGraph::SetFinalLayout(ImageHandle image, VkImageLayout final_layout) {
+  if (!impl_->CanEdit()) {
+    return;
+  }
+  detail::ResourceSlot *slot = impl_->FindImageSlot(image);
+  if (slot == nullptr) {
+    impl_->error_ = "SetFinalLayout: unknown or stale image handle";
+    return;
+  }
+  if (final_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+    impl_->error_ = "SetFinalLayout: final layout must not be UNDEFINED";
+    return;
+  }
+  slot->has_final_layout = true;
+  slot->final_layout = final_layout;
+}
+
+void RenderGraph::AddClearColorPass(std::string_view name, ImageHandle image,
+                                    VkClearColorValue color, SubresourceRange range) {
+  AddPass(name, [image, color, range](PassBuilder &pass) {
+    pass.Write(image, ImageAccess{.stage = stage::kClear,
+                                  .access = access::kTransferWrite,
+                                  .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  .range = range});
+    pass.Record([image, color, range](PassContext &ctx) {
+      const VkImage vk_image = ctx.Image(image);
+      if (vk_image == VK_NULL_HANDLE) {
+        return;
+      }
+      const VkImageSubresourceRange vk_range =
+          detail::ResolveImageSubresourceRange(ctx.ImageDesc(image), range);
+      ctx.Device()->vkCmdClearColorImage(ctx.Cmd(), vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         &color, 1, &vk_range);
+    });
+  });
+}
+
+void RenderGraph::AddClearDepthStencilPass(std::string_view name, ImageHandle image,
+                                           VkClearDepthStencilValue value,
+                                           VkImageAspectFlags aspects, SubresourceRange range) {
+  AddPass(name, [image, value, aspects, range](PassBuilder &pass) {
+    pass.Write(image, ImageAccess{.stage = stage::kClear,
+                                  .access = access::kTransferWrite,
+                                  .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  .range = range});
+    pass.Record([image, value, aspects, range](PassContext &ctx) {
+      const VkImage vk_image = ctx.Image(image);
+      if (vk_image == VK_NULL_HANDLE) {
+        return;
+      }
+      const VkImageSubresourceRange vk_range =
+          detail::ResolveImageSubresourceRange(ctx.ImageDesc(image), range, aspects);
+      ctx.Device()->vkCmdClearDepthStencilImage(
+          ctx.Cmd(), vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &vk_range);
+    });
+  });
+}
+
+void RenderGraph::AddCopyImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                                   std::span<const VkImageCopy> regions) {
+  std::vector<VkImageCopy> copies(regions.begin(), regions.end());
+  AddPass(name, [src, dst, copies = std::move(copies)](PassBuilder &pass) {
+    pass.Read(src, ImageAccess{.stage = stage::kCopy,
+                               .access = access::kTransferRead,
+                               .layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL});
+    pass.Write(dst, ImageAccess{.stage = stage::kCopy,
+                                .access = access::kTransferWrite,
+                                .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+    pass.Record([src, dst, copies](PassContext &ctx) {
+      const VkImage src_image = ctx.Image(src);
+      const VkImage dst_image = ctx.Image(dst);
+      if (src_image == VK_NULL_HANDLE || dst_image == VK_NULL_HANDLE || copies.empty()) {
+        return;
+      }
+      ctx.Device()->vkCmdCopyImage(ctx.Cmd(), src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   static_cast<std::uint32_t>(copies.size()), copies.data());
+    });
+  });
+}
+
+void RenderGraph::AddCopyImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                                   const VkImageCopy &region) {
+  AddCopyImagePass(name, src, dst, std::span(&region, 1));
+}
+
+void RenderGraph::AddCopyBufferPass(std::string_view name, BufferHandle src, BufferHandle dst,
+                                    std::span<const VkBufferCopy> regions) {
+  std::vector<VkBufferCopy> copies(regions.begin(), regions.end());
+  AddPass(name, [src, dst, copies = std::move(copies)](PassBuilder &pass) {
+    pass.Read(src, BufferAccess{.stage = stage::kCopy, .access = access::kTransferRead});
+    pass.Write(dst, BufferAccess{.stage = stage::kCopy, .access = access::kTransferWrite});
+    pass.Record([src, dst, copies](PassContext &ctx) {
+      const VkBuffer src_buffer = ctx.Buffer(src);
+      const VkBuffer dst_buffer = ctx.Buffer(dst);
+      if (src_buffer == VK_NULL_HANDLE || dst_buffer == VK_NULL_HANDLE || copies.empty()) {
+        return;
+      }
+      ctx.Device()->vkCmdCopyBuffer(ctx.Cmd(), src_buffer, dst_buffer,
+                                    static_cast<std::uint32_t>(copies.size()), copies.data());
+    });
+  });
+}
+
+void RenderGraph::AddCopyImageToBufferPass(std::string_view name, ImageHandle src, BufferHandle dst,
+                                           std::span<const VkBufferImageCopy> regions) {
+  std::vector<VkBufferImageCopy> copies(regions.begin(), regions.end());
+  AddPass(name, [src, dst, copies = std::move(copies)](PassBuilder &pass) {
+    pass.Read(src, ImageAccess{.stage = stage::kCopy,
+                               .access = access::kTransferRead,
+                               .layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL});
+    pass.Write(dst, BufferAccess{.stage = stage::kCopy, .access = access::kTransferWrite});
+    pass.Record([src, dst, copies](PassContext &ctx) {
+      const VkImage src_image = ctx.Image(src);
+      const VkBuffer dst_buffer = ctx.Buffer(dst);
+      if (src_image == VK_NULL_HANDLE || dst_buffer == VK_NULL_HANDLE || copies.empty()) {
+        return;
+      }
+      ctx.Device()->vkCmdCopyImageToBuffer(
+          ctx.Cmd(), src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buffer,
+          static_cast<std::uint32_t>(copies.size()), copies.data());
+    });
+  });
+}
+
+void RenderGraph::AddCopyBufferToImagePass(std::string_view name, BufferHandle src, ImageHandle dst,
+                                           std::span<const VkBufferImageCopy> regions) {
+  std::vector<VkBufferImageCopy> copies(regions.begin(), regions.end());
+  AddPass(name, [src, dst, copies = std::move(copies)](PassBuilder &pass) {
+    pass.Read(src, BufferAccess{.stage = stage::kCopy, .access = access::kTransferRead});
+    pass.Write(dst, ImageAccess{.stage = stage::kCopy,
+                                .access = access::kTransferWrite,
+                                .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+    pass.Record([src, dst, copies](PassContext &ctx) {
+      const VkBuffer src_buffer = ctx.Buffer(src);
+      const VkImage dst_image = ctx.Image(dst);
+      if (src_buffer == VK_NULL_HANDLE || dst_image == VK_NULL_HANDLE || copies.empty()) {
+        return;
+      }
+      ctx.Device()->vkCmdCopyBufferToImage(
+          ctx.Cmd(), src_buffer, dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          static_cast<std::uint32_t>(copies.size()), copies.data());
+    });
+  });
+}
+
+void RenderGraph::AddResolveImagePass(std::string_view name, ImageHandle src, ImageHandle dst,
+                                      std::span<const VkImageResolve> regions) {
+  std::vector<VkImageResolve> resolves(regions.begin(), regions.end());
+  AddPass(name, [src, dst, resolves = std::move(resolves)](PassBuilder &pass) {
+    pass.Read(src, ImageAccess{.stage = stage::kCopy,
+                               .access = access::kTransferRead,
+                               .layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL});
+    pass.Write(dst, ImageAccess{.stage = stage::kCopy,
+                                .access = access::kTransferWrite,
+                                .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+    pass.Record([src, dst, resolves](PassContext &ctx) {
+      const VkImage src_image = ctx.Image(src);
+      const VkImage dst_image = ctx.Image(dst);
+      if (src_image == VK_NULL_HANDLE || dst_image == VK_NULL_HANDLE || resolves.empty()) {
+        return;
+      }
+      ctx.Device()->vkCmdResolveImage(ctx.Cmd(), src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      static_cast<std::uint32_t>(resolves.size()), resolves.data());
+    });
+  });
+}
+
 auto RenderGraph::Compile(const CompileOptions &options) -> bool { return impl_->Compile(options); }
 
 auto RenderGraph::Record(VkCommandBuffer cmd, const vkw::Device &device, vkw::Allocator *allocator,
                          const RecordOptions &options) -> bool {
-  return impl_->Record(cmd, device, allocator, options);
+  return impl_->RecordInternal(std::span(&cmd, 1), false, device, allocator, options);
+}
+
+auto RenderGraph::RecordBatches(std::span<const VkCommandBuffer> command_buffers,
+                                const vkw::Device &device, vkw::Allocator *allocator,
+                                const RecordOptions &options) -> bool {
+  return impl_->RecordInternal(command_buffers, true, device, allocator, options);
 }
 
 auto RenderGraph::Plan() const -> const GraphPlan & { return impl_->plan_; }
 
 auto RenderGraph::Dump() const -> std::string { return impl_->Dump(); }
+
+auto RenderGraph::DumpDot() const -> std::string { return impl_->DumpDot(); }
 
 auto RenderGraph::LastError() const -> std::string_view { return impl_->error_; }
 
