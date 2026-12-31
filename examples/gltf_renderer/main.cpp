@@ -28,7 +28,6 @@
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Descriptors.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/FrameSync.hpp"
@@ -258,7 +257,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
          vkw::example::FpsCamera &fps_camera, bool use_fps_camera, int max_frames) -> bool {
   if (!dev.DescriptorIndexingSupported()) {
-    vkw::ReportError(dev, "gltf_renderer: device lacks descriptor indexing support for bindless");
+    std::fprintf(stderr, "gltf_renderer: device lacks descriptor indexing support for bindless\n");
     return false;
   }
 
@@ -1166,7 +1165,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
       continue;
     }
     if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
-      vkw::ReportError(dev, "acquire next image failed ({})", vkw::VkResultName(acquire_result));
+      std::fprintf(stderr, "acquire next image failed (%s)\n", vkw::VkResultName(acquire_result));
       ok = false;
       break;
     }

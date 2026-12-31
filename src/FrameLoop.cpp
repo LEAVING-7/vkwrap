@@ -2,12 +2,14 @@
 
 #include <array>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 
 #include <volk.h>
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
 
 FrameLoop::~FrameLoop() { Shutdown(); }
 

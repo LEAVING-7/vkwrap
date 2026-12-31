@@ -51,13 +51,13 @@ auto main() -> int {
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                                      | VK_IMAGE_USAGE_SAMPLED_BIT));
   if (!output_image) {
-    vkw::ReportError(device, "failed to create output image");
+    std::fprintf(stderr, "failed to create output image\n");
     return 1;
   }
   vkw::ImageView output_view = allocator.CreateImageView(
       vkw::MakeImageViewCreateInfo2D(output_image.Handle(), kFormat, VK_IMAGE_ASPECT_COLOR_BIT));
   if (!output_view) {
-    vkw::ReportError(device, "failed to create output image view");
+    std::fprintf(stderr, "failed to create output image view\n");
     return 1;
   }
   vkw::Buffer readback = allocator.CreateBuffer(vkw::BufferDesc{
@@ -68,7 +68,7 @@ auto main() -> int {
                | static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_MAPPED_BIT),
   });
   if (!readback) {
-    vkw::ReportError(device, "failed to create readback buffer");
+    std::fprintf(stderr, "failed to create readback buffer\n");
     return 1;
   }
 
@@ -186,12 +186,12 @@ auto main() -> int {
   }
 
   if (!readback.Invalidate()) {
-    vkw::ReportError(device, "failed to invalidate readback buffer");
+    std::fprintf(stderr, "failed to invalidate readback buffer\n");
     return 1;
   }
   const auto *pixels = static_cast<const std::uint8_t *>(readback.Mapped());
   if (pixels == nullptr) {
-    vkw::ReportError(device, "readback buffer is not mapped");
+    std::fprintf(stderr, "readback buffer is not mapped\n");
     return 1;
   }
   std::printf("readback pixel[0] RGBA: (%u, %u, %u, %u)\n", static_cast<unsigned>(pixels[0]),
@@ -202,8 +202,8 @@ auto main() -> int {
   for (std::size_t i = 0; i < kExpected.size(); ++i) {
     if (static_cast<int>(pixels[i]) < kExpected[i] - 2
         || static_cast<int>(pixels[i]) > kExpected[i] + 2) {
-      vkw::ReportError(device, "unexpected clear color at channel {}: got {}, expected ~{}", i,
-                       static_cast<int>(pixels[i]), kExpected[i]);
+      std::fprintf(stderr, "unexpected clear color at channel %zu: got %d, expected ~%d\n", i,
+                   static_cast<int>(pixels[i]), kExpected[i]);
       return 1;
     }
   }

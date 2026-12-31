@@ -2,10 +2,8 @@
 
 #include <array>
 #include <cstdint>
-#include <format>
 #include <span>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "vkw/Instance.hpp"
@@ -258,23 +256,5 @@ class Device final {
   std::vector<SelectionRange> selection_ranges_;
   std::vector<QueueInfo> queues_;
 };
-
-// Formats an error / warning and submits it directly to the owning instance's
-// diagnostic sink. Invalid devices are ignored.
-template <typename... Args>
-void ReportError(const Device &dev, std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  detail::SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr,
-                             VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
-
-template <typename... Args>
-void ReportWarning(const Device &dev, std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  detail::SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr,
-                             VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
 
 }  // namespace vkw

@@ -7,12 +7,15 @@
 #include <utility>
 #include <vector>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
+
 namespace {
 
 auto FillVmaVulkanFunctions(const ::vkw::Device &dev, VmaVulkanFunctions &functions) -> void {

@@ -6,13 +6,16 @@
 #include <limits>
 #include <vector>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Enumerate.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
+
 namespace {
 
 constexpr std::uint32_t kPreferredImageCount = 3;

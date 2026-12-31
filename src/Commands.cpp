@@ -3,10 +3,12 @@
 #include <span>
 #include <utility>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Assert.hpp"
-#include "vkw/DebugUtils.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
 
 CommandPool::~CommandPool() { Shutdown(); }
 

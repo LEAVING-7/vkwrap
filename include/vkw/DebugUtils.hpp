@@ -2,10 +2,7 @@
 
 #include <array>
 #include <cstdint>
-#include <format>
-#include <string>
 #include <type_traits>
-#include <utility>
 
 #include <volk.h>
 
@@ -107,33 +104,6 @@ struct DiagnosticSink {
   Callback callback = nullptr;
   void *user_data = nullptr;
 };
-
-namespace detail {
-
-// Internal: routes one message to the instance's DiagnosticSink callback. The
-// message is dropped when `inst` is null or no callback is registered.
-// `message` must be null-terminated.
-void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
-
-}  // namespace detail
-
-// Formats an error / warning and submits it directly to the diagnostic sink.
-// Public reporting always requires an instance/device context; contextless
-// reporting is framework-internal only. Device overloads live in Device.hpp.
-template <typename... Args>
-void ReportError(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  detail::SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
-
-template <typename... Args>
-void ReportWarning(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  detail::SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
 
 // Names a Vulkan object for debuggers / validation messages. No-op when the
 // VK_EXT_debug_utils functions are unavailable. `name` must be null-terminated

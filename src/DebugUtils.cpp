@@ -1,5 +1,6 @@
 #include "vkw/DebugUtils.hpp"
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Instance.hpp"
 
