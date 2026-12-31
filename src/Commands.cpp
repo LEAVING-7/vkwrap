@@ -69,7 +69,6 @@ auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &poo
   VKW_ASSERT(cmd != VK_NULL_HANDLE);
   VKW_ASSERT(fence != VK_NULL_HANDLE);
   if (queue.queue == VK_NULL_HANDLE) {
-    ReportError(dev, "ImmediateSubmit: no queue supplied");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 
@@ -96,6 +95,8 @@ auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &poo
     if (result != VK_SUCCESS) {
       ReportError(dev, "ImmediateSubmit vkWaitForFences failed ({})", VkResultName(result));
     }
+  } else {
+    ReportError(dev, "ImmediateSubmit vkQueueSubmit2 failed ({})", VkResultName(result));
   }
   if (result != VK_SUCCESS) {
     static_cast<void>(dev->vkResetCommandBuffer(cmd, 0));

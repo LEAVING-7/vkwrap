@@ -42,7 +42,7 @@ struct InstanceCreateInfo {
   std::span<const LayerSetting> layer_settings;
   // Optional application diagnostics outlet (framework errors/warnings with
   // an instance/device context, plus forwarded debug-messenger messages).
-  // Null callback keeps the default debug-utils/stderr routing.
+  // Null callback drops diagnostics routed through the sink.
   DiagnosticSink diagnostic_sink;
 };
 

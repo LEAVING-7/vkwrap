@@ -24,7 +24,6 @@ auto TimestampQueryPool::Init(const Device &device, std::uint32_t query_count) -
   };
   const VkResult result = device->vkCreateQueryPool(device.Handle(), &info, nullptr, &pool_);
   if (result != VK_SUCCESS) {
-    ReportError(device, "failed to create timestamp query pool ({})", VkResultName(result));
     device_ = nullptr;
     query_count_ = 0;
     period_ns_ = 0.0F;

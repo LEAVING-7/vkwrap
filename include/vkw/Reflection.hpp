@@ -70,8 +70,8 @@ class SpirvReflection final {
   // model matches `stage`, and merges its descriptor bindings, push constant
   // blocks, vertex inputs (vertex stage only), and specialization constants
   // with previously added stages. `name` and `default_value` fields in the
-  // reflected results point into reflection-owned storage. On failure an error
-  // is reported and the reflected state is left unchanged.
+  // reflected results point into reflection-owned storage. On failure the
+  // reflected state is left unchanged.
   auto AddStage(VkShaderStageFlagBits stage, std::span<const std::uint32_t> spirv,
                 const char *entry_point = "main") -> bool;
 
@@ -158,14 +158,14 @@ class SpirvReflection final {
 
   // Checks that `bindings` provide every descriptor required in `set` with a
   // compatible type, count, and shader stage flags. Extra layout bindings are
-  // allowed. Missing or incompatible resources are reported and return false.
+  // allowed. Missing or incompatible resources return false.
   auto ValidateDescriptorSetBindings(std::uint32_t set,
                                      std::span<const VkDescriptorSetLayoutBinding> bindings) const
       -> bool;
 
   // Checks that `ranges` cover every reflected push constant block for its
   // stage and contain no overlapping stage flags. Extra valid ranges are
-  // allowed. Issues are reported and return false.
+  // allowed. Issues return false.
   auto ValidatePushConstantRanges(std::span<const VkPushConstantRange> ranges) const -> bool;
 
   // Validates descriptor set layouts indexed by set number and push constant

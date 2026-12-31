@@ -82,7 +82,6 @@ auto FrameLoop::EnsureSwapchain(const Device &device, VkSurfaceKHR surface, VkEx
 auto FrameLoop::BeginFrame(const Device &device, FrameContext &out) -> FrameBeginResult {
   const std::uint32_t slot = swapchain_.FrameResourceIndex();
   if (slot >= command_buffers_.size()) {
-    ReportError(device, "frame slot {} has no command buffer", slot);
     return FrameBeginResult::kFailure;
   }
   const std::uint64_t value = frame_sync_.BeginFrame(slot);
@@ -134,9 +133,11 @@ auto FrameLoop::EndFrame(const Device &device, const FrameContext &frame,
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
       .commandBuffer = frame.cmd,
   };
-  if (frame_sync_.Submit(frame.slot, frame.timeline_value, device.GraphicsQueue(), waits,
-                         std::span(&cmd_info, 1), std::span(&render_done_info, 1))
-      != VK_SUCCESS) {
+  if (const VkResult submit =
+          frame_sync_.Submit(frame.slot, frame.timeline_value, device.GraphicsQueue(), waits,
+                             std::span(&cmd_info, 1), std::span(&render_done_info, 1));
+      submit != VK_SUCCESS) {
+    ReportError(device, "submit failed ({})", VkResultName(submit));
     return FramePresentResult::kFailure;
   }
   last_submitted_ = frame.timeline_value;

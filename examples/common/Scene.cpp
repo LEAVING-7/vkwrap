@@ -4,6 +4,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -26,6 +27,20 @@
 namespace vkw::example {
 
 namespace {
+
+// The glTF loader runs before any Vulkan instance/device exists, so it logs
+// through C stdio instead of the framework's context-bound diagnostics.
+template <typename... Args>
+void ReportSceneError(std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  std::fprintf(stderr, "%s\n", message.c_str());
+}
+
+template <typename... Args>
+void ReportSceneWarning(std::format_string<Args...> fmt, Args &&...args) {
+  const auto message = std::format(fmt, std::forward<Args>(args)...);
+  std::fprintf(stderr, "%s\n", message.c_str());
+}
 
 struct CgltfDeleter {
   void operator()(cgltf_data *data) const {
@@ -78,8 +93,8 @@ auto ReadAccessorFloats(const cgltf_accessor *accessor, std::size_t components,
 auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base_dir,
                  const cgltf_image &image, SceneTexture &out) -> bool {
   if (image.buffer_view == nullptr && image.uri == nullptr) {
-    ReportError("Scene: image '{}' has neither uri nor bufferView",
-                image.name != nullptr ? image.name : "<unnamed>");
+    ReportSceneError("Scene: image '{}' has neither uri nor bufferView",
+                     image.name != nullptr ? image.name : "<unnamed>");
     return false;
   }
 
@@ -90,8 +105,8 @@ auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base
   if (image.buffer_view != nullptr) {
     const auto *bytes = static_cast<const stbi_uc *>(cgltf_buffer_view_data(image.buffer_view));
     if (bytes == nullptr) {
-      ReportError("Scene: image '{}' buffer view has no data",
-                  image.name != nullptr ? image.name : "<unnamed>");
+      ReportSceneError("Scene: image '{}' buffer view has no data",
+                       image.name != nullptr ? image.name : "<unnamed>");
       return false;
     }
     pixels = stbi_load_from_memory(bytes, static_cast<int>(image.buffer_view->size), &width,
@@ -99,8 +114,8 @@ auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base
   } else if (std::strncmp(image.uri, "data:", 5) == 0) {
     const char *comma = std::strchr(image.uri, ',');
     if (comma == nullptr) {
-      ReportError("Scene: malformed data URI in image '{}'",
-                  image.name != nullptr ? image.name : "<unnamed>");
+      ReportSceneError("Scene: malformed data URI in image '{}'",
+                       image.name != nullptr ? image.name : "<unnamed>");
       return false;
     }
     const char *payload = comma + 1;
@@ -109,8 +124,8 @@ auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base
     void *decoded = nullptr;
     if (cgltf_load_buffer_base64(&options, decoded_capacity, payload, &decoded)
         != cgltf_result_success) {
-      ReportError("Scene: failed to decode base64 image '{}'",
-                  image.name != nullptr ? image.name : "<unnamed>");
+      ReportSceneError("Scene: failed to decode base64 image '{}'",
+                       image.name != nullptr ? image.name : "<unnamed>");
       return false;
     }
     pixels =
@@ -126,9 +141,9 @@ auto DecodeImage(const cgltf_options &options, const std::filesystem::path &base
   }
 
   if (pixels == nullptr) {
-    ReportError("Scene: failed to decode image '{}': {}",
-                image.name != nullptr ? image.name : "<unnamed>",
-                stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown error");
+    ReportSceneError("Scene: failed to decode image '{}': {}",
+                     image.name != nullptr ? image.name : "<unnamed>",
+                     stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown error");
     return false;
   }
 
@@ -211,7 +226,7 @@ void Scene::Clear() {
 auto Scene::Load(const std::filesystem::path &path) -> bool {
   Clear();
   if (path.empty()) {
-    ReportError("Scene: empty model path");
+    ReportSceneError("Scene: empty model path");
     return false;
   }
 
@@ -220,8 +235,8 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
   cgltf_data *raw_data = nullptr;
   const cgltf_result parse_result = cgltf_parse_file(&options, path_string.c_str(), &raw_data);
   if (parse_result != cgltf_result_success) {
-    ReportError("Scene: failed to parse '{}' (cgltf error {})", path_string,
-                static_cast<int>(parse_result));
+    ReportSceneError("Scene: failed to parse '{}' (cgltf error {})", path_string,
+                     static_cast<int>(parse_result));
     return false;
   }
   const std::unique_ptr<cgltf_data, CgltfDeleter> data(raw_data);
@@ -229,8 +244,8 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
   if (const cgltf_result buffer_result =
           cgltf_load_buffers(&options, data.get(), path_string.c_str());
       buffer_result != cgltf_result_success) {
-    ReportError("Scene: failed to load buffers for '{}' (cgltf error {})", path_string,
-                static_cast<int>(buffer_result));
+    ReportSceneError("Scene: failed to load buffers for '{}' (cgltf error {})", path_string,
+                     static_cast<int>(buffer_result));
     return false;
   }
 
@@ -349,22 +364,22 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
          ++primitive_index) {
       const cgltf_primitive &primitive = mesh.primitives[primitive_index];
       if (primitive.type != cgltf_primitive_type_triangles) {
-        ReportWarning("Scene: skipping non-triangle primitive in mesh '{}'",
-                      mesh.name != nullptr ? mesh.name : "<unnamed>");
+        ReportSceneWarning("Scene: skipping non-triangle primitive in mesh '{}'",
+                           mesh.name != nullptr ? mesh.name : "<unnamed>");
         continue;
       }
       const cgltf_accessor *position_accessor =
           cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
       if (position_accessor == nullptr || position_accessor->count == 0) {
-        ReportWarning("Scene: skipping primitive without positions in mesh '{}'",
-                      mesh.name != nullptr ? mesh.name : "<unnamed>");
+        ReportSceneWarning("Scene: skipping primitive without positions in mesh '{}'",
+                           mesh.name != nullptr ? mesh.name : "<unnamed>");
         continue;
       }
 
       std::vector<float> positions;
       if (!ReadAccessorFloats(position_accessor, 3, positions)) {
-        ReportWarning("Scene: failed to read positions in mesh '{}'",
-                      mesh.name != nullptr ? mesh.name : "<unnamed>");
+        ReportSceneWarning("Scene: failed to read positions in mesh '{}'",
+                           mesh.name != nullptr ? mesh.name : "<unnamed>");
         continue;
       }
       const std::size_t vertex_count = static_cast<std::size_t>(position_accessor->count);
@@ -389,8 +404,8 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
             cgltf_accessor_unpack_indices(primitive.indices, indices.data(), sizeof(std::uint32_t),
                                           static_cast<cgltf_size>(indices.size()));
         if (unpacked != indices.size()) {
-          ReportWarning("Scene: failed to read indices in mesh '{}'",
-                        mesh.name != nullptr ? mesh.name : "<unnamed>");
+          ReportSceneWarning("Scene: failed to read indices in mesh '{}'",
+                             mesh.name != nullptr ? mesh.name : "<unnamed>");
           continue;
         }
       } else {
@@ -400,8 +415,8 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
         }
       }
       if (indices.empty() || indices.size() % 3 != 0) {
-        ReportWarning("Scene: skipping malformed triangle primitive in mesh '{}'",
-                      mesh.name != nullptr ? mesh.name : "<unnamed>");
+        ReportSceneWarning("Scene: skipping malformed triangle primitive in mesh '{}'",
+                           mesh.name != nullptr ? mesh.name : "<unnamed>");
         continue;
       }
 
@@ -541,8 +556,9 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
         float *pixels =
             stbi_loadf(env_path_string.c_str(), &env_width, &env_height, &env_channels, 4);
         if (pixels == nullptr) {
-          ReportWarning("Scene: failed to load environment map '{}': {}", env_path_string,
-                        stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown error");
+          ReportSceneWarning(
+              "Scene: failed to load environment map '{}': {}", env_path_string,
+              stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown error");
         } else {
           environment_width_ = static_cast<std::uint32_t>(env_width);
           environment_height_ = static_cast<std::uint32_t>(env_height);
@@ -564,7 +580,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
   }
 
   if (vertices_.empty() || indices_.empty()) {
-    ReportError("Scene: '{}' contains no renderable triangle geometry", path_string);
+    ReportSceneError("Scene: '{}' contains no renderable triangle geometry", path_string);
     return fail();
   }
   if (!has_bounds) {
@@ -576,7 +592,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
 auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene) -> VkResult {
   Shutdown();
   if (scene.Empty()) {
-    ReportError("GpuScene: scene has no geometry");
+    ReportError(dev, "GpuScene: scene has no geometry");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 

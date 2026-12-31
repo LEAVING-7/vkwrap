@@ -258,7 +258,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
          const vkw::example::GpuScene &gpu_scene, vkw::example::ArcballCamera &camera,
          vkw::example::FpsCamera &fps_camera, bool use_fps_camera, int max_frames) -> bool {
   if (!dev.DescriptorIndexingSupported()) {
-    vkw::ReportError("gltf_renderer: device lacks descriptor indexing support for bindless");
+    vkw::ReportError(dev, "gltf_renderer: device lacks descriptor indexing support for bindless");
     return false;
   }
 
@@ -1166,7 +1166,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
       continue;
     }
     if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
-      vkw::ReportError("acquire next image failed ({})", vkw::VkResultName(acquire_result));
+      vkw::ReportError(dev, "acquire next image failed ({})", vkw::VkResultName(acquire_result));
       ok = false;
       break;
     }

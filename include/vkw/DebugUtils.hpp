@@ -108,30 +108,23 @@ struct DiagnosticSink {
   void *user_data = nullptr;
 };
 
-// Routes one message to the instance's DiagnosticSink callback. A null
-// `inst`, or an instance without a callback, drops the message.
-// `message` must be null-terminated.
-void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+// Routes one message to the instance's DiagnosticSink callback. The message
+// is dropped when no callback is registered. `message` must be null-terminated.
+void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
-// Device convenience: forwards to the owning instance (or the contextless
-// fallback when the device is invalid). Kept as a non-template so that
-// ReportError(dev, ...) leaves Device incomplete at instantiation sites.
+// Device convenience: forwards to the owning instance; an invalid device is
+// ignored. Kept as a non-template so that ReportError(dev, ...) leaves Device
+// incomplete at instantiation sites.
 void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message);
 
-// Formats an error / warning and submits it through SubmitDebugMessage
-// (dropped when no instance/callback is available).
-template <typename... Args>
-void ReportError(std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(nullptr, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
-
+// Formats an error / warning and submits it through SubmitDebugMessage. Public
+// reporting always requires an instance/device context; contextless reporting
+// is framework-internal only.
 template <typename... Args>
 void ReportError(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 
@@ -143,16 +136,9 @@ void ReportError(const Device &dev, std::format_string<Args...> fmt, Args &&...a
 }
 
 template <typename... Args>
-void ReportWarning(std::format_string<Args...> fmt, Args &&...args) {
-  const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(nullptr, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
-                     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
-}
-
-template <typename... Args>
 void ReportWarning(const Instance &inst, std::format_string<Args...> fmt, Args &&...args) {
   const auto message = std::format(fmt, std::forward<Args>(args)...);
-  SubmitDebugMessage(&inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+  SubmitDebugMessage(inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                      VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, message.c_str());
 }
 

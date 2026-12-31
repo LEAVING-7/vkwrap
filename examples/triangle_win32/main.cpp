@@ -117,7 +117,7 @@ auto Run(vkw::Device &dev, VkSurfaceKHR surface, vkw::example::Win32Window &wind
       continue;
     }
     if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
-      vkw::ReportError("acquire next image failed ({})", vkw::VkResultName(acquire_result));
+      vkw::ReportError(dev, "acquire next image failed ({})", vkw::VkResultName(acquire_result));
       ok = false;
       break;
     }

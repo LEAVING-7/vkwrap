@@ -262,10 +262,7 @@ auto DescriptorPool::AllocateImpl(const DescriptorSetLayout &layout,
       .pSetLayouts = &layout_handle,
   };
   VkDescriptorSet set = VK_NULL_HANDLE;
-  if (const VkResult result =
-          dev_->DevTable().vkAllocateDescriptorSets(dev_->Handle(), &info, &set);
-      result != VK_SUCCESS) {
-    ReportError(*dev_, "vkAllocateDescriptorSets failed ({})", VkResultName(result));
+  if (dev_->DevTable().vkAllocateDescriptorSets(dev_->Handle(), &info, &set) != VK_SUCCESS) {
     return {};
   }
   return DescriptorSet(*dev_, pool_, set);

@@ -10,7 +10,6 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Descriptors.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Enum.hpp"
@@ -132,11 +131,7 @@ inline auto QueueSubmit2(const Device &dev, const QueueInfo &queue,
       .signalSemaphoreInfoCount = static_cast<std::uint32_t>(signals.size()),
       .pSignalSemaphoreInfos = signals.empty() ? nullptr : signals.data(),
   };
-  const VkResult result = dev->vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
-  if (result != VK_SUCCESS) {
-    ReportError(dev, "vkQueueSubmit2 failed ({})", VkResultName(result));
-  }
-  return result;
+  return dev->vkQueueSubmit2(queue.queue, 1, &submit_info, fence);
 }
 
 // ---------------------------------------------------------------------------

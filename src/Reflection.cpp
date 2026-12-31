@@ -9,13 +9,12 @@
 #include <vector>
 
 #include "vkw/Assert.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 
 #include <spirv_reflect.h>
-#include <vulkan/vk_enum_string_helper.h>
 
 namespace vkw {
+
 namespace {
 
 constexpr std::uint32_t kInvalidBinding = 0xFFFFFFFFU;
@@ -31,57 +30,6 @@ struct PushConstantStageSpan {
   std::uint32_t offset = 0;
   std::uint32_t end = 0;
 };
-
-auto ReflectResultName(SpvReflectResult result) -> const char * {
-  switch (result) {
-    case SPV_REFLECT_RESULT_SUCCESS:
-      return "SPV_REFLECT_RESULT_SUCCESS";
-    case SPV_REFLECT_RESULT_NOT_READY:
-      return "SPV_REFLECT_RESULT_NOT_READY";
-    case SPV_REFLECT_RESULT_ERROR_PARSE_FAILED:
-      return "SPV_REFLECT_RESULT_ERROR_PARSE_FAILED";
-    case SPV_REFLECT_RESULT_ERROR_ALLOC_FAILED:
-      return "SPV_REFLECT_RESULT_ERROR_ALLOC_FAILED";
-    case SPV_REFLECT_RESULT_ERROR_RANGE_EXCEEDED:
-      return "SPV_REFLECT_RESULT_ERROR_RANGE_EXCEEDED";
-    case SPV_REFLECT_RESULT_ERROR_NULL_POINTER:
-      return "SPV_REFLECT_RESULT_ERROR_NULL_POINTER";
-    case SPV_REFLECT_RESULT_ERROR_INTERNAL_ERROR:
-      return "SPV_REFLECT_RESULT_ERROR_INTERNAL_ERROR";
-    case SPV_REFLECT_RESULT_ERROR_COUNT_MISMATCH:
-      return "SPV_REFLECT_RESULT_ERROR_COUNT_MISMATCH";
-    case SPV_REFLECT_RESULT_ERROR_ELEMENT_NOT_FOUND:
-      return "SPV_REFLECT_RESULT_ERROR_ELEMENT_NOT_FOUND";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_CODE_SIZE:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_CODE_SIZE";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_MAGIC_NUMBER:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_MAGIC_NUMBER";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_UNEXPECTED_EOF:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_UNEXPECTED_EOF";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_ID_REFERENCE:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_ID_REFERENCE";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_SET_NUMBER_OVERFLOW:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_SET_NUMBER_OVERFLOW";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_STORAGE_CLASS:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_STORAGE_CLASS";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_RECURSION:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_RECURSION";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_INSTRUCTION:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_INSTRUCTION";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_UNEXPECTED_BLOCK_DATA:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_UNEXPECTED_BLOCK_DATA";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_BLOCK_MEMBER_REFERENCE:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_BLOCK_MEMBER_REFERENCE";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_ENTRY_POINT:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_ENTRY_POINT";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_EXECUTION_MODE:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_EXECUTION_MODE";
-    case SPV_REFLECT_RESULT_ERROR_SPIRV_MAX_RECURSIVE_EXCEEDED:
-      return "SPV_REFLECT_RESULT_ERROR_SPIRV_MAX_RECURSIVE_EXCEEDED";
-    default:
-      return "SPV_REFLECT_RESULT_UNKNOWN";
-  }
-}
 
 auto IsSupportedDescriptorType(SpvReflectDescriptorType type) -> bool {
   const auto value = static_cast<std::uint32_t>(type);
@@ -267,8 +215,6 @@ auto EnumerateEntryPointBindings(const SpvReflectShaderModule &module, const cha
   SpvReflectResult result =
       spvReflectEnumerateEntryPointDescriptorBindings(&module, entry_point, &count, nullptr);
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointDescriptorBindings failed ({})",
-                ReflectResultName(result));
     return false;
   }
   out.resize(count);
@@ -278,8 +224,6 @@ auto EnumerateEntryPointBindings(const SpvReflectShaderModule &module, const cha
   result =
       spvReflectEnumerateEntryPointDescriptorBindings(&module, entry_point, &count, out.data());
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointDescriptorBindings failed ({})",
-                ReflectResultName(result));
     return false;
   }
   return true;
@@ -291,8 +235,6 @@ auto EnumerateEntryPointPushConstants(const SpvReflectShaderModule &module, cons
   SpvReflectResult result =
       spvReflectEnumerateEntryPointPushConstantBlocks(&module, entry_point, &count, nullptr);
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointPushConstantBlocks failed ({})",
-                ReflectResultName(result));
     return false;
   }
   out.resize(count);
@@ -302,8 +244,6 @@ auto EnumerateEntryPointPushConstants(const SpvReflectShaderModule &module, cons
   result =
       spvReflectEnumerateEntryPointPushConstantBlocks(&module, entry_point, &count, out.data());
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointPushConstantBlocks failed ({})",
-                ReflectResultName(result));
     return false;
   }
   return true;
@@ -316,8 +256,6 @@ auto EnumerateEntryPointInputVariables(const SpvReflectShaderModule &module,
   SpvReflectResult result =
       spvReflectEnumerateEntryPointInputVariables(&module, entry_point, &count, nullptr);
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointInputVariables failed ({})",
-                ReflectResultName(result));
     return false;
   }
   out.resize(count);
@@ -326,8 +264,6 @@ auto EnumerateEntryPointInputVariables(const SpvReflectShaderModule &module,
   }
   result = spvReflectEnumerateEntryPointInputVariables(&module, entry_point, &count, out.data());
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateEntryPointInputVariables failed ({})",
-                ReflectResultName(result));
     return false;
   }
   return true;
@@ -339,8 +275,6 @@ auto EnumerateSpecializationConstants(const SpvReflectShaderModule &module,
   std::uint32_t count = 0;
   SpvReflectResult result = spvReflectEnumerateSpecializationConstants(&module, &count, nullptr);
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateSpecializationConstants failed ({})",
-                ReflectResultName(result));
     return false;
   }
   out.resize(count);
@@ -349,8 +283,6 @@ auto EnumerateSpecializationConstants(const SpvReflectShaderModule &module,
   }
   result = spvReflectEnumerateSpecializationConstants(&module, &count, out.data());
   if (result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("spvReflectEnumerateSpecializationConstants failed ({})",
-                ReflectResultName(result));
     return false;
   }
   return true;
@@ -419,23 +351,16 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
   const SpvReflectResult create_result =
       spvReflectCreateShaderModule(byte_size, spirv.data(), &module.value);
   if (create_result != SPV_REFLECT_RESULT_SUCCESS) {
-    ReportError("SPIR-V reflection failed for stage 0x{:X} ({})", static_cast<unsigned>(stage),
-                ReflectResultName(create_result));
     return false;
   }
 
   const SpvReflectEntryPoint *entry = spvReflectGetEntryPoint(&module.value, entry_point);
   if (entry == nullptr) {
-    ReportError("SPIR-V reflection: entry point '{}' not found for stage 0x{:X}", entry_point,
-                static_cast<unsigned>(stage));
     return false;
   }
   const VkShaderStageFlags reflected_stage = entry->shader_stage;
   const VkShaderStageFlags requested_stage = stage;
   if ((reflected_stage & requested_stage) == 0) {
-    ReportError("SPIR-V reflection: entry point '{}' has stage 0x{:X}, expected 0x{:X}",
-                entry_point, static_cast<unsigned>(reflected_stage),
-                static_cast<unsigned>(requested_stage));
     return false;
   }
 
@@ -450,13 +375,9 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
       continue;
     }
     if (!IsSupportedDescriptorType(raw->descriptor_type)) {
-      ReportError("SPIR-V reflection: unsupported descriptor type {} at set {} binding {}",
-                  static_cast<std::uint32_t>(raw->descriptor_type), raw->set, raw->binding);
       return false;
     }
     if (raw->binding == kInvalidBinding || raw->set >= SPV_REFLECT_MAX_DESCRIPTOR_SETS) {
-      ReportError("SPIR-V reflection: invalid descriptor binding at set {} binding {}", raw->set,
-                  raw->binding);
       return false;
     }
 
@@ -477,11 +398,6 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
       continue;
     }
     if (existing->descriptor_type != incoming.descriptor_type) {
-      ReportError(
-          "SPIR-V reflection: descriptor set {} binding {} type mismatch across stages "
-          "({} vs {})",
-          incoming.set, incoming.binding, string_VkDescriptorType(existing->descriptor_type),
-          string_VkDescriptorType(incoming.descriptor_type));
       return false;
     }
     existing->stage_flags |= incoming.stage_flags;
@@ -539,24 +455,17 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
         continue;
       }
       if (raw->location == kInvalidBinding) {
-        ReportError("SPIR-V reflection: vertex input '{}' has no location",
-                    raw->name != nullptr ? raw->name : "<unnamed>");
         return false;
       }
       const auto format = static_cast<VkFormat>(raw->format);
       const auto byte_size = VertexFormatSize(format);
       if (format == VK_FORMAT_UNDEFINED || byte_size == 0) {
-        ReportError(
-            "SPIR-V reflection: unsupported vertex input format at location {} for stage "
-            "0x{:X}",
-            raw->location, static_cast<unsigned>(requested_stage));
         return false;
       }
       const auto existing = std::find_if(
           next_vertex_inputs.begin(), next_vertex_inputs.end(),
           [&](const ReflectedVertexInput &input) { return input.location == raw->location; });
       if (existing != next_vertex_inputs.end()) {
-        ReportError("SPIR-V reflection: duplicate vertex input location {}", raw->location);
         return false;
       }
       next_vertex_inputs.push_back(ReflectedVertexInput{
@@ -583,8 +492,6 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
     }
     if (raw->type_description == nullptr || raw->default_value == nullptr
         || raw->default_value_size == 0) {
-      ReportError("SPIR-V reflection: unsupported specialization constant '{}'",
-                  raw->name != nullptr ? raw->name : "<unnamed>");
       return false;
     }
     SpecializationConstantType type = SpecializationConstantType::kBool;
@@ -598,8 +505,6 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
                  ? SpecializationConstantType::kInt
                  : SpecializationConstantType::kUint;
     } else {
-      ReportError("SPIR-V reflection: unsupported specialization constant type for '{}'",
-                  raw->name != nullptr ? raw->name : "<unnamed>");
       return false;
     }
     const auto duplicate =
@@ -609,8 +514,6 @@ auto SpirvReflection::AddStage(VkShaderStageFlagBits stage, std::span<const std:
                               && (constant.stage_flags & requested_stage) != 0;
                      });
     if (duplicate != next_specialization_constants.end()) {
-      ReportError("SPIR-V reflection: duplicate specialization constant ID {} for stage 0x{:X}",
-                  raw->constant_id, static_cast<unsigned>(requested_stage));
       return false;
     }
     next_specialization_constants.push_back(ReflectedSpecializationConstant{
@@ -703,14 +606,9 @@ auto SpirvReflection::ValidateVertexInput(
       }
     }
     if (attribute == nullptr) {
-      ReportError("shader reflection: vertex input location {} ({}) is missing from attributes",
-                  required.location, string_VkFormat(required.format));
       return false;
     }
     if (attribute->format != required.format) {
-      ReportError(
-          "shader reflection: vertex input location {} format mismatch (shader {}, layout {})",
-          required.location, string_VkFormat(required.format), string_VkFormat(attribute->format));
       return false;
     }
     const VkVertexInputBindingDescription *binding = nullptr;
@@ -721,22 +619,14 @@ auto SpirvReflection::ValidateVertexInput(
       }
     }
     if (binding == nullptr) {
-      ReportError("shader reflection: vertex input location {} references missing binding {}",
-                  required.location, attribute->binding);
       return false;
     }
     if (binding->stride == 0) {
-      ReportError("shader reflection: vertex binding {} has zero stride", binding->binding);
       return false;
     }
     const std::uint64_t attribute_end =
         static_cast<std::uint64_t>(attribute->offset) + required.byte_size;
     if (attribute_end > binding->stride) {
-      ReportError(
-          "shader reflection: vertex input location {} range [offset={}, size={}) exceeds "
-          "binding {} stride {}",
-          required.location, attribute->offset, required.byte_size, binding->binding,
-          binding->stride);
       return false;
     }
   }
@@ -774,11 +664,9 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
     return true;
   }
   if (specialization->mapEntryCount > 0 && specialization->pMapEntries == nullptr) {
-    ReportError("shader reflection: specialization info has entries but no map entries");
     return false;
   }
   if (specialization->dataSize > 0 && specialization->pData == nullptr) {
-    ReportError("shader reflection: specialization info has dataSize but no data pointer");
     return false;
   }
   const auto entries = specialization->mapEntryCount == 0
@@ -799,17 +687,11 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
     const VkSpecializationMapEntry &entry = entries[i];
     for (std::size_t j = 0; j < i; ++j) {
       if (entries[j].constantID == entry.constantID) {
-        ReportError("shader reflection: duplicate specialization constant ID {} for stage 0x{:X}",
-                    entry.constantID, static_cast<unsigned>(stage));
         return false;
       }
     }
     const std::uint64_t entry_end = static_cast<std::uint64_t>(entry.offset) + entry.size;
     if (entry_end > data.size()) {
-      ReportError(
-          "shader reflection: specialization constant {} range [offset={}, size={}) exceeds "
-          "data size {}",
-          entry.constantID, entry.offset, entry.size, data.size());
       return false;
     }
     const ReflectedSpecializationConstant *found = nullptr;
@@ -821,14 +703,9 @@ auto SpirvReflection::ValidateSpecialization(VkShaderStageFlagBits stage,
       }
     }
     if (found == nullptr) {
-      ReportError("shader reflection: stage 0x{:X} has no specialization constant {}",
-                  static_cast<unsigned>(stage), entry.constantID);
       return false;
     }
     if (entry.size != found->data_size) {
-      ReportError(
-          "shader reflection: specialization constant {} size mismatch (layout {}, shader {})",
-          entry.constantID, entry.size, found->data_size);
       return false;
     }
   }
@@ -843,10 +720,6 @@ auto SpirvReflection::InitDescriptorSetLayout(
   auto bindings = DescriptorSetBindings(set);
   for (const VkDescriptorSetLayoutBinding &binding : bindings) {
     if (binding.descriptorCount == 0) {
-      ReportError(
-          "shader reflection: set {} binding {} is a runtime-sized descriptor array; specify "
-          "descriptorCount explicitly",
-          set, binding.binding);
       out.Reset();
       return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -900,37 +773,19 @@ auto SpirvReflection::ValidateDescriptorSetBindings(
       }
     }
     if (found == nullptr) {
-      ReportError("shader reflection: descriptor set {} binding {} ({}) is missing from layout",
-                  set, required.binding, string_VkDescriptorType(required.descriptor_type));
       return false;
     }
     if (found->descriptorType != required.descriptor_type) {
-      ReportError(
-          "shader reflection: descriptor set {} binding {} type mismatch (shader {}, layout {})",
-          set, required.binding, string_VkDescriptorType(required.descriptor_type),
-          string_VkDescriptorType(found->descriptorType));
       return false;
     }
     if (required.descriptor_count == 0) {
       if (found->descriptorCount == 0) {
-        ReportError(
-            "shader reflection: descriptor set {} binding {} has descriptorCount 0 in layout", set,
-            required.binding);
         return false;
       }
     } else if (found->descriptorCount < required.descriptor_count) {
-      ReportError(
-          "shader reflection: descriptor set {} binding {} descriptorCount {} is smaller than "
-          "shader array size {}",
-          set, required.binding, found->descriptorCount, required.descriptor_count);
       return false;
     }
     if ((found->stageFlags & required.stage_flags) != required.stage_flags) {
-      ReportError(
-          "shader reflection: descriptor set {} binding {} stageFlags 0x{:X} do not include "
-          "required stages 0x{:X}",
-          set, required.binding, static_cast<unsigned>(found->stageFlags),
-          static_cast<unsigned>(required.stage_flags));
       return false;
     }
   }
@@ -944,16 +799,10 @@ auto SpirvReflection::ValidatePushConstantRanges(std::span<const VkPushConstantR
     const VkPushConstantRange &range = ranges[i];
     if (range.stageFlags == 0 || range.size == 0 || (range.offset % 4) != 0
         || (range.size % 4) != 0) {
-      ReportError(
-          "shader reflection: invalid push constant range (stages=0x{:X}, offset={}, "
-          "size={})",
-          static_cast<unsigned>(range.stageFlags), range.offset, range.size);
       return false;
     }
     for (std::size_t j = i + 1; j < ranges.size(); ++j) {
       if ((range.stageFlags & ranges[j].stageFlags) != 0) {
-        ReportError("shader reflection: push constant ranges overlap stage flags 0x{:X}",
-                    static_cast<unsigned>(range.stageFlags & ranges[j].stageFlags));
         return false;
       }
     }
@@ -972,10 +821,6 @@ auto SpirvReflection::ValidatePushConstantRanges(std::span<const VkPushConstantR
       }
     }
     if (!covered) {
-      ReportError(
-          "shader reflection: push constant range [offset={}, size={}) for stage 0x{:X} is not "
-          "covered by layout ranges",
-          required.offset, required.size, static_cast<unsigned>(required.stage_flags));
       return false;
     }
   }
@@ -988,10 +833,6 @@ auto SpirvReflection::Validate(std::span<const DescriptorSetLayout> set_layouts,
   VKW_ASSERT(impl_ != nullptr);
   for (std::uint32_t set = 0; set < DescriptorSetCount(); ++set) {
     if (set >= set_layouts.size()) {
-      ReportError(
-          "shader reflection: layout provides {} descriptor set layouts, but shader reflection "
-          "requires descriptor set {}",
-          set_layouts.size(), set);
       return false;
     }
     if (!ValidateDescriptorSetBindings(set, set_layouts[set].Bindings())) {

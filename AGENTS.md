@@ -72,8 +72,8 @@ agent 与维护者参考；面向使用者的快速开始、依赖与构建见 [
   - EDS2 可选状态（`LOGIC_OP` / `PATCH_CONTROL_POINTS`）与 EDS3 状态不内建封装：
     通过 `device_extensions` + `extra_features` 显式开启扩展/feature 后，在 builder 中
     用 `DynamicState(token)` 加入 token，并直接调用对应的 `vkCmdSet*EXT`。
-- 动态顶点输入但设备不支持时，`Build()` 返回 `VK_ERROR_FEATURE_NOT_PRESENT` 并
-  通过 `ReportError` 报告；失败时输出管线为空句柄。
+- 动态顶点输入但设备不支持时，`Build()` 返回 `VK_ERROR_FEATURE_NOT_PRESENT`；
+  失败时输出管线为空句柄。
 - `ComputePipeline` 仍使用简单 `Init(...)`，不需要 builder。
 
 ### SPIR-V 反射与布局生成（SpirvReflection）
@@ -81,7 +81,7 @@ agent 与维护者参考；面向使用者的快速开始、依赖与构建见 [
 `SpirvReflection` 使用 Vulkan SDK 的 SPIRV-Reflect 解析一个或多个着色器入口点，并按 `(set, binding)` 合并资源：
 
 - `AddStage(stage, spirv, entry_point = "main")`：解析 SPIR-V，校验入口点执行模型与 `stage`
-  一致；跨阶段相同绑定合并 `stageFlags`，类型冲突会报告错误，数组数量取最大值
+  一致；跨阶段相同绑定合并 `stageFlags`，类型冲突会返回 `false`，数组数量取最大值
   （运行期数组的 `descriptor_count == 0`）。失败时反射状态保持不变。
 - `Bindings()` / `DescriptorSetCount()` / `DescriptorSetBindings(set)`：查询合并后的绑定、
   集合数量及生成的 `VkDescriptorSetLayoutBinding`（包含空集合空洞）。
@@ -94,7 +94,7 @@ agent 与维护者参考；面向使用者的快速开始、依赖与构建见 [
   `DescriptorSetBindings` 手动补全显式 `descriptorCount` 后创建布局。
 - 校验：`ValidateDescriptorSetBindings(set, bindings)`、`ValidatePushConstantRanges(ranges)`
   与 `Validate(set_layouts, ranges / pipeline_layout)`；检查缺失绑定、类型/数量/stageFlags
-  不匹配以及 push constant 区间覆盖和重复 stage 范围，问题通过 `ReportError` 报告并返回
+  不匹配以及 push constant 区间覆盖和重复 stage 范围，校验失败返回
   `false`；布局中多余的绑定或有效范围允许存在。
 - 顶点输入：`VertexInputs()` 返回按 location 排序的非内建顶点输入；`VertexInputBindings()` /
   `VertexInputAttributes()` 生成紧凑单 binding（binding 0）布局（偏移按格式大小顺序累加）；
@@ -163,12 +163,20 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   `VK_ERROR_UNKNOWN` / validation 错误的调用，直接 `VKW_ASSERT(result == VK_SUCCESS)`；
   真正可能由运行环境、资源或着色器导致的失败（instance/device/swapchain 创建、
   acquire/present、queue submit/wait、管线编译、VMA 分配、host image copy、模型加载等）
-  仍通过 `ReportError` + `VkResult` / 空句柄返回。
+  仍通过 `VkResult` / 空句柄 / 布尔返回值返回。
+- `ReportError` 只在内部封装了多个 Vulkan 调用、需要区分具体哪个调用失败的复合函数中使用
+  （如 `Instance::Init`、`Device` 选择/初始化、`Swapchain::InitResources`、宿主 copy 上传、
+  `BindlessResources::Init`、`ImmediateSubmit`、`FrameLoop` 帧操作等）；单次 Vulkan 调用封装、
+  参数/特性校验和纯 CPU 逻辑（如 `SpirvReflection`）不调用 `ReportError`，只返回
+  `VkResult` / 空句柄 / `false`。
 - 框架内的报错通过 `ReportError(...)` / `ReportWarning(...)` 格式化后只走诊断回调
   （`InstanceCreateInfo::diagnostic_sink`，存在实例上，有上下文时直接在该实例上调回调），
-  不再调用 `vkSubmitDebugUtilsMessageEXT`、也没有 stderr 回退；无实例上下文的报错
-  （如 SPIR-V 反射）与未注册回调的实例消息直接丢弃。验证层消息仍经 `Instance` 注册的
-  debug messenger 回调转发到同一 sink。
+  不再调用 `vkSubmitDebugUtilsMessageEXT`、也没有 stderr 回退；无实例/设备上下文的内部报错
+  与未注册回调的实例消息直接丢弃。验证层消息仍经 `Instance` 注册的
+  debug messenger 回调转发到同一 sink。公开头文件只提供带 `Instance` / `Device` 上下文的
+  重载与 `SubmitDebugMessage(const Instance& / const Device&, ...)`；无上下文重载和接收
+  `const Instance *`（允许空指针）的入口仅存在于 `src/Internal/DebugUtils.hpp`
+  （`vkw::internal`），不对外暴露。
   框架本身不包含独立的日志模块 / 头文件。
 - Debug 构建默认开启 `VK_LAYER_KHRONOS_validation` 与
   `VK_EXT_layer_settings` 配置；`VK_EXT_debug_utils` 可用时始终创建 messenger，
@@ -234,7 +242,8 @@ include/vkw/
   Assert.hpp        VKW_ASSERT 自定义断言宏
   Common.hpp        VkResultName
   DebugUtils.hpp    SetObjectName、命令标签（ScopedCmdLabel）、
-                    ReportError / ReportWarning / SubmitDebugMessage
+                    Diagnostics、带 Instance/Device 上下文的 ReportError /
+                    ReportWarning / SubmitDebugMessage
   Instance.hpp      Instance：VkInstance / VolkInstanceTable / debug messenger / 物理设备枚举
   Device.hpp        Device：VkDevice / VolkDeviceTable / queues / 物理设备选择与特性
   Enumerate.hpp     两阶段 vector 枚举模板 EnumerateVector(out, fn, prefix_args...)
@@ -251,7 +260,8 @@ include/vkw/
                     生成与布局校验
   Swapchain.hpp     Swapchain（images / frames-in-flight 解耦）
   FrameSync.hpp     FrameSync（时间线信号量帧同步）
-src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp
+src/                对应实现 + DebugUtils.cpp、VmaImpl.cpp；
+  Internal/         框架内部头文件（不对外暴露，如 Internal/DebugUtils.hpp）
 tests/              vkw_tests：计算（BDA+push constants）、离屏图形
                     （动态渲染 + push descriptors + 静态/动态顶点输入 + 纹理采样）、
                     FrameSync、Device 两阶段队列选择、多设备并存、SPIR-V 反射布局/顶点输入/
@@ -405,7 +415,7 @@ const VkCommandBuffer cmd = pool.Allocate();
 | `Reflection` | Vulkan SDK SPIRV-Reflect 封装 `SpirvReflection`：`AddStage` 合并多阶段绑定、push constant、顶点输入与特化常量；`Bindings` / `DescriptorSetBindings` / `PushConstantRanges` / `VertexInputs` / `SpecializationConstants` 查询；`InitDescriptorSetLayout(s)` / `InitPipelineLayout` 动态生成 descriptor/pipeline 布局，`VertexInputBindings` / `VertexInputAttributes` 生成紧凑顶点输入布局；`ValidateDescriptorSetBindings` / `ValidatePushConstantRanges` / `Validate` / `ValidateVertexInput` / `ValidateSpecialization` 校验绑定、push constant、顶点输入与特化常量。`DescriptorSetLayout` 保留 `Bindings()`、`PipelineLayout` 保留 `PushConstantRanges()` 供校验。 |
 | `Swapchain` | 表面格式 / present mode 选择（vsync 优先 FIFO_RELAXED，无 vsync 优先 MAILBOX）；`AcquireNextImage` / `Present` / `Recreate`；`NeedRebuild`。 |
 | `FrameSync` | 时间线信号量；`BeginFrame` / `Submit`（接收 waits/commands/signals spans，追加时间线信号）/ `Wait`；`SlotValue` 查询。 |
-| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；`SubmitDebugMessage` / `ReportError` / `ReportWarning`（经实例诊断回调 sink）。 |
+| `DebugUtils` | 任意句柄类型 `SetObjectName`；`ScopedCmdLabel`；公开 `SubmitDebugMessage` / `ReportError` / `ReportWarning`（只接受 `Instance` / `Device` 上下文，经实例诊断回调 sink）；无上下文版本仅在 `src/Internal/DebugUtils.hpp`（`vkw::internal`）。 |
 
 ## 备注
 

@@ -7,7 +7,6 @@
 
 #include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 
 namespace vkw {
@@ -173,7 +172,6 @@ auto GraphicsPipelineBuilder::Build(const Device &dev, GraphicsPipeline &out,
 
   const bool dynamic_vertex_input = dynamic_vertex_input_;
   if (dynamic_vertex_input && !dev.VertexInputDynamicStateSupported()) {
-    ReportError(dev, "dynamic vertex input requires VK_EXT_vertex_input_dynamic_state");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
 
@@ -353,7 +351,6 @@ auto GraphicsPipelineBuilder::Build(const Device &dev, GraphicsPipeline &out,
   }
   if (result != VK_SUCCESS) {
     out.pipeline_ = VK_NULL_HANDLE;
-    ReportError(dev, "vkCreateGraphicsPipelines failed ({})", VkResultName(result));
     return result;
   }
   out.dev_ = &dev;
@@ -439,7 +436,6 @@ auto ComputePipeline::InitImpl(const Device &dev, VkPipelineLayout layout,
   }
   if (result != VK_SUCCESS) {
     pipeline_ = VK_NULL_HANDLE;
-    ReportError(dev, "vkCreateComputePipelines failed ({})", VkResultName(result));
     return result;
   }
   dev_ = &dev;

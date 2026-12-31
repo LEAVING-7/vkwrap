@@ -1,10 +1,9 @@
 #include "common/Screenshot.hpp"
 
+#include <cstdio>
 #include <filesystem>
 #include <span>
 #include <system_error>
-
-#include "vkw/DebugUtils.hpp"
 
 namespace vkw::example {
 
@@ -27,7 +26,8 @@ auto ScreenshotConfig::Configure(vkw::InstanceCreateInfo &create_info) -> bool {
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     if (error) {
-      ReportError("screenshot: failed to create directory '{}': {}", directory, error.message());
+      std::fprintf(stderr, "screenshot: failed to create directory '%s': %s\n", directory.c_str(),
+                   error.message().c_str());
       return false;
     }
   }

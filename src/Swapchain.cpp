@@ -294,8 +294,6 @@ auto Swapchain::Present() -> VkResult {
   const VkResult result = dev_->DevTable().vkQueuePresentKHR(queue_.queue, &present_info);
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     need_rebuild_ = true;
-  } else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-    ReportError(*dev_, "vkQueuePresentKHR failed ({})", VkResultName(result));
   }
   if (frames_in_flight_ > 0) {
     frame_resource_index_ = (frame_resource_index_ + 1) % frames_in_flight_;

@@ -45,11 +45,7 @@ auto FrameSync::Wait(std::uint64_t value, std::uint64_t timeout_ns) -> VkResult 
       .pValues = &value,
   };
   VKW_ASSERT(dev_ != nullptr);
-  const VkResult result = dev_->DevTable().vkWaitSemaphores(dev_->Handle(), &wait_info, timeout_ns);
-  if (result != VK_SUCCESS && result != VK_TIMEOUT) {
-    ReportError(*dev_, "vkWaitSemaphores failed ({})", VkResultName(result));
-  }
-  return result;
+  return dev_->DevTable().vkWaitSemaphores(dev_->Handle(), &wait_info, timeout_ns);
 }
 
 auto FrameSync::CompletedValue() const -> std::uint64_t {

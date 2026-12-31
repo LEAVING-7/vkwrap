@@ -234,7 +234,6 @@ auto Allocator::CreateBuffer(const BufferDesc &desc) -> Buffer {
                                          &allocation, &out)
           : vmaCreateBuffer(allocator_, &info, &alloc_info, &buffer, &allocation, &out);
   if (result != VK_SUCCESS) {
-    ReportError(*dev_, "vmaCreateBuffer failed ({})", VkResultName(result));
     return Buffer{};
   }
   VkDeviceAddress address = 0;
@@ -257,10 +256,8 @@ auto Allocator::CreateImage(const VkImageCreateInfo &info) -> Image {
   const VmaAllocationCreateInfo alloc_info{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
   VkImage image = VK_NULL_HANDLE;
   VmaAllocation allocation = nullptr;
-  if (const VkResult result =
-          vmaCreateImage(allocator_, &create_info, &alloc_info, &image, &allocation, nullptr);
-      result != VK_SUCCESS) {
-    ReportError(*dev_, "vmaCreateImage failed ({})", VkResultName(result));
+  if (vmaCreateImage(allocator_, &create_info, &alloc_info, &image, &allocation, nullptr)
+      != VK_SUCCESS) {
     return Image{};
   }
   return Image(allocator_, image, allocation, create_info.format, create_info.extent,
@@ -342,7 +339,6 @@ auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, VkI
                          && dev->vkTransitionImageLayout != nullptr
                          && dev->vkCopyMemoryToImage != nullptr;
   if (!supported) {
-    ReportError(dev, "host image copy is not available for this image/layout");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
 
@@ -392,7 +388,6 @@ auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, con
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout) -> VkResult {
   if ((image.Usage() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0) {
-    ReportError(dev, "UploadImageDataHostCopy: image lacks VK_IMAGE_USAGE_HOST_TRANSFER_BIT");
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
   return UploadImageDataHostCopy(dev, allocator, image.Handle(), extent, data, final_layout);
@@ -403,7 +398,6 @@ Uploader::~Uploader() { Shutdown(); }
 auto Uploader::Init(const ::vkw::Device &dev, const QueueInfo &queue) -> VkResult {
   VKW_ASSERT(static_cast<bool>(dev));
   if (queue.queue == VK_NULL_HANDLE) {
-    ReportError(dev, "Uploader: no queue supplied");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   Shutdown();
@@ -461,7 +455,6 @@ auto Uploader::BeginRecording() -> VkResult {
   // batch is waited on, so it cannot be reset and reused right after Flush.
   cmd_ = pool_.Allocate();
   if (cmd_ == VK_NULL_HANDLE) {
-    ReportError(*dev_, "Uploader: failed to allocate command buffer");
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
   const VkCommandBufferBeginInfo begin_info{
@@ -582,7 +575,6 @@ auto Uploader::Wait(std::uint64_t value) -> VkResult {
   const VkResult result = dev_->DevTable().vkWaitSemaphores(
       dev_->Handle(), &wait_info, std::numeric_limits<std::uint64_t>::max());
   if (result != VK_SUCCESS) {
-    ReportError(*dev_, "Uploader::Wait vkWaitSemaphores failed ({})", VkResultName(result));
     return result;
   }
   while (!pending_.empty() && pending_.front().value <= value) {
@@ -641,8 +633,6 @@ auto GenerateMipmaps(const ::vkw::Device &dev, Uploader &uploader, const Image &
     required_features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
   }
   if ((features & required_features) != required_features) {
-    ReportError(dev, "GenerateMipmaps: image format {} does not support required blit features",
-                static_cast<std::uint32_t>(image.Format()));
     return VK_ERROR_FORMAT_NOT_SUPPORTED;
   }
 

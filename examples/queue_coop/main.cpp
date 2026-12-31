@@ -92,7 +92,7 @@ auto main() -> int {
     }
   }
   if (compute_pos == families.size()) {
-    vkw::ReportError("no compute queue family found");
+    vkw::ReportError(dev, "no compute queue family found");
     return 1;
   }
 
@@ -329,7 +329,7 @@ auto main() -> int {
   }
   if (dev->vkWaitForFences(dev.Handle(), 1, &done_fence.handle, VK_TRUE, UINT64_MAX)
       != VK_SUCCESS) {
-    vkw::ReportError("vkWaitForFences failed");
+    vkw::ReportError(dev, "vkWaitForFences failed");
     return 1;
   }
 
@@ -339,7 +339,7 @@ auto main() -> int {
   for (std::uint32_t i = 0; i < kCount; ++i) {
     const float expected = input_values[i] * 2.0F + 1.0F;
     if (result[i] != expected) {
-      vkw::ReportError("value mismatch at {}: got {}, expected {}", i, result[i], expected);
+      vkw::ReportError(dev, "value mismatch at {}: got {}, expected {}", i, result[i], expected);
       return 1;
     }
   }

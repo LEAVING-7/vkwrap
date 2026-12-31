@@ -1,5 +1,6 @@
 #include "vkw/DebugUtils.hpp"
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Instance.hpp"
 
@@ -19,6 +20,8 @@ void SubmitMessage(const DiagnosticSink *sink, VkDebugUtilsMessageSeverityFlagBi
 
 }  // namespace
 
+namespace internal {
+
 void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
   if (inst == nullptr || message == nullptr) {
@@ -27,9 +30,17 @@ void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBit
   SubmitMessage(&inst->Diagnostics(), severity, type, message);
 }
 
+}  // namespace internal
+
+void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
+  internal::SubmitDebugMessage(&inst, severity, type, message);
+}
+
 void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr, severity, type, message);
+  internal::SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr, severity, type,
+                               message);
 }
 
 void SetObjectName(const Device &dev, VkObjectType object_type, std::uint64_t object_handle,
