@@ -143,9 +143,9 @@ inline auto QueueSubmit2(const Device &dev, const QueueInfo &queue,
 // Common Vulkan struct helpers.
 // ---------------------------------------------------------------------------
 
-inline auto MakeImageSubresourceRange(VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
-                                      std::uint32_t base_mip = 0, std::uint32_t mip_count = 1,
-                                      std::uint32_t base_layer = 0, std::uint32_t layer_count = 1)
+inline constexpr auto MakeImageSubresourceRange(
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t base_mip = 0,
+    std::uint32_t mip_count = 1, std::uint32_t base_layer = 0, std::uint32_t layer_count = 1)
     -> VkImageSubresourceRange {
   return VkImageSubresourceRange{
       .aspectMask = aspect,
@@ -156,9 +156,9 @@ inline auto MakeImageSubresourceRange(VkImageAspectFlags aspect = VK_IMAGE_ASPEC
   };
 }
 
-inline auto MakeImageSubresourceLayers(VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
-                                       std::uint32_t mip_level = 0, std::uint32_t base_layer = 0,
-                                       std::uint32_t layer_count = 1) -> VkImageSubresourceLayers {
+inline constexpr auto MakeImageSubresourceLayers(
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t mip_level = 0,
+    std::uint32_t base_layer = 0, std::uint32_t layer_count = 1) -> VkImageSubresourceLayers {
   return VkImageSubresourceLayers{
       .aspectMask = aspect,
       .mipLevel = mip_level,
@@ -167,15 +167,15 @@ inline auto MakeImageSubresourceLayers(VkImageAspectFlags aspect = VK_IMAGE_ASPE
   };
 }
 
-inline auto MakeClearColorValue(float red, float green, float blue, float alpha = 1.0F)
+inline constexpr auto MakeClearColorValue(float red, float green, float blue, float alpha = 1.0F)
     -> VkClearColorValue {
   return VkClearColorValue{.float32 = {red, green, blue, alpha}};
 }
 
-inline auto MakeImageCopy(VkExtent2D extent,
-                          VkImageSubresourceLayers src_layers = MakeImageSubresourceLayers(),
-                          VkImageSubresourceLayers dst_layers = MakeImageSubresourceLayers(),
-                          VkOffset3D src_offset = {}, VkOffset3D dst_offset = {}) -> VkImageCopy {
+inline constexpr auto MakeImageCopy(
+    VkExtent2D extent, VkImageSubresourceLayers src_layers = MakeImageSubresourceLayers(),
+    VkImageSubresourceLayers dst_layers = MakeImageSubresourceLayers(), VkOffset3D src_offset = {},
+    VkOffset3D dst_offset = {}) -> VkImageCopy {
   return VkImageCopy{
       .srcSubresource = src_layers,
       .srcOffset = src_offset,
@@ -185,7 +185,7 @@ inline auto MakeImageCopy(VkExtent2D extent,
   };
 }
 
-inline auto MakeBufferImageCopy(
+inline constexpr auto MakeBufferImageCopy(
     VkExtent2D extent, VkImageSubresourceLayers image_subresource = MakeImageSubresourceLayers(),
     VkOffset3D image_offset = {}, VkDeviceSize buffer_offset = 0,
     std::uint32_t buffer_row_length = 0, std::uint32_t buffer_image_height = 0)
@@ -204,11 +204,12 @@ inline auto MakeBufferImageCopy(
 // Dynamic rendering helpers (no render passes / framebuffers).
 // ---------------------------------------------------------------------------
 
-inline auto ClearColor(float red, float green, float blue, float alpha = 1.0F) -> VkClearValue {
-  return VkClearValue{.color = {.float32 = {red, green, blue, alpha}}};
+inline constexpr auto ClearColor(float red, float green, float blue, float alpha = 1.0F)
+    -> VkClearValue {
+  return VkClearValue{.color = MakeClearColorValue(red, green, blue, alpha)};
 }
 
-inline auto ClearDepth(float depth, std::uint32_t stencil = 0) -> VkClearValue {
+inline constexpr auto ClearDepth(float depth, std::uint32_t stencil = 0) -> VkClearValue {
   return VkClearValue{.depthStencil = {.depth = depth, .stencil = stencil}};
 }
 
