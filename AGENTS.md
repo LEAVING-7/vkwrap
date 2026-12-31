@@ -154,7 +154,8 @@ if (!reflection.Validate(set_layouts, layout)) return 1;
   查询函数直接返回句柄 / 值。
 - **自定义断言 `VKW_ASSERT(condition)`**（`vkw/Assert.hpp`）：用于保护明显不应
   失败的编程前提与内部不变量（未初始化句柄、非法参数、不可能到达的状态等）。
-  Debug / Release 均生效，失败时打印条件、文件与行号到 stderr 并 `std::abort()`。
+  Debug 构建生效，失败时打印条件、文件与行号到 stderr 并 `std::abort()`；
+  定义 `NDEBUG`（Release）时为空操作，不评估条件表达式。
 - Vulkan 调用按返回码语义处理：`vkEnumerate*`、`vkGetPhysicalDeviceSurface*`、
   `vkGetSwapchainImagesKHR` 等查询，以及 `vkCreateDescriptorSetLayout`、
   `vkCreatePipelineLayout`、`vkCreateImageView`、`vkCreateSampler`、`vkCreateSemaphore`、
