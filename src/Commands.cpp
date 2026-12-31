@@ -3,10 +3,12 @@
 #include <span>
 #include <utility>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Assert.hpp"
-#include "vkw/DebugUtils.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
 
 CommandPool::~CommandPool() { Shutdown(); }
 
@@ -68,9 +70,7 @@ auto ImmediateSubmit(const Device &dev, const QueueInfo &queue, CommandPool &poo
   VKW_ASSERT(pool.Handle() != VK_NULL_HANDLE);
   VKW_ASSERT(cmd != VK_NULL_HANDLE);
   VKW_ASSERT(fence != VK_NULL_HANDLE);
-  if (queue.queue == VK_NULL_HANDLE) {
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
 
   if (const VkResult result = dev->vkResetFences(dev.Handle(), 1, &fence); result != VK_SUCCESS) {
     ReportError(dev, "ImmediateSubmit vkResetFences failed ({})", VkResultName(result));

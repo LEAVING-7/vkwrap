@@ -6,47 +6,26 @@
 
 namespace vkw {
 
-namespace {
-
-// Framework diagnostics go only to the application callback registered on
-// the instance (never vkSubmitDebugUtilsMessageEXT, never stderr). With no
-// instance/sink there is nowhere to route the message, so it is dropped.
-void SubmitMessage(const DiagnosticSink *sink, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                   VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  if (sink != nullptr && sink->callback != nullptr) {
-    sink->callback(sink->user_data, severity, type, message);
-  }
-}
-
-}  // namespace
-
-namespace internal {
+namespace detail {
 
 void SubmitDebugMessage(const Instance *inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                         VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  if (inst == nullptr || message == nullptr) {
-    return;
+  VKW_ASSERT(inst != nullptr);
+  VKW_ASSERT(message != nullptr);
+  const DiagnosticSink &sink = inst->Diagnostics();
+  if (sink.callback != nullptr) {
+    sink.callback(sink.user_data, severity, type, message);
   }
-  SubmitMessage(&inst->Diagnostics(), severity, type, message);
 }
 
-}  // namespace internal
-
-void SubmitDebugMessage(const Instance &inst, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  internal::SubmitDebugMessage(&inst, severity, type, message);
-}
-
-void SubmitDebugMessage(const Device &dev, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                        VkDebugUtilsMessageTypeFlagsEXT type, const char *message) {
-  internal::SubmitDebugMessage(static_cast<bool>(dev) ? &dev.Inst() : nullptr, severity, type,
-                               message);
-}
+}  // namespace detail
 
 void SetObjectName(const Device &dev, VkObjectType object_type, std::uint64_t object_handle,
                    const char *name) {
-  if (!static_cast<bool>(dev) || name == nullptr || object_handle == 0
-      || dev.InstTable().vkSetDebugUtilsObjectNameEXT == nullptr) {
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(name != nullptr);
+  VKW_ASSERT(object_handle != 0);
+  if (dev.InstTable().vkSetDebugUtilsObjectNameEXT == nullptr) {
     return;
   }
   const VkDebugUtilsObjectNameInfoEXT info{
@@ -60,8 +39,10 @@ void SetObjectName(const Device &dev, VkObjectType object_type, std::uint64_t ob
 
 void CmdBeginLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
                    std::array<float, 4> color) {
-  if (cmd == VK_NULL_HANDLE || name == nullptr
-      || dev.InstTable().vkCmdBeginDebugUtilsLabelEXT == nullptr) {
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(cmd != VK_NULL_HANDLE);
+  VKW_ASSERT(name != nullptr);
+  if (dev.InstTable().vkCmdBeginDebugUtilsLabelEXT == nullptr) {
     return;
   }
   const VkDebugUtilsLabelEXT label{
@@ -73,7 +54,9 @@ void CmdBeginLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
 }
 
 void CmdEndLabel(const Device &dev, VkCommandBuffer cmd) {
-  if (cmd == VK_NULL_HANDLE || dev.InstTable().vkCmdEndDebugUtilsLabelEXT == nullptr) {
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(cmd != VK_NULL_HANDLE);
+  if (dev.InstTable().vkCmdEndDebugUtilsLabelEXT == nullptr) {
     return;
   }
   dev.InstTable().vkCmdEndDebugUtilsLabelEXT(cmd);
@@ -81,8 +64,10 @@ void CmdEndLabel(const Device &dev, VkCommandBuffer cmd) {
 
 void CmdInsertLabel(const Device &dev, VkCommandBuffer cmd, const char *name,
                     std::array<float, 4> color) {
-  if (cmd == VK_NULL_HANDLE || name == nullptr
-      || dev.InstTable().vkCmdInsertDebugUtilsLabelEXT == nullptr) {
+  VKW_ASSERT(static_cast<bool>(dev));
+  VKW_ASSERT(cmd != VK_NULL_HANDLE);
+  VKW_ASSERT(name != nullptr);
+  if (dev.InstTable().vkCmdInsertDebugUtilsLabelEXT == nullptr) {
     return;
   }
   const VkDebugUtilsLabelEXT label{
@@ -99,10 +84,6 @@ ScopedCmdLabel::ScopedCmdLabel(const Device &dev, VkCommandBuffer cmd, const cha
   CmdBeginLabel(*dev_, cmd_, name, color);
 }
 
-ScopedCmdLabel::~ScopedCmdLabel() {
-  if (dev_ != nullptr) {
-    CmdEndLabel(*dev_, cmd_);
-  }
-}
+ScopedCmdLabel::~ScopedCmdLabel() { CmdEndLabel(*dev_, cmd_); }
 
 }  // namespace vkw

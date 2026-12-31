@@ -4,6 +4,7 @@
 #include <span>
 #include <vector>
 
+#include "vkw/Assert.hpp"
 #include "vkw/Common.hpp"
 #include "vkw/Device.hpp"
 
@@ -66,7 +67,8 @@ class FrameSync final {
   // Last value submitted for `slot` (0 when the slot has not been used yet).
   [[nodiscard]]
   auto SlotValue(std::uint32_t slot) const -> std::uint64_t {
-    return slot < slot_values_.size() ? slot_values_[slot] : 0;
+    VKW_ASSERT(slot < slot_values_.size());
+    return slot_values_[slot];
   }
 
  private:

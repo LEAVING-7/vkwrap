@@ -3,11 +3,14 @@
 #include <array>
 #include <span>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
+
 namespace {
 
 constexpr VkDescriptorBindingFlags kBindingFlags =

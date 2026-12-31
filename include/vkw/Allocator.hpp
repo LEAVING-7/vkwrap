@@ -570,7 +570,8 @@ class Allocator final {
 
   [[nodiscard]]
   auto Device() const -> VkDevice {
-    return dev_ != nullptr ? dev_->Handle() : VK_NULL_HANDLE;
+    VKW_ASSERT(dev_ != nullptr);
+    return dev_->Handle();
   }
 
   // True when VK_EXT_host_image_copy (core Vulkan 1.4 feature `hostImageCopy`)

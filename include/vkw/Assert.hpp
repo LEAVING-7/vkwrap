@@ -16,7 +16,12 @@ inline void AssertFailed(const char *condition, const char *file, int line) {
 
 // Custom assertion for programmer invariants and preconditions that should
 // never fail in correct usage (uninitialized handles, impossible internal
-// states, invalid API arguments). Active in both Debug and Release builds:
-// on failure it prints the condition to stderr and calls std::abort().
+// states, invalid API arguments). Active in Debug builds only; compiled out
+// to a no-op when NDEBUG is defined (Release). On failure it prints the
+// condition to stderr and calls std::abort().
+#ifdef NDEBUG
+#define VKW_ASSERT(condition) static_cast<void>(0)
+#else
 #define VKW_ASSERT(condition) \
   ((condition) ? static_cast<void>(0) : ::vkw::detail::AssertFailed(#condition, __FILE__, __LINE__))
+#endif

@@ -10,7 +10,6 @@
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
 #include "vkw/Common.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 #include "vkw/Instance.hpp"
 #include "vkw/Pipeline.hpp"
@@ -92,7 +91,7 @@ auto main() -> int {
     }
   }
   if (compute_pos == families.size()) {
-    vkw::ReportError(dev, "no compute queue family found");
+    std::fprintf(stderr, "no compute queue family found\n");
     return 1;
   }
 
@@ -329,7 +328,7 @@ auto main() -> int {
   }
   if (dev->vkWaitForFences(dev.Handle(), 1, &done_fence.handle, VK_TRUE, UINT64_MAX)
       != VK_SUCCESS) {
-    vkw::ReportError(dev, "vkWaitForFences failed");
+    std::fprintf(stderr, "vkWaitForFences failed\n");
     return 1;
   }
 
@@ -339,7 +338,7 @@ auto main() -> int {
   for (std::uint32_t i = 0; i < kCount; ++i) {
     const float expected = input_values[i] * 2.0F + 1.0F;
     if (result[i] != expected) {
-      vkw::ReportError(dev, "value mismatch at {}: got {}, expected {}", i, result[i], expected);
+      std::fprintf(stderr, "value mismatch at %u: got %g, expected %g\n", i, result[i], expected);
       return 1;
     }
   }

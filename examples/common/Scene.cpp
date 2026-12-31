@@ -592,7 +592,7 @@ auto Scene::Load(const std::filesystem::path &path) -> bool {
 auto GpuScene::Init(const Device &dev, Allocator &allocator, const Scene &scene) -> VkResult {
   Shutdown();
   if (scene.Empty()) {
-    ReportError(dev, "GpuScene: scene has no geometry");
+    ReportSceneError("GpuScene: scene has no geometry");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 

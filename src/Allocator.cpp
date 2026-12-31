@@ -7,12 +7,15 @@
 #include <utility>
 #include <vector>
 
+#include "Internal/DebugUtils.hpp"
 #include "vkw/Assert.hpp"
 #include "vkw/Commands.hpp"
-#include "vkw/DebugUtils.hpp"
 #include "vkw/Device.hpp"
 
 namespace vkw {
+using detail::ReportError;
+using detail::ReportWarning;
+
 namespace {
 
 auto FillVmaVulkanFunctions(const ::vkw::Device &dev, VmaVulkanFunctions &functions) -> void {
@@ -124,7 +127,9 @@ auto Allocator::SupportsHostImageCopyLayout(VkImageLayout layout) const -> bool 
 }
 
 auto Allocator::CanUploadHostCopy(const Image &image, VkImageLayout final_layout) const -> bool {
-  if (dev_ == nullptr || !host_image_copy_ || !image) {
+  VKW_ASSERT(dev_ != nullptr);
+  VKW_ASSERT(static_cast<bool>(image));
+  if (!host_image_copy_) {
     return false;
   }
   if ((image.Usage() & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0) {
@@ -449,6 +454,7 @@ void RecordImageUpload(const ::vkw::Device &dev, VkCommandBuffer cmd, VkImage im
 auto UploadImageDataHostCopy(const ::vkw::Device &dev, Allocator &allocator, VkImage image,
                              VkExtent2D extent, std::span<const std::byte> data,
                              VkImageLayout final_layout) -> VkResult {
+  VKW_ASSERT(static_cast<bool>(dev));
   VKW_ASSERT(image != VK_NULL_HANDLE);
   VKW_ASSERT(!data.empty());
   const VkDevice vk_device = dev.Handle();
@@ -516,9 +522,7 @@ Uploader::~Uploader() { Shutdown(); }
 
 auto Uploader::Init(const ::vkw::Device &dev, const QueueInfo &queue) -> VkResult {
   VKW_ASSERT(static_cast<bool>(dev));
-  if (queue.queue == VK_NULL_HANDLE) {
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
+  VKW_ASSERT(queue.queue != VK_NULL_HANDLE);
   Shutdown();
   dev_ = &dev;
   queue_ = queue;
